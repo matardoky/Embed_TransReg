@@ -1,0 +1,333 @@
+"""Siamese Detectron2 Faster R-CNN R-101-FPN wrapper with 08d Champion warm-start."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+
+from src.modeling.transreg_roi_heads import TransRegROIHeads
+
+logger = logging.getLogger(__name__)
+
+try:
+    from detectron2 import model_zoo
+    from detectron2.config import get_cfg
+    from detectron2.modeling import build_model
+    from detectron2.modeling.postprocessing import detector_postprocess
+    from detectron2.structures import Boxes, ImageList, Instances
+
+    HAS_DETECTRON2 = True
+except ImportError:
+    HAS_DETECTRON2 = False
+    model_zoo = None
+    get_cfg = None
+    build_model = None
+    detector_postprocess = None
+    Boxes = None
+    ImageList = None
+    Instances = None
+
+
+class MultiviewGeneralizedRCNN(nn.Module):
+    """Siamese 16-bit Faster R-CNN sharing 100% weights between CC and MLO branches."""
+
+    def __init__(
+        self,
+        backbone: nn.Module,
+        proposal_generator: nn.Module,
+        roi_heads: TransRegROIHeads,
+        pixel_mean: Sequence[float] = (78.948, 39.830, 72.911),
+        pixel_std: Sequence[float] = (1.2360, 1.0523, 1.1357),
+        size_divisibility: int = 32,
+    ):
+        super().__init__()
+        self.backbone = backbone
+        self.proposal_generator = proposal_generator
+        self.roi_heads = roi_heads
+        self.size_divisibility = int(size_divisibility)
+        self.register_buffer("pixel_mean", torch.tensor(pixel_mean, dtype=torch.float32).view(-1, 1, 1), persistent=True)
+        self.register_buffer("pixel_std", torch.tensor(pixel_std, dtype=torch.float32).view(-1, 1, 1), persistent=True)
+
+    @property
+    def device(self) -> torch.device:
+        return self.pixel_mean.device
+
+    def _preprocess_view(
+        self, view_dict: Optional[Dict[str, Any]]
+    ) -> Tuple[Optional[Any], Optional[List[Any]], bool, Tuple[int, int], Tuple[int, int]]:
+        if view_dict is None:
+            return None, None, False, (0, 0), (0, 0)
+
+        img_t = view_dict["image"].to(device=self.device, dtype=torch.float32)
+        img_norm = (img_t - self.pixel_mean) / self.pixel_std
+        images = ImageList.from_tensors([img_norm], self.size_divisibility)
+        cur_sz = images.image_sizes[0]
+        orig_sz = (int(view_dict.get("orig_height") or cur_sz[0]), int(view_dict.get("orig_width") or cur_sz[1]))
+        supervise = bool(view_dict.get("supervise", True))
+
+        targets = None
+        if self.training and supervise:
+            inst = Instances(cur_sz)
+            boxes = view_dict.get("boxes_xyxy")
+            labels = view_dict.get("labels")
+            if boxes is None:
+                boxes = torch.zeros((0, 4), dtype=torch.float32, device=self.device)
+            else:
+                boxes = boxes.to(device=self.device, dtype=torch.float32).reshape(-1, 4)
+            if labels is None:
+                labels = torch.zeros((len(boxes),), dtype=torch.int64, device=self.device)
+            else:
+                labels = labels.to(device=self.device, dtype=torch.int64)
+            inst.gt_boxes = Boxes(boxes)
+            inst.gt_classes = labels
+            targets = [inst]
+
+        return images, targets, supervise, cur_sz, orig_sz
+
+    def _encode_view(
+        self,
+        images: Optional[Any],
+        targets: Optional[List[Any]],
+        train_rpn: bool,
+    ) -> Tuple[Optional[Dict[str, torch.Tensor]], Optional[List[Any]], Dict[str, torch.Tensor]]:
+        if images is None:
+            return None, None, {}
+        features = self.backbone(images.tensor)
+        if train_rpn and self.training and targets is not None:
+            proposals, rpn_losses = self.proposal_generator(images, features, targets)
+            return features, proposals, rpn_losses
+        if self.training:
+            # Companion view (supervise=False): extract features with grad for cross-attention,
+            # but keep RPN detached with zero false-negative RPN loss.
+            with torch.no_grad():
+                proposals, _ = self.proposal_generator(images, {k: v.detach() for k, v in features.items()}, None)
+            return features, proposals, {}
+        proposals, _ = self.proposal_generator(images, features, None)
+        return features, proposals, {}
+
+    def forward_pair(self, pair_batch: List[Dict[str, Any]], compute_attn: bool = False) -> Any:
+        """Forward a list of paired (CC, MLO) dictionaries."""
+        if self.training:
+            total_losses: Dict[str, torch.Tensor] = {}
+            n_pairs = max(len(pair_batch), 1)
+            for pair in pair_batch:
+                im_cc, tgt_cc, sup_cc, sz_cc, _ = self._preprocess_view(pair.get("cc"))
+                im_mlo, tgt_mlo, sup_mlo, sz_mlo, _ = self._preprocess_view(pair.get("mlo"))
+
+                feat_cc, prop_cc, rpn_loss_cc = self._encode_view(im_cc, tgt_cc, train_rpn=sup_cc)
+                feat_mlo, prop_mlo, rpn_loss_mlo = self._encode_view(im_mlo, tgt_mlo, train_rpn=sup_mlo)
+
+                roi_losses = self.roi_heads.forward_pair_train_d2(
+                    features_cc=feat_cc,
+                    proposals_cc=prop_cc,
+                    targets_cc=tgt_cc,
+                    supervise_cc=sup_cc,
+                    size_cc=sz_cc,
+                    features_mlo=feat_mlo,
+                    proposals_mlo=prop_mlo,
+                    targets_mlo=tgt_mlo,
+                    supervise_mlo=sup_mlo,
+                    size_mlo=sz_mlo,
+                )
+
+                rpn_branches = [b for b in (rpn_loss_cc, rpn_loss_mlo) if b]
+                pair_losses: Dict[str, torch.Tensor] = {}
+                if rpn_branches:
+                    n_rpn = float(len(rpn_branches))
+                    for br in rpn_branches:
+                        for k, v in br.items():
+                            pair_losses[k] = pair_losses.get(k, 0.0) + v / n_rpn
+                for k, v in roi_losses.items():
+                    pair_losses[k] = pair_losses.get(k, 0.0) + v
+
+                for k, v in pair_losses.items():
+                    total_losses[k] = total_losses.get(k, 0.0) + v / float(n_pairs)
+            return total_losses
+
+        # Eval / Inference mode
+        outputs: List[Dict[str, Any]] = []
+        for pair in pair_batch:
+            cc_in = pair.get("cc")
+            mlo_in = pair.get("mlo")
+            im_cc, _, _, sz_cc, orig_cc = self._preprocess_view(cc_in)
+            im_mlo, _, _, sz_mlo, orig_mlo = self._preprocess_view(mlo_in)
+
+            feat_cc, prop_cc, _ = self._encode_view(im_cc, None, train_rpn=False)
+            feat_mlo, prop_mlo, _ = self._encode_view(im_mlo, None, train_rpn=False)
+
+            inst_cc, inst_mlo, attn_bundle = self.roi_heads.forward_pair_infer_d2(
+                features_cc=feat_cc,
+                proposals_cc=prop_cc,
+                size_cc=sz_cc,
+                features_mlo=feat_mlo,
+                proposals_mlo=prop_mlo,
+                size_mlo=sz_mlo,
+                compute_attn=compute_attn,
+            )
+
+            cc_post = detector_postprocess(inst_cc[0], orig_cc[0], orig_cc[1]) if inst_cc is not None else None
+            mlo_post = detector_postprocess(inst_mlo[0], orig_mlo[0], orig_mlo[1]) if inst_mlo is not None else None
+            outputs.append(
+                {
+                    "pair_id": pair.get("pair_id", ""),
+                    "has_both_views": pair.get("has_both_views", False),
+                    "cc": {"instances": cc_post, "image_id": cc_in["image_id"], "supervise": cc_in.get("supervise", True)} if cc_in is not None else None,
+                    "mlo": {"instances": mlo_post, "image_id": mlo_in["image_id"], "supervise": mlo_in.get("supervise", True)} if mlo_in is not None else None,
+                    "attn": attn_bundle,
+                    "size_cc": sz_cc,
+                    "size_mlo": sz_mlo,
+                    "orig_cc": orig_cc,
+                    "orig_mlo": orig_mlo,
+                }
+            )
+        return outputs
+
+    def forward(self, pair_batch: List[Dict[str, Any]], compute_attn: bool = False) -> Any:
+        return self.forward_pair(pair_batch, compute_attn=compute_attn)
+
+
+def build_transreg_detector(cfg_dict: Dict[str, Any]) -> MultiviewGeneralizedRCNN:
+    """Build Detectron2 ResNet-101-FPN TransReg detector configured identically to 08d."""
+    if not HAS_DETECTRON2:
+        raise RuntimeError("build_transreg_detector requires detectron2 installed (Google Colab / CUDA)")
+
+    mcfg = cfg_dict["model"]
+    dcfg = cfg_dict["data"]
+
+    d2_cfg = get_cfg()
+    d2_cfg.merge_from_file(model_zoo.get_config_file(mcfg["backbone_config"]))
+    d2_cfg.MODEL.WEIGHTS = ""
+    d2_cfg.MODEL.BACKBONE.FREEZE_AT = int(mcfg.get("backbone_freeze_at", 0))
+    d2_cfg.MODEL.ROI_HEADS.NUM_CLASSES = int(mcfg.get("num_classes", 1))
+    d2_cfg.MODEL.ROI_HEADS.SCORE_THRESH_TEST = float(mcfg.get("roi_score_thresh_test", 0.005))
+    d2_cfg.MODEL.ROI_HEADS.NMS_THRESH_TEST = float(mcfg.get("roi_nms_thresh_test", 0.50))
+    d2_cfg.TEST.DETECTIONS_PER_IMAGE = int(mcfg.get("roi_detections_per_img", 100))
+    d2_cfg.INPUT.FORMAT = "BGR"
+    d2_cfg.MODEL.PIXEL_MEAN = [float(x) for x in dcfg["pixel_mean_bgr"]]
+    d2_cfg.MODEL.PIXEL_STD = [float(x) for x in dcfg["pixel_std_bgr"]]
+
+    base_model = build_model(d2_cfg)
+    transreg_heads = TransRegROIHeads.upgrade_from_standard(base_model.roi_heads, crossview_cfg=mcfg)
+
+    return MultiviewGeneralizedRCNN(
+        backbone=base_model.backbone,
+        proposal_generator=base_model.proposal_generator,
+        roi_heads=transreg_heads,
+        pixel_mean=dcfg["pixel_mean_bgr"],
+        pixel_std=dcfg["pixel_std_bgr"],
+        size_divisibility=int(base_model.backbone.size_divisibility),
+    )
+
+
+def load_08d_champion_weights(
+    model: nn.Module,
+    ckpt_path: str | Path,
+    min_match_ratio: float = 0.99,
+) -> Dict[str, Any]:
+    """Warm-start shared mono-view tensors from 08d Champion model_best.pth.
+
+    Asserts >= min_match_ratio (99%) of shared backbone/RPN/box_head/box_predictor keys match
+    by name and shape, while leaving CrossviewTransformer & PositionEmbeddingSine intact.
+    """
+    p = Path(ckpt_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"08d Champion checkpoint not found: {p}")
+
+    raw = torch.load(str(p), map_location="cpu", weights_only=False)
+    src_sd = raw["model"] if isinstance(raw, dict) and "model" in raw else raw
+    if not isinstance(src_sd, dict):
+        raise RuntimeError(f"Invalid checkpoint state_dict structure in {p}")
+
+    dst_sd = model.state_dict()
+    mono_keys = [
+        k for k in dst_sd.keys()
+        if not k.startswith("roi_heads.crossview.") and not k.startswith("roi_heads.pos_encode.")
+    ]
+    matched: Dict[str, torch.Tensor] = {}
+    mismatched_shapes: List[str] = []
+    missing_from_ckpt: List[str] = []
+
+    for k in mono_keys:
+        if k not in src_sd:
+            missing_from_ckpt.append(k)
+            continue
+        if tuple(src_sd[k].shape) != tuple(dst_sd[k].shape):
+            mismatched_shapes.append(f"{k}: ckpt={tuple(src_sd[k].shape)} vs model={tuple(dst_sd[k].shape)}")
+            continue
+        matched[k] = src_sd[k]
+
+    match_ratio = len(matched) / max(len(mono_keys), 1)
+    if match_ratio < float(min_match_ratio) or mismatched_shapes:
+        raise RuntimeError(
+            f"08d warm-start verification failed: matched {len(matched)}/{len(mono_keys)} "
+            f"({match_ratio:.2%} < {min_match_ratio:.2%}). Mismatches={mismatched_shapes[:5]}, Missing={missing_from_ckpt[:5]}"
+        )
+
+    dst_sd.update(matched)
+    model.load_state_dict(dst_sd, strict=True)
+
+    new_keys = [k for k in dst_sd.keys() if k not in set(mono_keys)]
+    return {
+        "ckpt_path": str(p),
+        "mono_keys_total": len(mono_keys),
+        "mono_keys_matched": len(matched),
+        "match_ratio": round(match_ratio, 4),
+        "new_crossview_keys": len(new_keys),
+    }
+
+
+def freeze_for_phase1(model: nn.Module) -> Dict[str, int]:
+    """Phase 1: Freeze backbone, proposal_generator, and box_head; train Crossview + pos_encode + box_predictor."""
+    trainable_Prefixes = ("roi_heads.crossview.", "roi_heads.pos_encode.", "roi_heads.box_predictor.")
+    n_train, n_frozen = 0, 0
+    for name, p in model.named_parameters():
+        if name.startswith(trainable_Prefixes):
+            p.requires_grad = True
+            n_train += p.numel()
+        else:
+            p.requires_grad = False
+            n_frozen += p.numel()
+    return {"trainable_params": n_train, "frozen_params": n_frozen}
+
+
+def unfreeze_for_phase2(model: nn.Module) -> Dict[str, int]:
+    """Phase 2: Unfreeze all parameters for differential-LR end-to-end fine-tuning."""
+    n_train = 0
+    for _, p in model.named_parameters():
+        p.requires_grad = True
+        n_train += p.numel()
+    return {"trainable_params": n_train, "frozen_params": 0}
+
+
+def build_phase_optimizer(model: nn.Module, phase: int, cfg_dict: Dict[str, Any]) -> torch.optim.Optimizer:
+    """Create AdamW optimizer for Phase 1 (warmup) or Phase 2 (differential LR)."""
+    tcfg = cfg_dict["training"]
+    if phase == 1:
+        params = [p for p in model.parameters() if p.requires_grad]
+        return torch.optim.AdamW(
+            params,
+            lr=float(tcfg.get("phase1_lr", 1e-4)),
+            weight_decay=float(tcfg.get("phase1_weight_decay", 1e-4)),
+        )
+    if phase == 2:
+        head_prefixes = ("roi_heads.crossview.", "roi_heads.pos_encode.", "roi_heads.box_predictor.")
+        head_params, base_params = [], []
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if name.startswith(head_prefixes):
+                head_params.append(p)
+            else:
+                base_params.append(p)
+        return torch.optim.AdamW(
+            [
+                {"params": base_params, "lr": float(tcfg.get("phase2_lr_backbone", 1e-5))},
+                {"params": head_params, "lr": float(tcfg.get("phase2_lr_head", 5e-5))},
+            ],
+            weight_decay=float(tcfg.get("phase2_weight_decay", 1e-4)),
+        )
+    raise ValueError(f"phase must be 1 or 2, got {phase}")

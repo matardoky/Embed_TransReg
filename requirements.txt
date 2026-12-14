@@ -1,0 +1,14 @@
+# Core ML & 16-bit Mammography Processing
+# Note: On Google Colab, PyTorch and Detectron2 are installed separately with CUDA support.
+torch>=2.1.0
+torchvision>=0.16.0
+numpy>=1.24.0
+opencv-python-headless>=4.8.0
+Pillow>=10.0.0
+PyYAML>=6.0
+matplotlib>=3.7.0
+scipy>=1.11.0
+pandas>=2.0.0
+pyarrow>=14.0.0
+tqdm>=4.66.0
+pytest>=7.4.0
