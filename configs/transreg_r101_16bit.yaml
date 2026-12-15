@@ -1,20 +1,26 @@
-# Configuration TransReg 16-bit Multi-Vue (CC <-> MLO) — ResNet-101-FPN (v2 aligned with levi3001/multiview-mamo)
+# Configuration TransReg 16-bit Multi-Vue (CC <-> MLO) — ResNet-101-FPN
 project_name: "embed_transreg_16bit"
 seed: 42
 
 paths:
   drive_base_dir: "/content/drive/MyDrive/EMBED_Dataset"
+  dicom_images_dir: "/content/drive/MyDrive/EMBED_Dataset/images"
+  screening_parquet: "/content/drive/MyDrive/EMBED_Dataset/outputs/02_breast_cancer_epidemiology_eda/cohortes/EMBED_screening_clean.parquet"
+  screening_parquet_fallback: "/content/drive/MyDrive/EMBED_Dataset/processed/EMBED_screening_clean.parquet"
+  diagnostic_parquet: "/content/drive/MyDrive/EMBED_Dataset/outputs/01_clinical_curation/EMBED_diagnostic.parquet"
+  diagnostic_parquet_fallback: "/content/drive/MyDrive/EMBED_Dataset/processed/EMBED_diagnostic.parquet"
   export_08a_dir: "/content/drive/MyDrive/EMBED_Dataset/outputs/08a_detection_dataset_export"
   ann_08a_dir: "/content/drive/MyDrive/EMBED_Dataset/outputs/08a_detection_dataset_export/annotations"
   images_zip: "/content/drive/MyDrive/EMBED_Dataset/outputs/08a_detection_dataset_export/images.zip"
   images_08a_dir: "/content/drive/MyDrive/EMBED_Dataset/outputs/08a_detection_dataset_export/images"
-  nb03_images_dir: "/content/drive/MyDrive/EMBED_Dataset/outputs/03_dicom_preprocessing_and_coco/images_16bit"
-  nb03_preprocess_journal_parquet: "/content/drive/MyDrive/EMBED_Dataset/outputs/03_dicom_preprocessing_and_coco/EMBED_preprocess_journal.parquet"
-  nb03_journal_parquet: "/content/drive/MyDrive/EMBED_Dataset/outputs/08a_detection_dataset_export/EMBED_08a_decode_journal.parquet"
+  journal_08a_parquet: "/content/drive/MyDrive/EMBED_Dataset/outputs/08a_detection_dataset_export/EMBED_08a_decode_journal.parquet"
+  companion_images_dir: "/content/drive/MyDrive/EMBED_Dataset/outputs/09_transreg_multiview_16bit/companion_images_16bit"
+  companion_zip: "/content/drive/MyDrive/EMBED_Dataset/outputs/09_transreg_multiview_16bit/companion_images_16bit.zip"
+  companion_journal_parquet: "/content/drive/MyDrive/EMBED_Dataset/outputs/09_transreg_multiview_16bit/companion_decode_journal.parquet"
   local_images_dir: "/content/det_dataset/images"
   local_companion_dir: "/content/det_dataset/companion_images"
   multiview_out_dir: "/content/drive/MyDrive/EMBED_Dataset/outputs/09_transreg_multiview_16bit/pairs_json"
-  run_dir: "/content/drive/MyDrive/EMBED_Dataset/outputs/09_transreg_multiview_16bit/r101_fpn_transreg_v2_warm08d"
+  run_dir: "/content/drive/MyDrive/EMBED_Dataset/outputs/09_transreg_multiview_16bit/r101_fpn_transreg_16bit_warm08d"
   init_08d_ckpt: "/content/drive/MyDrive/EMBED_Dataset/outputs/08d_detection_faster_rcnn_16bit/train_val_test/cfg_tvt_scr_dx_faster_rcnn_R_101_FPN_3x_frz0_mw16_1class_mass_defres_coco_paug_lcrop/model_best.pth"
 
 data:
@@ -66,7 +72,7 @@ training:
   phase1_epochs: 1.5
   phase1_lr: 5.0e-5
   phase1_weight_decay: 1.0e-3
-  # Phase 2 : rechargement model_best.pth + degel complet (backbone/box_predictor=1e-5 comme TransReg)
+  # Phase 2 : rechargement model_best_phase1.pth + degel complet (backbone/box_predictor=1e-5 comme TransReg)
   phase2_epochs: 6.0
   phase2_lr_backbone: 1.0e-5
   phase2_lr_head: 3.0e-5
