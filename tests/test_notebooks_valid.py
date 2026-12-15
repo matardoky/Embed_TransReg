@@ -11,7 +11,7 @@ NB_DIR = Path(__file__).resolve().parents[1] / "notebooks"
 
 def test_all_notebooks_nbformat_v4_zero_outputs_valid_ast():
     nb_files = sorted(NB_DIR.glob("*.ipynb"))
-    assert len(nb_files) == 3
+    assert len(nb_files) == 4
 
     for nb_path in nb_files:
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
