@@ -60,6 +60,16 @@ def index_companion_images(
         if not fn_col:
             continue
         for row in df.to_dict(orient="records"):
+            status_col = cols.get("status")
+            if status_col and str(row.get(status_col) or "").strip().lower() != "ok":
+                continue
+            bd_col = cols.get("bit_depth")
+            if bd_col is not None and row.get(bd_col) is not None:
+                try:
+                    if int(row.get(bd_col)) != 16:
+                        continue
+                except (TypeError, ValueError):
+                    pass
             fn = str(row.get(fn_col) or "").strip()
             if not fn or fn in seen_files:
                 continue
@@ -78,8 +88,15 @@ def index_companion_images(
             cview = canonical_view(raw_view)
             if cview not in ("CC", "MLO"):
                 continue
-            width = int(row.get(cols.get("width", ""), 0) or 0)
-            height = int(row.get(cols.get("height", ""), 0) or 0)
+            w_col = cols.get("width") or cols.get("crop_w")
+            h_col = cols.get("height") or cols.get("crop_h")
+            width = int(row.get(w_col, 0) or 0) if w_col else 0
+            height = int(row.get(h_col, 0) or 0) if h_col else 0
+            src_dir = str(row.get(cols.get("source_dir", ""), "") or "").strip()
+            if not src_dir and cols.get("png_full_path"):
+                fp_full = str(row.get(cols["png_full_path"]) or "").strip()
+                if fp_full:
+                    src_dir = os.path.dirname(fp_full)
             seen_files.add(fn)
             index[(prefix, side, cview)].append(
                 {
@@ -90,8 +107,8 @@ def index_companion_images(
                     "canonical_view": cview,
                     "width": width,
                     "height": height,
-                    "is_spot_mag": bool(row.get(cols.get("is_spot_mag", ""), False)),
-                    "source_dir": str(row.get(cols.get("source_dir", ""), "") or ""),
+                    "is_spot_mag": bool(row.get(cols.get("is_spot_mag", ""), False)) or ("SPOT" in raw_view or "MAG" in raw_view),
+                    "source_dir": src_dir,
                 }
             )
 

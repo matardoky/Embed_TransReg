@@ -11,8 +11,15 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
-from torch.cuda.amp import GradScaler, autocast
 from torch.optim.lr_scheduler import CosineAnnealingLR
+
+try:
+    _GradScaler = torch.amp.GradScaler  # PyTorch >= 2.3
+    _autocast = torch.amp.autocast
+    _AMP_NEW_API = True
+except AttributeError:
+    from torch.cuda.amp import GradScaler as _GradScaler, autocast as _autocast
+    _AMP_NEW_API = False
 
 from src.evaluation.clinical_froc import evaluate_multiview_predictions
 from src.modeling.transreg_rcnn import build_phase_optimizer, freeze_for_phase1, unfreeze_for_phase2
@@ -137,7 +144,7 @@ class TransRegTrainer:
         steps_per_epoch = max(1, math.ceil(len(train_loader) / self.grad_accum))
         total_opt_steps = max(1, int(round(num_epochs * steps_per_epoch)))
         scheduler = CosineAnnealingLR(optimizer, T_max=total_opt_steps, eta_min=1e-7)
-        scaler = GradScaler(enabled=self.use_amp)
+        scaler = _GradScaler("cuda", enabled=self.use_amp) if _AMP_NEW_API else _GradScaler(enabled=self.use_amp)
 
         eval_every_opt = max(1, int(round(float(self.tcfg.get("eval_every_epochs", 0.5)) * steps_per_epoch)))
         self.model.train()
@@ -151,7 +158,8 @@ class TransRegTrainer:
             epoch_idx += 1
             for pair_batch in train_loader:
                 micro_idx += 1
-                with autocast(enabled=self.use_amp):
+                amp_ctx = _autocast("cuda", enabled=self.use_amp) if _AMP_NEW_API else _autocast(enabled=self.use_amp)
+                with amp_ctx:
                     loss_dict = self.model.forward_pair(pair_batch)
                     loss_total = sum(loss_dict.values()) / float(self.grad_accum)
 

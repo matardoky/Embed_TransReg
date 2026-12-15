@@ -9,6 +9,7 @@ paths:
   images_zip: "/content/drive/MyDrive/EMBED_Dataset/outputs/08a_detection_dataset_export/images.zip"
   images_08a_dir: "/content/drive/MyDrive/EMBED_Dataset/outputs/08a_detection_dataset_export/images"
   nb03_images_dir: "/content/drive/MyDrive/EMBED_Dataset/outputs/03_dicom_preprocessing_and_coco/images_16bit"
+  nb03_preprocess_journal_parquet: "/content/drive/MyDrive/EMBED_Dataset/outputs/03_dicom_preprocessing_and_coco/EMBED_preprocess_journal.parquet"
   nb03_journal_parquet: "/content/drive/MyDrive/EMBED_Dataset/outputs/08a_detection_dataset_export/EMBED_08a_decode_journal.parquet"
   local_images_dir: "/content/det_dataset/images"
   local_companion_dir: "/content/det_dataset/companion_images"

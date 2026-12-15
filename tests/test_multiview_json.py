@@ -109,3 +109,59 @@ def test_patient_leakage_raises_assertion(tmp_path: Path):
 
     with pytest.raises(AssertionError, match="Patient leakage"):
         build_all_multiview_splits({"train": ann_dir / "tr.json", "val": ann_dir / "va.json"}, tmp_path / "out")
+
+
+def test_nb03_preprocess_journal_parquet_recovery(tmp_path: Path):
+    import pandas as pd
+
+    ann_dir = tmp_path / "ann"
+    out_dir = tmp_path / "out"
+    ann_dir.mkdir()
+    tr_json = {
+        "categories": [{"id": 1, "name": "Mass"}],
+        "images": [
+            {"id": 1, "file_name": "PAT_J1_ACC_J1_L_CC_a.png", "width": 200, "height": 300, "empi_anon": "PAT_J1", "acc_anon": "ACC_J1", "side": "L", "view": "CC", "exam_source": "screening", "is_positive": True},
+        ],
+        "annotations": [{"id": 10, "image_id": 1, "category_id": 1, "bbox": [20, 30, 40, 40], "area": 1600, "iscrowd": 0}],
+    }
+    (ann_dir / "tr.json").write_text(json.dumps(tr_json), encoding="utf-8")
+
+    # Simulate NB 03 EMBED_preprocess_journal.parquet with ok + invalid rows (non-16bit / failed status)
+    pq_path = tmp_path / "EMBED_preprocess_journal.parquet"
+    pd.DataFrame([
+        {
+            "png_name": "PAT_J1_ACC_J1_L_MLO_ok16.png",
+            "png_full_path": "/nb03/images_16bit/PAT_J1_ACC_J1_L_MLO_ok16.png",
+            "crop_w": 220,
+            "crop_h": 340,
+            "bit_depth": 16,
+            "status": "ok",
+        },
+        {
+            "png_name": "PAT_J1_ACC_J1_L_MLO_badstatus.png",
+            "png_full_path": "/nb03/images_16bit/PAT_J1_ACC_J1_L_MLO_badstatus.png",
+            "crop_w": 220,
+            "crop_h": 340,
+            "bit_depth": 16,
+            "status": "error",
+        },
+        {
+            "png_name": "PAT_J1_ACC_J1_L_MLO_8bit.png",
+            "png_full_path": "/nb03/images_8bit/PAT_J1_ACC_J1_L_MLO_8bit.png",
+            "crop_w": 220,
+            "crop_h": 340,
+            "bit_depth": 8,
+            "status": "ok",
+        },
+    ]).to_parquet(pq_path, index=False)
+
+    manifest = build_all_multiview_splits(
+        split_jsons={"train": ann_dir / "tr.json"},
+        output_dir=out_dir,
+        companion_index_paths=[pq_path],
+    )
+    assert manifest["splits"]["train"]["n_recovered_companion"] == 1
+    tr_pairs = json.loads((out_dir / "multiview_pairs_train.json").read_text(encoding="utf-8"))["pairs"]
+    assert tr_pairs[0]["mlo"]["file_name"] == "PAT_J1_ACC_J1_L_MLO_ok16.png"
+    assert tr_pairs[0]["mlo"]["width"] == 220 and tr_pairs[0]["mlo"]["height"] == 340
+    assert tr_pairs[0]["mlo"]["supervise"] is False
