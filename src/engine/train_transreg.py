@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -12,6 +13,10 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import torch
 from torch.optim.lr_scheduler import CosineAnnealingLR
+from tqdm.auto import tqdm
+
+from src.evaluation.clinical_froc import evaluate_multiview_predictions
+from src.modeling.transreg_rcnn import build_phase_optimizer, freeze_for_phase1, unfreeze_for_phase2
 
 try:
     _GradScaler = torch.amp.GradScaler  # PyTorch >= 2.3
@@ -21,32 +26,49 @@ except AttributeError:
     from torch.cuda.amp import GradScaler as _GradScaler, autocast as _autocast
     _AMP_NEW_API = False
 
-from src.evaluation.clinical_froc import evaluate_multiview_predictions
-from src.modeling.transreg_rcnn import build_phase_optimizer, freeze_for_phase1, unfreeze_for_phase2
+try:
+    from detectron2.utils.events import EventStorage as _D2EventStorage
+except ImportError:
+    _D2EventStorage = None
 
 
-@torch.no_grad()
-def predict_pairs(model: torch.nn.Module, dataloader: Any, compute_attn: bool = False) -> Dict[int, Dict[str, Any]]:
-    """Run inference over a paired DataLoader and return predictions keyed by supervised image_id."""
+def _event_storage_ctx():
+    return _D2EventStorage() if _D2EventStorage is not None else contextlib.nullcontext()
+
+
+def _amp_autocast(enabled: bool):
+    return _autocast("cuda", enabled=enabled) if _AMP_NEW_API else _autocast(enabled=enabled)
+
+
+def predict_pairs(
+    model: torch.nn.Module,
+    dataloader: Any,
+    compute_attn: bool = False,
+    desc: str = "Eval",
+) -> Dict[int, Dict[str, Any]]:
+    """Run AMP inference_mode over a paired DataLoader and return predictions keyed by supervised image_id."""
     was_training = model.training
     model.eval()
+    use_cuda_amp = bool(torch.cuda.is_available())
     preds_by_id: Dict[int, Dict[str, Any]] = {}
-    for pair_batch in dataloader:
-        outs = model.forward_pair(pair_batch, compute_attn=compute_attn)
-        for out in outs:
-            for slot in ("cc", "mlo"):
-                v = out.get(slot)
-                if v is None or not bool(v.get("supervise", True)):
-                    continue
-                inst = v["instances"]
-                boxes = inst.pred_boxes.tensor.detach().cpu().numpy().astype(np.float32) if len(inst) > 0 else np.zeros((0, 4), dtype=np.float32)
-                scores = inst.scores.detach().cpu().numpy().astype(np.float32) if len(inst) > 0 else np.zeros((0,), dtype=np.float32)
-                classes = inst.pred_classes.detach().cpu().numpy().astype(np.int64) if len(inst) > 0 else np.zeros((0,), dtype=np.int64)
-                preds_by_id[int(v["image_id"])] = {
-                    "boxes": boxes,
-                    "scores": scores,
-                    "classes": classes,
-                }
+    with torch.inference_mode():
+        for pair_batch in tqdm(dataloader, desc=desc, leave=False):
+            with _amp_autocast(enabled=use_cuda_amp):
+                outs = model.forward_pair(pair_batch, compute_attn=compute_attn)
+            for out in outs:
+                for slot in ("cc", "mlo"):
+                    v = out.get(slot)
+                    if v is None or not bool(v.get("supervise", True)):
+                        continue
+                    inst = v["instances"]
+                    boxes = inst.pred_boxes.tensor.detach().cpu().numpy().astype(np.float32) if len(inst) > 0 else np.zeros((0, 4), dtype=np.float32)
+                    scores = inst.scores.detach().cpu().numpy().astype(np.float32) if len(inst) > 0 else np.zeros((0,), dtype=np.float32)
+                    classes = inst.pred_classes.detach().cpu().numpy().astype(np.int64) if len(inst) > 0 else np.zeros((0,), dtype=np.int64)
+                    preds_by_id[int(v["image_id"])] = {
+                        "boxes": boxes,
+                        "scores": scores,
+                        "classes": classes,
+                    }
     if was_training:
         model.train()
     return preds_by_id
@@ -130,7 +152,7 @@ class TransRegTrainer:
         phase: int,
         num_epochs: float,
         epoch_offset: float,
-        resume_step_in_phase: int = 0,
+        resume_ckpt: Optional[Dict[str, Any]] = None,
     ) -> float:
         if num_epochs <= 0:
             return epoch_offset
@@ -146,79 +168,93 @@ class TransRegTrainer:
         scheduler = CosineAnnealingLR(optimizer, T_max=total_opt_steps, eta_min=1e-7)
         scaler = _GradScaler("cuda", enabled=self.use_amp) if _AMP_NEW_API else _GradScaler(enabled=self.use_amp)
 
+        opt_step = 0
+        if resume_ckpt is not None and int(resume_ckpt.get("phase", -1)) == phase:
+            opt_step = int(resume_ckpt.get("opt_step", 0))
+            if "optimizer" in resume_ckpt:
+                optimizer.load_state_dict(resume_ckpt["optimizer"])
+            if "scheduler" in resume_ckpt:
+                scheduler.load_state_dict(resume_ckpt["scheduler"])
+            if "scaler" in resume_ckpt:
+                scaler.load_state_dict(resume_ckpt["scaler"])
+            if opt_step >= total_opt_steps:
+                print(f"Phase {phase} already completed ({opt_step}/{total_opt_steps}); skipping.")
+                return epoch_offset + float(num_epochs)
+
         eval_every_opt = max(1, int(round(float(self.tcfg.get("eval_every_epochs", 0.5)) * steps_per_epoch)))
         self.model.train()
-        opt_step = 0
         micro_idx = 0
         optimizer.zero_grad(set_to_none=True)
         t0 = time.time()
 
-        epoch_idx = 0
-        while opt_step < total_opt_steps:
-            epoch_idx += 1
-            for pair_batch in train_loader:
-                micro_idx += 1
-                amp_ctx = _autocast("cuda", enabled=self.use_amp) if _AMP_NEW_API else _autocast(enabled=self.use_amp)
-                with amp_ctx:
-                    loss_dict = self.model.forward_pair(pair_batch)
-                    loss_total = sum(loss_dict.values()) / float(self.grad_accum)
+        with _event_storage_ctx():
+            while opt_step < total_opt_steps:
+                for pair_batch in train_loader:
+                    micro_idx += 1
+                    with _amp_autocast(enabled=self.use_amp):
+                        loss_dict = self.model.forward_pair(pair_batch)
+                        loss_total = sum(loss_dict.values()) / float(self.grad_accum)
 
-                if not torch.isfinite(loss_total):
-                    raise RuntimeError(f"Non-finite loss detected in Phase {phase} opt_step={opt_step}: {loss_dict}")
+                    if not torch.isfinite(loss_total):
+                        raise RuntimeError(f"Non-finite loss detected in Phase {phase} opt_step={opt_step}: {loss_dict}")
 
-                scaler.scale(loss_total).backward()
-                if (micro_idx % self.grad_accum == 0) or (opt_step + 1 == total_opt_steps):
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(
-                        [p for p in self.model.parameters() if p.requires_grad],
-                        self.clip_norm,
-                    )
-                    scaler.step(optimizer)
-                    scaler.update()
-                    optimizer.zero_grad(set_to_none=True)
-                    scheduler.step()
-                    opt_step += 1
-
-                    if opt_step <= resume_step_in_phase:
-                        continue
-
-                    cur_ep = epoch_offset + (opt_step / float(steps_per_epoch))
-                    if opt_step % 25 == 0 or opt_step == total_opt_steps:
-                        dt = time.time() - t0
-                        l_vals = {k: round(float(v.detach().cpu()), 4) for k, v in loss_dict.items()}
-                        print(f"[Ph{phase} step {opt_step}/{total_opt_steps} ep={cur_ep:.2f}] dt={dt:.1f}s losses={l_vals}")
-
-                    if (opt_step % eval_every_opt == 0) or (opt_step == total_opt_steps):
-                        self._evaluate_val(cur_ep, phase=phase)
-                        self.model.train()
-                        self._atomic_save_ckpt(
-                            self.run_dir / "last_checkpoint.pth",
-                            {
-                                "model": self.model.state_dict(),
-                                "phase": phase,
-                                "opt_step": opt_step,
-                                "cur_ep": cur_ep,
-                                "best_val_froc": self.best_val_froc,
-                                "val_history": self.val_history,
-                            },
+                    scaler.scale(loss_total).backward()
+                    if micro_idx % self.grad_accum == 0:
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(
+                            [p for p in self.model.parameters() if p.requires_grad],
+                            self.clip_norm,
                         )
-                    if opt_step >= total_opt_steps:
-                        break
+                        scaler.step(optimizer)
+                        scaler.update()
+                        optimizer.zero_grad(set_to_none=True)
+                        scheduler.step()
+                        opt_step += 1
+
+                        cur_ep = epoch_offset + (opt_step / float(steps_per_epoch))
+                        if opt_step % 25 == 0 or opt_step == total_opt_steps:
+                            dt = time.time() - t0
+                            l_vals = {k: round(float(v.detach().cpu()), 4) for k, v in loss_dict.items()}
+                            print(f"[Ph{phase} step {opt_step}/{total_opt_steps} ep={cur_ep:.2f}] dt={dt:.1f}s losses={l_vals}")
+
+                        if (opt_step % eval_every_opt == 0) or (opt_step == total_opt_steps):
+                            self._evaluate_val(cur_ep, phase=phase)
+                            self.model.train()
+                            self._atomic_save_ckpt(
+                                self.run_dir / "last_checkpoint.pth",
+                                {
+                                    "model": self.model.state_dict(),
+                                    "optimizer": optimizer.state_dict(),
+                                    "scheduler": scheduler.state_dict(),
+                                    "scaler": scaler.state_dict(),
+                                    "phase": phase,
+                                    "opt_step": opt_step,
+                                    "cur_ep": cur_ep,
+                                    "best_val_froc": self.best_val_froc,
+                                    "best_epoch": self.best_epoch,
+                                    "val_history": self.val_history,
+                                },
+                            )
+                        if opt_step >= total_opt_steps:
+                            break
         return epoch_offset + float(num_epochs)
 
     def fit(self, train_loader: Any) -> Dict[str, Any]:
         """Execute Epoch 0.0 sanity check + Phase 1 warmup + Phase 2 end-to-end training."""
         last_ckpt = self.run_dir / "last_checkpoint.pth"
         start_phase = 1
-        resume_step = 0
+        resume_ckpt: Optional[Dict[str, Any]] = None
         if last_ckpt.is_file():
-            ckpt = torch.load(str(last_ckpt), map_location="cpu", weights_only=False)
-            self.model.load_state_dict(ckpt["model"], strict=True)
-            self.best_val_froc = float(ckpt.get("best_val_froc", -1.0))
-            self.val_history = list(ckpt.get("val_history", []))
-            start_phase = int(ckpt.get("phase", 1))
-            resume_step = int(ckpt.get("opt_step", 0))
-            print(f"Resumed from {last_ckpt}: phase={start_phase}, opt_step={resume_step}, best_val_froc={self.best_val_froc:.4f}")
+            resume_ckpt = torch.load(str(last_ckpt), map_location="cpu", weights_only=False)
+            self.model.load_state_dict(resume_ckpt["model"], strict=True)
+            self.best_val_froc = float(resume_ckpt.get("best_val_froc", -1.0))
+            self.best_epoch = float(resume_ckpt.get("best_epoch", 0.0))
+            self.val_history = list(resume_ckpt.get("val_history", []))
+            start_phase = int(resume_ckpt.get("phase", 1))
+            print(
+                f"Resumed from {last_ckpt}: phase={start_phase}, opt_step={int(resume_ckpt.get('opt_step', 0))}, "
+                f"best_val_froc={self.best_val_froc:.4f}"
+            )
         elif bool(self.tcfg.get("run_epoch0_baseline_check", True)):
             print("Running Epoch 0.0 warm-start sanity evaluation on Val...")
             self._evaluate_val(0.0, phase=0)
@@ -226,16 +262,15 @@ class TransRegTrainer:
         p1_ep = float(self.tcfg.get("phase1_epochs", 2.0))
         p2_ep = float(self.tcfg.get("phase2_epochs", 6.0))
 
-        cur_offset = 0.0
         if start_phase <= 1:
             cur_offset = self._run_phase(
                 train_loader=train_loader,
                 phase=1,
                 num_epochs=p1_ep,
                 epoch_offset=0.0,
-                resume_step_in_phase=resume_step if start_phase == 1 else 0,
+                resume_ckpt=resume_ckpt,
             )
-            resume_step = 0
+            resume_ckpt = None
         else:
             cur_offset = p1_ep
 
@@ -244,7 +279,7 @@ class TransRegTrainer:
             phase=2,
             num_epochs=p2_ep,
             epoch_offset=cur_offset,
-            resume_step_in_phase=resume_step if start_phase == 2 else 0,
+            resume_ckpt=resume_ckpt,
         )
 
         return {

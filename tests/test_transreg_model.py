@@ -10,9 +10,15 @@ import pytest
 import torch
 
 from src.data.mapper_16bit_pair import PairedMammogramMapper
+from src.engine.train_transreg import TransRegTrainer
 from src.modeling.crossview_transformer import CrossviewTransformer
 from src.modeling.position_encoding import PositionEmbeddingSine
-from src.modeling.transreg_rcnn import freeze_for_phase1, load_08d_champion_weights, unfreeze_for_phase2
+from src.modeling.transreg_rcnn import (
+    MultiviewGeneralizedRCNN,
+    freeze_for_phase1,
+    load_08d_champion_weights,
+    unfreeze_for_phase2,
+)
 from src.modeling.transreg_roi_heads import TransRegROIHeads
 
 
@@ -184,3 +190,86 @@ def test_mapper_16bit_pair_preserves_air_and_handles_monoview(tmp_path: Path):
     out_ev2 = mapper_ev(pair_rec)
     assert torch.allclose(out_ev1["cc"]["image"], out_ev2["cc"]["image"])
     assert float(out_ev1["cc"]["image"][2, 0, 0]) == 0.0
+
+
+def test_encode_view_companion_switches_rpn_to_eval_and_restores_train():
+    class StrictD2Backbone(torch.nn.Module):
+        def forward(self, x):
+            return {"p2": x}
+
+    class StrictD2RPN(torch.nn.Module):
+        def forward(self, images, features, gt_instances=None):
+            # Exact Detectron2 RPN.forward assertion!
+            assert not self.training or gt_instances is not None, "RPN requires gt_instances in training!"
+            return ["prop"], ({"loss_rpn_cls": features["p2"].sum() * 0.0} if self.training else {})
+
+    class FakeImages:
+        def __init__(self):
+            self.tensor = torch.randn(1, 3, 16, 16, requires_grad=True)
+
+    heads = TransRegROIHeads(crossview_cfg={"d_model": 64, "nhead": 4, "num_layers": 1, "dim_feedforward": 128}, standalone_in_channels=8)
+    rcnn = MultiviewGeneralizedRCNN(backbone=StrictD2Backbone(), proposal_generator=StrictD2RPN(), roi_heads=heads)
+    rcnn.train()
+
+    feats, props, rpn_losses = rcnn._encode_view(FakeImages(), targets=None, train_rpn=False)
+    assert feats["p2"].requires_grad is True
+    assert props == ["prop"]
+    assert rpn_losses == {}
+    assert rcnn.proposal_generator.training is True
+
+
+def test_trainer_resume_skips_completed_steps(tmp_path: Path):
+    class TinyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.tensor(1.0))
+            self.roi_heads_cross = torch.nn.Parameter(torch.tensor(1.0))
+            self.steps_called = 0
+
+        def forward_pair(self, pair_batch, compute_attn=False):
+            self.steps_called += 1
+            return {"loss_cls": (self.w - 0.0).pow(2) + (self.roi_heads_cross - 0.0).pow(2)}
+
+    # Add dummy parameter prefix matching Phase 1 trainable prefix
+    class TinyWrapper(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.backbone = torch.nn.Linear(2, 2)
+            self.roi_heads = torch.nn.Module()
+            self.roi_heads.crossview = torch.nn.Linear(2, 2)
+            self.steps_called = 0
+
+        def forward_pair(self, pair_batch, compute_attn=False):
+            self.steps_called += 1
+            return {"loss_cls": self.roi_heads.crossview.weight.pow(2).sum()}
+
+    cfg = {
+        "training": {
+            "phase1_epochs": 2.0,
+            "phase1_lr": 1e-3,
+            "phase1_weight_decay": 0.0,
+            "phase2_epochs": 1.0,
+            "phase2_lr_backbone": 1e-4,
+            "phase2_lr_head": 1e-3,
+            "phase2_weight_decay": 0.0,
+            "grad_accum_steps": 1,
+            "amp": False,
+            "clip_grad_norm": 1.0,
+            "eval_every_epochs": 1.0,
+            "run_epoch0_baseline_check": False,
+        },
+        "evaluation": {"iou_froc": 0.2, "iou_ap50": 0.5, "iou_ap25": 0.25},
+    }
+    loader = [[{"pair_id": "p1"}], [{"pair_id": "p2"}]]  # 2 steps/epoch -> 4 steps Phase 1, 2 steps Phase 2
+
+    m1 = TinyWrapper()
+    tr1 = TransRegTrainer(m1, cfg_dict=cfg, run_dir=tmp_path / "run")
+    res1 = tr1.fit(loader)
+    assert m1.steps_called == 6  # 4 Phase 1 + 2 Phase 2
+
+    # Resume when last_checkpoint already completed Phase 2 step 2 -> should execute 0 more steps!
+    m2 = TinyWrapper()
+    tr2 = TransRegTrainer(m2, cfg_dict=cfg, run_dir=tmp_path / "run")
+    res2 = tr2.fit(loader)
+    assert m2.steps_called == 0
+    assert res2["val_history"] == res1["val_history"]

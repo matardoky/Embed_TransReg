@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -19,6 +20,7 @@ try:
     from detectron2.modeling import build_model
     from detectron2.modeling.postprocessing import detector_postprocess
     from detectron2.structures import Boxes, ImageList, Instances
+    from detectron2.utils.events import EventStorage, get_event_storage
 
     HAS_DETECTRON2 = True
 except ImportError:
@@ -30,6 +32,26 @@ except ImportError:
     Boxes = None
     ImageList = None
     Instances = None
+    EventStorage = None
+    get_event_storage = None
+
+
+@contextlib.contextmanager
+def _ensure_event_storage():
+    """Ensure Detectron2 EventStorage is active during training calls."""
+    if not HAS_DETECTRON2 or EventStorage is None or get_event_storage is None:
+        yield
+        return
+    try:
+        get_event_storage()
+        has_active = True
+    except AssertionError:
+        has_active = False
+    if has_active:
+        yield
+    else:
+        with EventStorage():
+            yield
 
 
 class MultiviewGeneralizedRCNN(nn.Module):
@@ -101,10 +123,17 @@ class MultiviewGeneralizedRCNN(nn.Module):
             proposals, rpn_losses = self.proposal_generator(images, features, targets)
             return features, proposals, rpn_losses
         if self.training:
-            # Companion view (supervise=False): extract features with grad for cross-attention,
-            # but keep RPN detached with zero false-negative RPN loss.
-            with torch.no_grad():
-                proposals, _ = self.proposal_generator(images, {k: v.detach() for k, v in features.items()}, None)
+            # Companion view (supervise=False): extract FPN features with grad for cross-attention,
+            # switch proposal_generator briefly to eval() so Detectron2 RPN does not assert gt_instances != None.
+            was_rpn_train = self.proposal_generator.training
+            self.proposal_generator.eval()
+            try:
+                with torch.no_grad():
+                    proposals, _ = self.proposal_generator(
+                        images, {k: v.detach() for k, v in features.items()}, None
+                    )
+            finally:
+                self.proposal_generator.train(was_rpn_train)
             return features, proposals, {}
         proposals, _ = self.proposal_generator(images, features, None)
         return features, proposals, {}
@@ -112,41 +141,42 @@ class MultiviewGeneralizedRCNN(nn.Module):
     def forward_pair(self, pair_batch: List[Dict[str, Any]], compute_attn: bool = False) -> Any:
         """Forward a list of paired (CC, MLO) dictionaries."""
         if self.training:
-            total_losses: Dict[str, torch.Tensor] = {}
-            n_pairs = max(len(pair_batch), 1)
-            for pair in pair_batch:
-                im_cc, tgt_cc, sup_cc, sz_cc, _ = self._preprocess_view(pair.get("cc"))
-                im_mlo, tgt_mlo, sup_mlo, sz_mlo, _ = self._preprocess_view(pair.get("mlo"))
+            with _ensure_event_storage():
+                total_losses: Dict[str, torch.Tensor] = {}
+                n_pairs = max(len(pair_batch), 1)
+                for pair in pair_batch:
+                    im_cc, tgt_cc, sup_cc, sz_cc, _ = self._preprocess_view(pair.get("cc"))
+                    im_mlo, tgt_mlo, sup_mlo, sz_mlo, _ = self._preprocess_view(pair.get("mlo"))
 
-                feat_cc, prop_cc, rpn_loss_cc = self._encode_view(im_cc, tgt_cc, train_rpn=sup_cc)
-                feat_mlo, prop_mlo, rpn_loss_mlo = self._encode_view(im_mlo, tgt_mlo, train_rpn=sup_mlo)
+                    feat_cc, prop_cc, rpn_loss_cc = self._encode_view(im_cc, tgt_cc, train_rpn=sup_cc)
+                    feat_mlo, prop_mlo, rpn_loss_mlo = self._encode_view(im_mlo, tgt_mlo, train_rpn=sup_mlo)
 
-                roi_losses = self.roi_heads.forward_pair_train_d2(
-                    features_cc=feat_cc,
-                    proposals_cc=prop_cc,
-                    targets_cc=tgt_cc,
-                    supervise_cc=sup_cc,
-                    size_cc=sz_cc,
-                    features_mlo=feat_mlo,
-                    proposals_mlo=prop_mlo,
-                    targets_mlo=tgt_mlo,
-                    supervise_mlo=sup_mlo,
-                    size_mlo=sz_mlo,
-                )
+                    roi_losses = self.roi_heads.forward_pair_train_d2(
+                        features_cc=feat_cc,
+                        proposals_cc=prop_cc,
+                        targets_cc=tgt_cc,
+                        supervise_cc=sup_cc,
+                        size_cc=sz_cc,
+                        features_mlo=feat_mlo,
+                        proposals_mlo=prop_mlo,
+                        targets_mlo=tgt_mlo,
+                        supervise_mlo=sup_mlo,
+                        size_mlo=sz_mlo,
+                    )
 
-                rpn_branches = [b for b in (rpn_loss_cc, rpn_loss_mlo) if b]
-                pair_losses: Dict[str, torch.Tensor] = {}
-                if rpn_branches:
-                    n_rpn = float(len(rpn_branches))
-                    for br in rpn_branches:
-                        for k, v in br.items():
-                            pair_losses[k] = pair_losses.get(k, 0.0) + v / n_rpn
-                for k, v in roi_losses.items():
-                    pair_losses[k] = pair_losses.get(k, 0.0) + v
+                    rpn_branches = [b for b in (rpn_loss_cc, rpn_loss_mlo) if b]
+                    pair_losses: Dict[str, torch.Tensor] = {}
+                    if rpn_branches:
+                        n_rpn = float(len(rpn_branches))
+                        for br in rpn_branches:
+                            for k, v in br.items():
+                                pair_losses[k] = pair_losses.get(k, 0.0) + v / n_rpn
+                    for k, v in roi_losses.items():
+                        pair_losses[k] = pair_losses.get(k, 0.0) + v
 
-                for k, v in pair_losses.items():
-                    total_losses[k] = total_losses.get(k, 0.0) + v / float(n_pairs)
-            return total_losses
+                    for k, v in pair_losses.items():
+                        total_losses[k] = total_losses.get(k, 0.0) + v / float(n_pairs)
+                return total_losses
 
         # Eval / Inference mode
         outputs: List[Dict[str, Any]] = []

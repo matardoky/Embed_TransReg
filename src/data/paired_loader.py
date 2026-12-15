@@ -6,7 +6,19 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+import numpy as np
+import torch
 from torch.utils.data import DataLoader, Dataset
+
+
+def _worker_init_fn(worker_id: int) -> None:
+    """Assign distinct NumPy RNG seeds across DataLoader workers."""
+    w_info = torch.utils.data.get_worker_info()
+    if w_info is not None and getattr(w_info.dataset, "mapper", None) is not None:
+        mapper = w_info.dataset.mapper
+        if hasattr(mapper, "_rng"):
+            base_seed = int(w_info.seed % (2**31))
+            mapper._rng = np.random.default_rng(base_seed + int(worker_id))
 
 
 class PairedMammogramDataset(Dataset):
@@ -47,5 +59,6 @@ def build_paired_dataloader(
         shuffle=bool(shuffle),
         num_workers=int(num_workers),
         collate_fn=paired_collate_fn,
+        worker_init_fn=_worker_init_fn if int(num_workers) > 0 else None,
         pin_memory=False,
     )
