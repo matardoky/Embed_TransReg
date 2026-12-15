@@ -7,6 +7,7 @@ import json
 import math
 import os
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -218,10 +219,11 @@ class TransRegTrainer:
             info = unfreeze_for_phase2(self.model)
 
         active_loader, n_active, n_total = _build_phase_loader(train_loader, phase=phase)
+        bs_pairs = getattr(active_loader, "batch_size", None) or 1
         mode_desc = "paired CC<->MLO warmup" if phase == 1 else "100% paired + mono-view end-to-end"
         print(
             f"=== Phase {phase}: trainable={info['trainable_params']:,}, frozen={info['frozen_params']:,} "
-            f"| active_records={n_active:,}/{n_total:,} ({mode_desc}) ==="
+            f"| active_records={n_active:,}/{n_total:,} | bs={bs_pairs} pairs ({bs_pairs * self.grad_accum} pairs/step) ({mode_desc}) ==="
         )
         if n_active == 0 or len(active_loader) == 0:
             print(f"Phase {phase}: 0 active records available; skipping Phase {phase}.")
@@ -257,6 +259,8 @@ class TransRegTrainer:
         self.model.train()
         micro_idx = 0
         optimizer.zero_grad(set_to_none=True)
+        step_losses: Dict[str, float] = {}
+        loss_window: Any = deque(maxlen=25)
         t0 = time.time()
 
         with _event_storage_ctx():
@@ -276,6 +280,8 @@ class TransRegTrainer:
 
                     grad_batches_in_pass += 1
                     micro_idx += 1
+                    for k, v in loss_dict.items():
+                        step_losses[k] = step_losses.get(k, 0.0) + float(v.detach().cpu()) / float(self.grad_accum)
                     scaler.scale(loss_total).backward()
                     if micro_idx % self.grad_accum == 0:
                         scaler.unscale_(optimizer)
@@ -288,12 +294,22 @@ class TransRegTrainer:
                         optimizer.zero_grad(set_to_none=True)
                         scheduler.step()
                         opt_step += 1
+                        loss_window.append(step_losses)
+                        step_losses = {}
 
                         cur_ep = epoch_offset + (opt_step / float(steps_per_epoch))
                         if opt_step % 25 == 0 or opt_step == total_opt_steps:
                             dt = time.time() - t0
-                            l_vals = {k: round(float(v.detach().cpu()), 4) for k, v in loss_dict.items()}
-                            print(f"[Ph{phase} step {opt_step}/{total_opt_steps} ep={cur_ep:.2f}] dt={dt:.1f}s losses={l_vals}")
+                            all_keys = sorted({k for row in loss_window for k in row.keys()})
+                            l_vals = {
+                                k: round(sum(row.get(k, 0.0) for row in loss_window) / max(len(loss_window), 1), 4)
+                                for k in all_keys
+                            }
+                            cur_lr = float(optimizer.param_groups[0]["lr"])
+                            print(
+                                f"[Ph{phase} step {opt_step}/{total_opt_steps} ep={cur_ep:.2f}] "
+                                f"dt={dt:.1f}s lr={cur_lr:.2e} losses_avg25={l_vals}"
+                            )
 
                         if (opt_step % eval_every_opt == 0) or (opt_step == total_opt_steps):
                             self._evaluate_val(cur_ep, phase=phase)

@@ -78,17 +78,17 @@ class MultiviewGeneralizedRCNN(nn.Module):
     def device(self) -> torch.device:
         return self.pixel_mean.device
 
-    def _preprocess_view(
+    def _preprocess_view_tensor(
         self, view_dict: Optional[Dict[str, Any]]
-    ) -> Tuple[Optional[Any], Optional[List[Any]], bool, Tuple[int, int], Tuple[int, int]]:
+    ) -> Optional[Dict[str, Any]]:
         if view_dict is None:
-            return None, None, False, (0, 0), (0, 0)
+            return None
 
         img_t = view_dict["image"].to(device=self.device, dtype=torch.float32)
         img_norm = (img_t - self.pixel_mean) / self.pixel_std
-        images = ImageList.from_tensors([img_norm], self.size_divisibility)
-        cur_sz = images.image_sizes[0]
-        orig_sz = (int(view_dict.get("orig_height") or cur_sz[0]), int(view_dict.get("orig_width") or cur_sz[1]))
+        raw_h, raw_w = int(img_norm.shape[-2]), int(img_norm.shape[-1])
+        cur_sz = (raw_h, raw_w)
+        orig_sz = (int(view_dict.get("orig_height") or raw_h), int(view_dict.get("orig_width") or raw_w))
         supervise = bool(view_dict.get("supervise", True))
 
         targets = None
@@ -108,20 +108,34 @@ class MultiviewGeneralizedRCNN(nn.Module):
             inst.gt_classes = labels
             targets = [inst]
 
-        return images, targets, supervise, cur_sz, orig_sz
+        return {
+            "img_norm": img_norm,
+            "targets": targets,
+            "supervise": supervise,
+            "cur_sz": cur_sz,
+            "orig_sz": orig_sz,
+        }
 
-    def _encode_view(
+    def _preprocess_view(
+        self, view_dict: Optional[Dict[str, Any]]
+    ) -> Tuple[Optional[Any], Optional[List[Any]], bool, Tuple[int, int], Tuple[int, int]]:
+        prep = self._preprocess_view_tensor(view_dict)
+        if prep is None:
+            return None, None, False, (0, 0), (0, 0)
+        images = ImageList.from_tensors([prep["img_norm"]], self.size_divisibility)
+        cur_sz = images.image_sizes[0]
+        return images, prep["targets"], prep["supervise"], cur_sz, prep["orig_sz"]
+
+    def _run_rpn_single_view(
         self,
-        images: Optional[Any],
+        images: Any,
+        features: Dict[str, torch.Tensor],
         targets: Optional[List[Any]],
         train_rpn: bool,
-    ) -> Tuple[Optional[Dict[str, torch.Tensor]], Optional[List[Any]], Dict[str, torch.Tensor]]:
-        if images is None:
-            return None, None, {}
-        features = self.backbone(images.tensor)
+    ) -> Tuple[List[Any], Dict[str, torch.Tensor]]:
         if train_rpn and self.training and targets is not None:
             proposals, rpn_losses = self.proposal_generator(images, features, targets)
-            return features, proposals, rpn_losses
+            return proposals, rpn_losses
         if self.training:
             # Companion view (supervise=False): extract FPN features with grad for cross-attention,
             # switch proposal_generator briefly to eval() so Detectron2 RPN does not assert gt_instances != None.
@@ -134,9 +148,21 @@ class MultiviewGeneralizedRCNN(nn.Module):
                     )
             finally:
                 self.proposal_generator.train(was_rpn_train)
-            return features, proposals, {}
+            return proposals, {}
         proposals, _ = self.proposal_generator(images, features, None)
-        return features, proposals, {}
+        return proposals, {}
+
+    def _encode_view(
+        self,
+        images: Optional[Any],
+        targets: Optional[List[Any]],
+        train_rpn: bool,
+    ) -> Tuple[Optional[Dict[str, torch.Tensor]], Optional[List[Any]], Dict[str, torch.Tensor]]:
+        if images is None:
+            return None, None, {}
+        features = self.backbone(images.tensor)
+        proposals, rpn_losses = self._run_rpn_single_view(images, features, targets, train_rpn=train_rpn)
+        return features, proposals, rpn_losses
 
     def forward_pair(self, pair_batch: List[Dict[str, Any]], compute_attn: bool = False) -> Any:
         """Forward a list of paired (CC, MLO) dictionaries."""
@@ -144,12 +170,53 @@ class MultiviewGeneralizedRCNN(nn.Module):
             with _ensure_event_storage():
                 total_losses: Dict[str, torch.Tensor] = {}
                 n_pairs = max(len(pair_batch), 1)
-                for pair in pair_batch:
-                    im_cc, tgt_cc, sup_cc, sz_cc, _ = self._preprocess_view(pair.get("cc"))
-                    im_mlo, tgt_mlo, sup_mlo, sz_mlo, _ = self._preprocess_view(pair.get("mlo"))
+                prep_slots: List[Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]] = []
+                flat_tensors: List[torch.Tensor] = []
+                flat_indices: List[Tuple[Optional[int], Optional[int]]] = []
 
-                    feat_cc, prop_cc, rpn_loss_cc = self._encode_view(im_cc, tgt_cc, train_rpn=sup_cc)
-                    feat_mlo, prop_mlo, rpn_loss_mlo = self._encode_view(im_mlo, tgt_mlo, train_rpn=sup_mlo)
+                for pair in pair_batch:
+                    p_cc = self._preprocess_view_tensor(pair.get("cc"))
+                    p_mlo = self._preprocess_view_tensor(pair.get("mlo"))
+                    idx_cc: Optional[int] = None
+                    idx_mlo: Optional[int] = None
+                    if p_cc is not None:
+                        idx_cc = len(flat_tensors)
+                        flat_tensors.append(p_cc["img_norm"])
+                    if p_mlo is not None:
+                        idx_mlo = len(flat_tensors)
+                        flat_tensors.append(p_mlo["img_norm"])
+                    prep_slots.append((p_cc, p_mlo))
+                    flat_indices.append((idx_cc, idx_mlo))
+
+                if not flat_tensors:
+                    return total_losses
+
+                # Single batched ResNet-101-FPN backbone forward across all views in micro-batch
+                batched_images = ImageList.from_tensors(flat_tensors, self.size_divisibility)
+                all_feats = self.backbone(batched_images.tensor)
+
+                for (p_cc, p_mlo), (idx_cc, idx_mlo) in zip(prep_slots, flat_indices):
+                    feat_cc = prop_cc = tgt_cc = sz_cc = None
+                    rpn_loss_cc: Dict[str, torch.Tensor] = {}
+                    sup_cc = False
+                    if p_cc is not None and idx_cc is not None:
+                        sz_cc = batched_images.image_sizes[idx_cc]
+                        im_cc = ImageList(batched_images.tensor[idx_cc : idx_cc + 1], [sz_cc])
+                        feat_cc = {lvl: t[idx_cc : idx_cc + 1] for lvl, t in all_feats.items()}
+                        sup_cc = bool(p_cc["supervise"])
+                        tgt_cc = p_cc["targets"]
+                        prop_cc, rpn_loss_cc = self._run_rpn_single_view(im_cc, feat_cc, tgt_cc, train_rpn=sup_cc)
+
+                    feat_mlo = prop_mlo = tgt_mlo = sz_mlo = None
+                    rpn_loss_mlo: Dict[str, torch.Tensor] = {}
+                    sup_mlo = False
+                    if p_mlo is not None and idx_mlo is not None:
+                        sz_mlo = batched_images.image_sizes[idx_mlo]
+                        im_mlo = ImageList(batched_images.tensor[idx_mlo : idx_mlo + 1], [sz_mlo])
+                        feat_mlo = {lvl: t[idx_mlo : idx_mlo + 1] for lvl, t in all_feats.items()}
+                        sup_mlo = bool(p_mlo["supervise"])
+                        tgt_mlo = p_mlo["targets"]
+                        prop_mlo, rpn_loss_mlo = self._run_rpn_single_view(im_mlo, feat_mlo, tgt_mlo, train_rpn=sup_mlo)
 
                     roi_losses = self.roi_heads.forward_pair_train_d2(
                         features_cc=feat_cc,

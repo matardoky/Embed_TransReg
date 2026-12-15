@@ -608,3 +608,112 @@ def test_v2_phase2_reloads_best_phase1_not_epoch0_random_crossview(tmp_path: Pat
     assert not torch.allclose(m.phase2_start_cv_weight, torch.full_like(m.phase2_start_cv_weight, 0.1234))
     assert torch.allclose(m.phase2_start_cv_weight, ep05_cv_snapshot["w"])
     assert res["best_val_froc"] == 0.595
+
+
+def test_batched_pair_forward_runs_single_backbone_call_for_multiple_pairs(monkeypatch):
+    """Verify forward_pair batches all views in a micro-batch into 1 backbone call + preserves companion RPN eval."""
+    import src.modeling.transreg_rcnn as rcnn_mod
+
+    class FakeImageList:
+        def __init__(self, tensor, image_sizes):
+            self.tensor = tensor
+            self.image_sizes = list(image_sizes)
+
+        @classmethod
+        def from_tensors(cls, tensors, size_divisibility=0):
+            max_h = max(int(t.shape[-2]) for t in tensors)
+            max_w = max(int(t.shape[-1]) for t in tensors)
+            if size_divisibility > 1:
+                stride = int(size_divisibility)
+                max_h = ((max_h + stride - 1) // stride) * stride
+                max_w = ((max_w + stride - 1) // stride) * stride
+            batch = tensors[0].new_zeros((len(tensors), int(tensors[0].shape[0]), max_h, max_w))
+            sizes = []
+            for i, t in enumerate(tensors):
+                h, w = int(t.shape[-2]), int(t.shape[-1])
+                batch[i, :, :h, :w] = t
+                sizes.append((h, w))
+            return cls(batch, sizes)
+
+    class FakeBoxes:
+        def __init__(self, t):
+            self.tensor = t
+
+    class FakeInstances:
+        def __init__(self, image_size):
+            self.image_size = image_size
+            self.gt_boxes = None
+            self.gt_classes = None
+
+    monkeypatch.setattr(rcnn_mod, "ImageList", FakeImageList)
+    monkeypatch.setattr(rcnn_mod, "Boxes", FakeBoxes)
+    monkeypatch.setattr(rcnn_mod, "Instances", FakeInstances)
+
+    class CountingBackbone(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(3, 8, 3, padding=1)
+            self.calls = 0
+            self.last_batch_size = 0
+
+        def forward(self, x):
+            self.calls += 1
+            self.last_batch_size = int(x.shape[0])
+            return {"p2": self.conv(x)}
+
+    class StrictRPN(torch.nn.Module):
+        def forward(self, images, features, gt_instances=None):
+            assert not self.training or gt_instances is not None, "RPN requires gt_instances in training!"
+            assert int(images.tensor.shape[0]) == 1 and int(features["p2"].shape[0]) == 1
+            return ["prop"], ({"loss_rpn_cls": features["p2"].pow(2).mean()} if self.training else {})
+
+    class CapturingROIHeads(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(1))
+            self.calls = 0
+            self.seen_sizes = []
+
+        def forward_pair_train_d2(
+            self, features_cc, proposals_cc, targets_cc, supervise_cc, size_cc,
+            features_mlo, proposals_mlo, targets_mlo, supervise_mlo, size_mlo,
+        ):
+            self.calls += 1
+            self.seen_sizes.append((size_cc, size_mlo))
+            assert features_cc["p2"].shape[0] == 1 and features_cc["p2"].requires_grad
+            loss = features_cc["p2"].pow(2).mean() * self.w.pow(2).sum()
+            if features_mlo is not None:
+                assert features_mlo["p2"].shape[0] == 1 and features_mlo["p2"].requires_grad
+                loss = loss + 0.5 * features_mlo["p2"].pow(2).mean()
+            return {"loss_cls": loss}
+
+    bb = CountingBackbone()
+    rpn = StrictRPN()
+    roi = CapturingROIHeads()
+    rcnn = MultiviewGeneralizedRCNN(backbone=bb, proposal_generator=rpn, roi_heads=roi, size_divisibility=4)
+    rcnn.train()
+
+    pair_batch = [
+        {
+            "pair_id": "p1",
+            "cc": {"image": torch.randn(3, 16, 12), "boxes_xyxy": torch.tensor([[1.0, 2.0, 8.0, 9.0]]), "labels": torch.tensor([0]), "supervise": True},
+            "mlo": {"image": torch.randn(3, 14, 10), "supervise": False},
+        },
+        {
+            "pair_id": "p2",
+            "cc": {"image": torch.randn(3, 20, 14), "boxes_xyxy": torch.zeros((0, 4)), "labels": torch.zeros((0,), dtype=torch.int64), "supervise": True},
+            "mlo": None,
+        },
+    ]
+
+    losses = rcnn.forward_pair(pair_batch)
+    assert bb.calls == 1, "All 3 views across 2 pairs must run in 1 batched backbone forward!"
+    assert bb.last_batch_size == 3
+    assert roi.calls == 2
+    assert roi.seen_sizes == [((16, 12), (14, 10)), ((20, 14), None)]
+    assert rpn.training is True
+
+    total = sum(losses.values())
+    assert torch.isfinite(total)
+    total.backward()
+    assert bb.conv.weight.grad is not None

@@ -44,6 +44,7 @@ data:
   use_lesion_aware_crop: false
   lesion_crop_prob: 0.0
   lesion_crop_scale: [0.65, 0.90]
+  train_batch_size: 2
   num_workers: 2
 
 model:
