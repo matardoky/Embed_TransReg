@@ -8,11 +8,12 @@ import math
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
 from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
+from torch.utils.data import DataLoader, Subset
 from tqdm.auto import tqdm
 
 from src.evaluation.clinical_froc import evaluate_multiview_predictions
@@ -74,6 +75,52 @@ def predict_pairs(
     return preds_by_id
 
 
+def _is_pair_monoview(pair: Dict[str, Any]) -> bool:
+    """Return True if a pair record is explicitly single-view (missing CC or MLO)."""
+    if "has_both_views" in pair:
+        return not bool(pair["has_both_views"])
+    if "cc" in pair or "mlo" in pair:
+        return (pair.get("cc") is None) or (pair.get("mlo") is None)
+    return False
+
+
+def _is_monoview_only_batch(pair_batch: List[Dict[str, Any]]) -> bool:
+    return bool(pair_batch) and all(_is_pair_monoview(p) for p in pair_batch)
+
+
+def _build_phase_loader(train_loader: Any, phase: int) -> Tuple[Any, int, int]:
+    """Build phase-appropriate loader: Phase 1 filters to paired CC<->MLO; Phase 2 trains 100% (paired + mono-view)."""
+    if isinstance(train_loader, DataLoader) and hasattr(train_loader.dataset, "pairs"):
+        pairs = train_loader.dataset.pairs
+        n_total = len(pairs)
+        if phase == 1:
+            paired_idx = [i for i, pr in enumerate(pairs) if not _is_pair_monoview(pr)]
+            if len(paired_idx) == 0:
+                return [], 0, n_total
+            if len(paired_idx) < n_total:
+                sub_loader = DataLoader(
+                    Subset(train_loader.dataset, paired_idx),
+                    batch_size=train_loader.batch_size or 1,
+                    shuffle=True,
+                    num_workers=train_loader.num_workers,
+                    collate_fn=train_loader.collate_fn,
+                    worker_init_fn=train_loader.worker_init_fn,
+                    pin_memory=train_loader.pin_memory,
+                )
+                return sub_loader, len(paired_idx), n_total
+        return train_loader, n_total, n_total
+
+    if isinstance(train_loader, list):
+        n_total = len(train_loader)
+        if phase == 1:
+            paired_batches = [b for b in train_loader if not _is_monoview_only_batch(b)]
+            return paired_batches, len(paired_batches), n_total
+        return train_loader, n_total, n_total
+
+    n_len = len(train_loader)
+    return train_loader, n_len, n_len
+
+
 class TransRegTrainer:
     """Two-phase trainer: Phase 1 frozen warmup + Phase 2 end-to-end differential fine-tuning."""
 
@@ -101,6 +148,8 @@ class TransRegTrainer:
 
         self.best_val_froc = -1.0
         self.best_epoch = 0.0
+        self.best_p1_froc = -1.0
+        self.best_p1_epoch = 0.0
         self.val_history: List[Dict[str, Any]] = []
 
     def _atomic_save_ckpt(self, path: Path, payload: Dict[str, Any]) -> None:
@@ -131,6 +180,13 @@ class TransRegTrainer:
             f"(0.5/1/2FP={cm['sens_0.5fp']:.3f}/{cm['sens_1.0fp']:.3f}/{cm['sens_2.0fp']:.3f}) | "
             f"Cancer@1FP={cm['cancer_sens_1.0fp']:.4f} | AP50={cm['ap50']:.4f}"
         )
+        if phase == 1 and score > self.best_p1_froc:
+            self.best_p1_froc = score
+            self.best_p1_epoch = epoch_tag
+            self._atomic_save_ckpt(
+                self.run_dir / "model_best_phase1.pth",
+                {"model": self.model.state_dict(), "best_p1_froc": score, "epoch": epoch_tag, "phase": 1},
+            )
         if score > self.best_val_froc:
             self.best_val_froc = score
             self.best_epoch = epoch_tag
@@ -160,10 +216,19 @@ class TransRegTrainer:
             info = freeze_for_phase1(self.model)
         else:
             info = unfreeze_for_phase2(self.model)
-        print(f"=== Phase {phase}: trainable={info['trainable_params']:,}, frozen={info['frozen_params']:,} ===")
+
+        active_loader, n_active, n_total = _build_phase_loader(train_loader, phase=phase)
+        mode_desc = "paired CC<->MLO warmup" if phase == 1 else "100% paired + mono-view end-to-end"
+        print(
+            f"=== Phase {phase}: trainable={info['trainable_params']:,}, frozen={info['frozen_params']:,} "
+            f"| active_records={n_active:,}/{n_total:,} ({mode_desc}) ==="
+        )
+        if n_active == 0 or len(active_loader) == 0:
+            print(f"Phase {phase}: 0 active records available; skipping Phase {phase}.")
+            return epoch_offset
 
         optimizer = build_phase_optimizer(self.model, phase=phase, cfg_dict=self.cfg_dict)
-        steps_per_epoch = max(1, math.ceil(len(train_loader) / self.grad_accum))
+        steps_per_epoch = max(1, math.ceil(len(active_loader) / self.grad_accum))
         total_opt_steps = max(1, int(round(num_epochs * steps_per_epoch)))
         warmup_ratio = float(self.tcfg.get("warmup_ratio", 0.10))
         warmup_steps = int(round(warmup_ratio * total_opt_steps)) if total_opt_steps >= 4 else 0
@@ -196,15 +261,21 @@ class TransRegTrainer:
 
         with _event_storage_ctx():
             while opt_step < total_opt_steps:
-                for pair_batch in train_loader:
-                    micro_idx += 1
+                grad_batches_in_pass = 0
+                for pair_batch in active_loader:
+                    if phase == 1 and _is_monoview_only_batch(pair_batch):
+                        continue
                     with _amp_autocast(enabled=self.use_amp):
                         loss_dict = self.model.forward_pair(pair_batch)
                         loss_total = sum(loss_dict.values()) / float(self.grad_accum)
 
                     if not torch.isfinite(loss_total):
                         raise RuntimeError(f"Non-finite loss detected in Phase {phase} opt_step={opt_step}: {loss_dict}")
+                    if not loss_total.requires_grad:
+                        continue
 
+                    grad_batches_in_pass += 1
+                    micro_idx += 1
                     scaler.scale(loss_total).backward()
                     if micro_idx % self.grad_accum == 0:
                         scaler.unscale_(optimizer)
@@ -239,11 +310,16 @@ class TransRegTrainer:
                                     "cur_ep": cur_ep,
                                     "best_val_froc": self.best_val_froc,
                                     "best_epoch": self.best_epoch,
+                                    "best_p1_froc": self.best_p1_froc,
+                                    "best_p1_epoch": self.best_p1_epoch,
                                     "val_history": self.val_history,
                                 },
                             )
                         if opt_step >= total_opt_steps:
                             break
+                if grad_batches_in_pass == 0:
+                    print(f"Phase {phase}: 0 batches produced trainable gradients; ending Phase {phase} early.")
+                    break
         return epoch_offset + float(num_epochs)
 
     def fit(self, train_loader: Any) -> Dict[str, Any]:
@@ -256,6 +332,8 @@ class TransRegTrainer:
             self.model.load_state_dict(resume_ckpt["model"], strict=True)
             self.best_val_froc = float(resume_ckpt.get("best_val_froc", -1.0))
             self.best_epoch = float(resume_ckpt.get("best_epoch", 0.0))
+            self.best_p1_froc = float(resume_ckpt.get("best_p1_froc", -1.0))
+            self.best_p1_epoch = float(resume_ckpt.get("best_p1_epoch", 0.0))
             self.val_history = list(resume_ckpt.get("val_history", []))
             start_phase = int(resume_ckpt.get("phase", 1))
             print(
@@ -266,7 +344,7 @@ class TransRegTrainer:
             print("Running Epoch 0.0 warm-start sanity evaluation on Val...")
             self._evaluate_val(0.0, phase=0)
 
-        p1_ep = float(self.tcfg.get("phase1_epochs", 2.0))
+        p1_ep = float(self.tcfg.get("phase1_epochs", 1.5))
         p2_ep = float(self.tcfg.get("phase2_epochs", 6.0))
 
         if start_phase <= 1:
@@ -278,14 +356,22 @@ class TransRegTrainer:
                 resume_ckpt=resume_ckpt,
             )
             resume_ckpt = None
-            # Reload model_best.pth before Phase 2 so end-to-end fine-tuning starts from best Val FROC
+            # Reload best Phase-1 warmed checkpoint (NEVER reload phase==0 pre-warmup random Crossview!)
+            best_p1 = self.run_dir / "model_best_phase1.pth"
             best_p = self.run_dir / "model_best.pth"
-            if best_p.is_file():
-                b_ck = torch.load(str(best_p), map_location="cpu", weights_only=False)
-                self.model.load_state_dict(b_ck["model"], strict=True)
+            if best_p1.is_file():
+                b1_ck = torch.load(str(best_p1), map_location="cpu", weights_only=False)
+                self.model.load_state_dict(b1_ck["model"], strict=True)
                 print(
-                    f"Reloaded model_best.pth (Val FROC={self.best_val_froc:.4f} @ ep {self.best_epoch:.2f}) before Phase 2."
+                    f"Reloaded model_best_phase1.pth (Phase-1 Val FROC={self.best_p1_froc:.4f} @ ep {self.best_p1_epoch:.2f}) before Phase 2."
                 )
+            elif best_p.is_file():
+                b_ck = torch.load(str(best_p), map_location="cpu", weights_only=False)
+                if int(b_ck.get("phase", 1)) >= 1:
+                    self.model.load_state_dict(b_ck["model"], strict=True)
+                    print(
+                        f"Reloaded model_best.pth (Val FROC={self.best_val_froc:.4f} @ ep {self.best_epoch:.2f}) before Phase 2."
+                    )
         else:
             cur_offset = p1_ep
 

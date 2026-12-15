@@ -12,11 +12,14 @@ from torch.utils.data import DataLoader, Dataset
 
 
 def _worker_init_fn(worker_id: int) -> None:
-    """Assign distinct NumPy RNG seeds across DataLoader workers."""
+    """Assign distinct NumPy RNG seeds across DataLoader workers (supports Subset wrappers)."""
     w_info = torch.utils.data.get_worker_info()
-    if w_info is not None and getattr(w_info.dataset, "mapper", None) is not None:
-        mapper = w_info.dataset.mapper
-        if hasattr(mapper, "_rng"):
+    if w_info is not None:
+        ds = w_info.dataset
+        while hasattr(ds, "dataset"):
+            ds = ds.dataset
+        mapper = getattr(ds, "mapper", None)
+        if mapper is not None and hasattr(mapper, "_rng"):
             base_seed = int(w_info.seed % (2**31))
             mapper._rng = np.random.default_rng(base_seed + int(worker_id))
 

@@ -106,7 +106,19 @@ def build_paper_comparison_table(
             "AP25": 0.4405,
             "Cancer_FROC": 0.4551,
             "Composite": 0.4379,
-        }
+        },
+        {
+            "Modele": "08e Faster R-CNN R101-FPN + TTA+WBF (Mono-Vue 16-bit)",
+            "Vues": "Mono (CC / MLO, 6x TTA)",
+            "FROC_Mean": 0.5998,
+            "Sens_0.5FP": None,
+            "Sens_1.0FP": 0.6064,
+            "Sens_2.0FP": None,
+            "AP50": 0.2825,
+            "AP25": None,
+            "Cancer_FROC": None,
+            "Composite": None,
+        },
     ]
 
     if drive_base_dir:
@@ -118,7 +130,7 @@ def build_paper_comparison_table(
                 s08c = json.loads(sorted(cand_08c)[-1].read_text(encoding="utf-8")).get("clinical", {})
                 rows.append(
                     {
-                        "Modele": "08c Detrex DINO-R50 (Mono-Vue 16-bit)",
+                        "Modele": "08c Detrex DETR-R101 (Mono-Vue 16-bit)",
                         "Vues": "Mono (CC / MLO)",
                         "FROC_Mean": s08c.get("froc_mean"),
                         "Sens_0.5FP": s08c.get("sens_0.5fp"),

@@ -412,3 +412,199 @@ def test_v2_synchronized_pair_hflip_and_phase2_reloads_best(tmp_path: Path):
     trainer.best_val_froc = 0.60
     trainer.fit(loader)
     assert m.phase2_saw_best_weight is True
+
+
+def test_v2_phase1_skips_monoview_without_crash_and_phase2_trains_all_monoviews(tmp_path: Path):
+    """Verify Phase 1 warms Crossview on paired records without crashing on mono-views, and Phase 2 trains 100% of mono-views."""
+    heads = TransRegROIHeads(
+        crossview_cfg={"d_model": 64, "nhead": 4, "num_layers": 1, "dim_feedforward": 128, "layerscale_init": 1e-2},
+        standalone_in_channels=8,
+        standalone_num_classes=1,
+    )
+
+    class RealisticMixedDetector(torch.nn.Module):
+        def __init__(self, roi):
+            super().__init__()
+            self.backbone = torch.nn.Conv2d(3, 8, 3, padding=1)
+            self.roi_heads = roi
+            self.ph1_mono_calls = 0
+            self.ph1_paired_calls = 0
+            self.ph2_mono_calls = 0
+            self.ph2_paired_calls = 0
+
+        def forward_pair(self, pair_batch, compute_attn=False):
+            in_phase2 = self.backbone.weight.requires_grad
+            total_losses = {}
+            for pair in pair_batch:
+                is_mono = not bool(pair["has_both_views"])
+                if in_phase2:
+                    if is_mono:
+                        self.ph2_mono_calls += 1
+                    else:
+                        self.ph2_paired_calls += 1
+                else:
+                    if is_mono:
+                        self.ph1_mono_calls += 1
+                    else:
+                        self.ph1_paired_calls += 1
+
+                feat_map_cc = self.backbone(pair["cc_img"])
+                pooled_cc = torch.nn.functional.adaptive_avg_pool2d(feat_map_cc, (7, 7)).repeat(4, 1, 1, 1)
+                boxes_cc = torch.tensor(
+                    [[10.0, 10.0, 40.0, 40.0], [20.0, 20.0, 60.0, 60.0], [5.0, 5.0, 30.0, 30.0], [50.0, 50.0, 90.0, 90.0]],
+                    dtype=torch.float32,
+                )
+                props_cc = [{"gt_classes": torch.tensor([0, 1, 1, 1]), "gt_deltas": torch.zeros(4, 4)}]
+
+                if not is_mono:
+                    feat_map_mlo = self.backbone(pair["mlo_img"])
+                    pooled_mlo = torch.nn.functional.adaptive_avg_pool2d(feat_map_mlo, (7, 7)).repeat(4, 1, 1, 1)
+                    boxes_mlo = boxes_cc.clone()
+                    props_mlo = [{"gt_classes": torch.tensor([0, 1, 1, 1]), "gt_deltas": torch.zeros(4, 4)}]
+                    sup_mlo = True
+                else:
+                    pooled_mlo = None
+                    boxes_mlo = None
+                    props_mlo = None
+                    sup_mlo = False
+
+                out = self.roi_heads.forward_pair_standalone(
+                    pooled_cc=pooled_cc,
+                    boxes_cc=boxes_cc,
+                    size_cc=(128, 128),
+                    proposals_cc=props_cc,
+                    supervise_cc=True,
+                    pooled_mlo=pooled_mlo,
+                    boxes_mlo=boxes_mlo,
+                    size_mlo=(128, 128) if not is_mono else None,
+                    proposals_mlo=props_mlo,
+                    supervise_mlo=sup_mlo,
+                )
+                for k, v in out["losses"].items():
+                    total_losses[k] = total_losses.get(k, 0.0) + v / len(pair_batch)
+            return total_losses
+
+    class MixedPairDataset(torch.utils.data.Dataset):
+        def __init__(self):
+            torch.manual_seed(11)
+            self.pairs = [
+                {"pair_id": "pair_1", "has_both_views": True, "cc_img": torch.randn(1, 3, 16, 16), "mlo_img": torch.randn(1, 3, 16, 16)},
+                {"pair_id": "mono_1", "has_both_views": False, "cc_img": torch.randn(1, 3, 16, 16), "mlo_img": None},
+                {"pair_id": "pair_2", "has_both_views": True, "cc_img": torch.randn(1, 3, 16, 16), "mlo_img": torch.randn(1, 3, 16, 16)},
+                {"pair_id": "mono_2", "has_both_views": False, "cc_img": torch.randn(1, 3, 16, 16), "mlo_img": None},
+            ]
+
+        def __len__(self):
+            return len(self.pairs)
+
+        def __getitem__(self, idx):
+            return self.pairs[idx]
+
+    ds = MixedPairDataset()
+    loader = torch.utils.data.DataLoader(ds, batch_size=1, shuffle=False, num_workers=0, collate_fn=lambda b: b)
+
+    det = RealisticMixedDetector(heads)
+    gamma_before = det.roi_heads.crossview.gamma_cc.detach().clone()
+    bb_before = det.backbone.weight.detach().clone()
+
+    cfg = {
+        "training": {
+            "phase1_epochs": 1.0,
+            "phase1_lr": 1e-3,
+            "phase1_weight_decay": 1e-3,
+            "phase2_epochs": 1.0,
+            "phase2_lr_backbone": 1e-3,
+            "phase2_lr_head": 1e-3,
+            "phase2_weight_decay": 1e-3,
+            "grad_accum_steps": 2,
+            "amp": False,
+            "eval_every_epochs": 1.0,
+            "run_epoch0_baseline_check": False,
+        },
+        "evaluation": {"iou_froc": 0.2, "iou_ap50": 0.5, "iou_ap25": 0.25},
+    }
+    trainer = TransRegTrainer(det, cfg_dict=cfg, run_dir=tmp_path / "run_mixed")
+    trainer.fit(loader)
+
+    # Phase 1 skipped mono-views cleanly (no crash!) and warmed Crossview on paired samples
+    assert det.ph1_mono_calls == 0
+    assert det.ph1_paired_calls == 2
+    assert not torch.allclose(det.roi_heads.crossview.gamma_cc, gamma_before)
+
+    # Phase 2 trained 100% of records: BOTH paired (2) AND all mono-view records (2)!
+    assert det.ph2_paired_calls == 2
+    assert det.ph2_mono_calls == 2
+    assert not torch.allclose(det.backbone.weight, bb_before)
+
+
+def test_v2_phase2_reloads_best_phase1_not_epoch0_random_crossview(tmp_path: Path):
+    """If Epoch 0.0 (phase=0) slightly outscores Phase 1, Phase 2 MUST start from best Phase-1 warmed Crossview, not Epoch 0.0."""
+    class TrackedModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.backbone = torch.nn.Linear(2, 2)
+            self.roi_heads = torch.nn.Module()
+            self.roi_heads.crossview = torch.nn.Linear(2, 2)
+            with torch.no_grad():
+                self.roi_heads.crossview.weight.fill_(0.1234)  # pre-warmup random marker
+            self.phase2_start_cv_weight = None
+
+        def forward_pair(self, pair_batch, compute_attn=False):
+            if self.backbone.weight.requires_grad and self.phase2_start_cv_weight is None:
+                self.phase2_start_cv_weight = self.roi_heads.crossview.weight.detach().clone()
+            return {"loss_cls": (self.roi_heads.crossview.weight - 1.0).pow(2).sum() + (self.backbone.weight * 0.0).sum()}
+
+    m = TrackedModel()
+    run_d = tmp_path / "run_p1_guard"
+    cfg = {
+        "training": {
+            "phase1_epochs": 1.0,
+            "phase1_lr": 5e-2,
+            "phase2_epochs": 1.0,
+            "phase2_lr_backbone": 1e-4,
+            "phase2_lr_head": 1e-4,
+            "grad_accum_steps": 1,
+            "amp": False,
+            "eval_every_epochs": 0.5,
+            "run_epoch0_baseline_check": True,
+        },
+        "evaluation": {"iou_froc": 0.2, "iou_ap50": 0.5, "iou_ap25": 0.25},
+    }
+    trainer = TransRegTrainer(m, cfg_dict=cfg, run_dir=run_d)
+
+    # Mock _evaluate_val: Epoch 0.0 scores 0.5900; Phase 1 ep 0.5 scores 0.5880 (best of Phase 1), ep 1.0 scores 0.5850; Phase 2 scores 0.5950
+    scripted_scores = [0.5900, 0.5880, 0.5850, 0.5920, 0.5950]
+    call_idx = {"i": 0}
+    ep05_cv_snapshot = {}
+
+    def _fake_eval(epoch_tag: float, phase: int):
+        sc = scripted_scores[min(call_idx["i"], len(scripted_scores) - 1)]
+        call_idx["i"] += 1
+        if phase == 1 and abs(epoch_tag - 0.5) < 1e-6:
+            ep05_cv_snapshot["w"] = trainer.model.roi_heads.crossview.weight.detach().clone()
+        trainer.val_history.append({"phase": phase, "half_epoch": round(epoch_tag, 2), "froc_mean": sc})
+        if phase == 1 and sc > trainer.best_p1_froc:
+            trainer.best_p1_froc = sc
+            trainer.best_p1_epoch = epoch_tag
+            trainer._atomic_save_ckpt(
+                trainer.run_dir / "model_best_phase1.pth",
+                {"model": trainer.model.state_dict(), "best_p1_froc": sc, "epoch": epoch_tag, "phase": 1},
+            )
+        if sc > trainer.best_val_froc:
+            trainer.best_val_froc = sc
+            trainer.best_epoch = epoch_tag
+            trainer._atomic_save_ckpt(
+                trainer.run_dir / "model_best.pth",
+                {"model": trainer.model.state_dict(), "best_val_froc": sc, "epoch": epoch_tag, "phase": phase},
+            )
+        return {"clinical": {"froc_mean": sc}}
+
+    trainer._evaluate_val = _fake_eval  # type: ignore[method-assign]
+    loader = [[{"pair_id": "p1", "has_both_views": True}], [{"pair_id": "p2", "has_both_views": True}]]
+    res = trainer.fit(loader)
+
+    # Phase 2 MUST start from Phase-1 ep 0.5 warmed weights (NOT Epoch 0.0's 0.1234!)
+    assert m.phase2_start_cv_weight is not None
+    assert not torch.allclose(m.phase2_start_cv_weight, torch.full_like(m.phase2_start_cv_weight, 0.1234))
+    assert torch.allclose(m.phase2_start_cv_weight, ep05_cv_snapshot["w"])
+    assert res["best_val_froc"] == 0.595
