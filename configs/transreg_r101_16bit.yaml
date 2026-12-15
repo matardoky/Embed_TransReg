@@ -1,4 +1,4 @@
-# Configuration TransReg 16-bit Multi-Vue (CC <-> MLO) — ResNet-101-FPN
+# Configuration TransReg 16-bit Multi-Vue (CC <-> MLO) — ResNet-101-FPN (v2 aligned with levi3001/multiview-mamo)
 project_name: "embed_transreg_16bit"
 seed: 42
 
@@ -14,7 +14,7 @@ paths:
   local_images_dir: "/content/det_dataset/images"
   local_companion_dir: "/content/det_dataset/companion_images"
   multiview_out_dir: "/content/drive/MyDrive/EMBED_Dataset/outputs/09_transreg_multiview_16bit/pairs_json"
-  run_dir: "/content/drive/MyDrive/EMBED_Dataset/outputs/09_transreg_multiview_16bit/r101_fpn_transreg_warm08d"
+  run_dir: "/content/drive/MyDrive/EMBED_Dataset/outputs/09_transreg_multiview_16bit/r101_fpn_transreg_v2_warm08d"
   init_08d_ckpt: "/content/drive/MyDrive/EMBED_Dataset/outputs/08d_detection_faster_rcnn_16bit/train_val_test/cfg_tvt_scr_dx_faster_rcnn_R_101_FPN_3x_frz0_mw16_1class_mass_defres_coco_paug_lcrop/model_best.pth"
 
 data:
@@ -30,12 +30,13 @@ data:
   max_size_train: 1333
   min_size_test: 800
   max_size_test: 1333
+  # FlipH synchronise sur la paire (CC, MLO) pour preserver l'axe paroi -> mamelon ; crop local desactive
   use_horizontal_flip: true
   use_vertical_flip: false
   use_photometric_aug: true
   photometric_aug_prob: 0.80
-  use_lesion_aware_crop: true
-  lesion_crop_prob: 0.35
+  use_lesion_aware_crop: false
+  lesion_crop_prob: 0.0
   lesion_crop_scale: [0.65, 0.90]
   num_workers: 2
 
@@ -46,27 +47,31 @@ model:
   class_names: ["Mass"]
   d_model: 1024
   nhead: 8
-  num_layers: 2
+  # Aligne sur levi3001/multiview-mamo/detection/transformer.py (num_decoder_layers=1)
+  num_layers: 1
   dim_feedforward: 2048
-  dropout: 0.1
+  dropout: 0.15
   use_self_attn: false
   layerscale_init: 1.0e-3
-  top_k_proposals_train_companion: 128
-  top_k_proposals_infer: 128
+  pos_scale: 1000.0
+  # 512 propositions RPN pures (sans injection GT) en memoire K/V Train et en Inference
+  top_k_proposals_train_companion: 512
+  top_k_proposals_infer: 512
   roi_score_thresh_test: 0.005
   roi_nms_thresh_test: 0.50
   roi_detections_per_img: 100
 
 training:
-  # Phase 1 : gel du backbone + RPN (warm-start 08d preserve), apprentissage Crossview + box_predictor
-  phase1_epochs: 2.0
-  phase1_lr: 1.0e-4
-  phase1_weight_decay: 1.0e-4
-  # Phase 2 : degel complet end-to-end avec LR differentiels
+  # Phase 1 : gel complet backbone + RPN + box_head + box_predictor ; warmup Crossview seul
+  phase1_epochs: 1.5
+  phase1_lr: 5.0e-5
+  phase1_weight_decay: 1.0e-3
+  # Phase 2 : rechargement model_best.pth + degel complet (backbone/box_predictor=1e-5 comme TransReg)
   phase2_epochs: 6.0
   phase2_lr_backbone: 1.0e-5
-  phase2_lr_head: 5.0e-5
-  phase2_weight_decay: 1.0e-4
+  phase2_lr_head: 3.0e-5
+  phase2_weight_decay: 1.0e-3
+  warmup_ratio: 0.10
   grad_accum_steps: 4
   amp: true
   clip_grad_norm: 1.0

@@ -1,8 +1,7 @@
-"""Sinusoidal 2D positional encoding on normalized proposal centers (cx/W, cy/H)."""
+"""Sinusoidal 2D positional encoding on normalized proposal centers scaled to [0, 1000]."""
 
 from __future__ import annotations
 
-import math
 from typing import Sequence, Tuple
 
 import torch
@@ -12,8 +11,9 @@ import torch.nn as nn
 class PositionEmbeddingSine(nn.Module):
     """2D sinusoidal positional embedding for RoI proposal centers.
 
-    Produces (N, 2 * num_pos_feats) embeddings aligned with d_model=1024
-    when num_pos_feats=512, matching levi3001/multiview-mamo.
+    Matches levi3001/multiview-mamo/detection/position_encoding.py frequency spectrum
+    (coordinates in [0, 1000] divided by 10000^(2k/512)) while remaining invariant
+    to multi-scale image resizing via (cx / W) * scale, (cy / H) * scale.
     """
 
     def __init__(
@@ -29,7 +29,8 @@ class PositionEmbeddingSine(nn.Module):
         self.normalize = bool(normalize)
         if scale is not None and not normalize:
             raise ValueError("normalize should be True when scale is passed")
-        self.scale = float(2.0 * math.pi if scale is None else scale)
+        # Default scale=1000.0 matches official TransReg pixel-coordinate frequency range [0, ~1000]
+        self.scale = float(1000.0 if scale is None else scale)
 
     def forward(self, boxes_xyxy: torch.Tensor, image_size: Tuple[int, int]) -> torch.Tensor:
         """Encode proposal box centers for one image.
@@ -45,13 +46,16 @@ class PositionEmbeddingSine(nn.Module):
         if n_boxes == 0:
             return torch.zeros((0, out_dim), dtype=boxes_xyxy.dtype, device=boxes_xyxy.device)
 
-        h_im, w_im = float(max(int(image_size[0]), 1)), float(max(int(image_size[1]), 1))
-        cx = (0.5 * (boxes_xyxy[:, 0] + boxes_xyxy[:, 2]) / w_im).clamp(0.0, 1.0)
-        cy = (0.5 * (boxes_xyxy[:, 1] + boxes_xyxy[:, 3]) / h_im).clamp(0.0, 1.0)
+        cx_raw = 0.5 * (boxes_xyxy[:, 0] + boxes_xyxy[:, 2])
+        cy_raw = 0.5 * (boxes_xyxy[:, 1] + boxes_xyxy[:, 3])
 
         if self.normalize:
-            cx = cx * self.scale
-            cy = cy * self.scale
+            h_im, w_im = float(max(int(image_size[0]), 1)), float(max(int(image_size[1]), 1))
+            cx = (cx_raw / w_im).clamp(0.0, 1.0) * self.scale
+            cy = (cy_raw / h_im).clamp(0.0, 1.0) * self.scale
+        else:
+            cx = cx_raw
+            cy = cy_raw
 
         dim_t = torch.arange(self.num_pos_feats, dtype=torch.float32, device=boxes_xyxy.device)
         dim_t = self.temperature ** (2.0 * torch.div(dim_t, 2, rounding_mode="floor") / self.num_pos_feats)

@@ -1,4 +1,4 @@
-"""Bidirectional Cross-View Transformer with LayerScale residual gating."""
+"""Bidirectional Cross-View Transformer aligned with levi3001/multiview-mamo + Additive LayerScale."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import torch.nn as nn
 
 
 class CrossviewLayer(nn.Module):
-    """Single cross-attention + FFN layer for query view attending to companion view."""
+    """Single TransformerDecoderLayer matching levi3001/multiview-mamo/detection/transformer.py."""
 
     def __init__(
         self,
@@ -72,26 +72,37 @@ class CrossviewLayer(nn.Module):
 
 
 class CrossviewTransformer(nn.Module):
-    """Bidirectional (CC <-> MLO) Cross-View Transformer with LayerScale gating.
+    """Bidirectional (CC <-> MLO) Cross-View Transformer with Input LayerNorm & Additive LayerScale.
 
-    Output preserves exact mono-view identity when gamma == 0:
-        out_cc  = feat_cc  + gamma_cc  * (transformed_cc  - feat_cc)
-        out_mlo = feat_mlo + gamma_mlo * (transformed_mlo - feat_mlo)
+    Faithful to levi3001/multiview-mamo/detection/transformer.py:
+      - Default num_layers = 1 (matching official num_decoder_layers=1).
+      - Input LayerNorms (decoder_norm1, decoder_norm2) normalize ReLU RoI features to unit
+        scale BEFORE adding sinusoidal positional encodings.
+      - Synchronous layer updates across CC and MLO when num_layers > 1.
+      - Supports distinct (query, memory) tensors so training never leaks appended GT boxes into K/V.
+      - Pure additive residual onto native 08d features:
+            out_cc  = feat_cc  + gamma_cc  * u_cc_decoded
+            out_mlo = feat_mlo + gamma_mlo * u_mlo_decoded
+        preserving exact mono-view identity when gamma == 0 and avoiding scale drift on feat_cc.
     """
 
     def __init__(
         self,
         d_model: int = 1024,
         nhead: int = 8,
-        num_layers: int = 2,
+        num_layers: int = 1,
         dim_feedforward: int = 2048,
-        dropout: float = 0.1,
+        dropout: float = 0.15,
         use_self_attn: bool = False,
         layerscale_init: float = 1e-3,
     ):
         super().__init__()
         self.d_model = int(d_model)
         self.num_layers = int(num_layers)
+        # Input LayerNorms matching official TwoviewTransformerDecoder.norm1 / norm2
+        self.input_norm_cc = nn.LayerNorm(self.d_model)
+        self.input_norm_mlo = nn.LayerNorm(self.d_model)
+
         self.layers_cc_to_mlo = nn.ModuleList(
             [
                 CrossviewLayer(d_model, nhead, dim_feedforward, dropout, use_self_attn)
@@ -123,54 +134,78 @@ class CrossviewTransformer(nn.Module):
         pad_mask_cc: Optional[torch.Tensor] = None,
         pad_mask_mlo: Optional[torch.Tensor] = None,
         compute_attn: bool = False,
+        mem_cc: Optional[torch.Tensor] = None,
+        mem_mlo: Optional[torch.Tensor] = None,
+        pos_mem_cc: Optional[torch.Tensor] = None,
+        pos_mem_mlo: Optional[torch.Tensor] = None,
+        pad_mask_mem_cc: Optional[torch.Tensor] = None,
+        pad_mask_mem_mlo: Optional[torch.Tensor] = None,
     ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Dict[str, Optional[torch.Tensor]]]:
         """Run bidirectional cross-view attention, or clean mono-view bypass when one view is absent."""
         empty_attn: Dict[str, Optional[torch.Tensor]] = {
             "attn_cc_to_mlo": None,
             "attn_mlo_to_cc": None,
         }
+        eff_mem_cc = feat_cc if mem_cc is None else mem_cc
+        eff_mem_mlo = feat_mlo if mem_mlo is None else mem_mlo
+
         if (
             feat_cc is None
             or feat_mlo is None
+            or eff_mem_cc is None
+            or eff_mem_mlo is None
             or feat_cc.shape[1] == 0
             or feat_mlo.shape[1] == 0
+            or eff_mem_cc.shape[1] == 0
+            or eff_mem_mlo.shape[1] == 0
         ):
             return feat_cc, feat_mlo, empty_attn
 
-        x_cc = feat_cc
+        eff_pos_mem_cc = pos_cc if pos_mem_cc is None else pos_mem_cc
+        eff_pos_mem_mlo = pos_mlo if pos_mem_mlo is None else pos_mem_mlo
+        eff_pad_mem_cc = pad_mask_cc if pad_mask_mem_cc is None else pad_mask_mem_cc
+        eff_pad_mem_mlo = pad_mask_mlo if pad_mask_mem_mlo is None else pad_mask_mem_mlo
+
+        # Pre-normalize RoI ReLU features to unit scale matching sinusoidal embeddings
+        u_cc = self.input_norm_cc(feat_cc)
+        u_mlo = self.input_norm_mlo(feat_mlo)
+        same_q_mem = (mem_cc is None) and (mem_mlo is None)
+        k_cc = u_cc if same_q_mem else self.input_norm_cc(eff_mem_cc)
+        k_mlo = u_mlo if same_q_mem else self.input_norm_mlo(eff_mem_mlo)
+
         attn_cc_to_mlo: Optional[torch.Tensor] = None
-        for idx, layer in enumerate(self.layers_cc_to_mlo):
-            want_w = bool(compute_attn and (idx == self.num_layers - 1))
-            x_cc, w = layer(
-                tgt=x_cc,
-                memory=feat_mlo,
-                pos_tgt=pos_cc,
-                pos_mem=pos_mlo,
-                tgt_key_padding_mask=pad_mask_cc,
-                memory_key_padding_mask=pad_mask_mlo,
-                need_weights=want_w,
-            )
-            if want_w:
-                attn_cc_to_mlo = w
-
-        x_mlo = feat_mlo
         attn_mlo_to_cc: Optional[torch.Tensor] = None
-        for idx, layer in enumerate(self.layers_mlo_to_cc):
+
+        for idx in range(self.num_layers):
             want_w = bool(compute_attn and (idx == self.num_layers - 1))
-            x_mlo, w = layer(
-                tgt=x_mlo,
-                memory=feat_cc,
-                pos_tgt=pos_mlo,
-                pos_mem=pos_cc,
-                tgt_key_padding_mask=pad_mask_mlo,
-                memory_key_padding_mask=pad_mask_cc,
+            u_cc_next, w_cc = self.layers_cc_to_mlo[idx](
+                tgt=u_cc,
+                memory=k_mlo,
+                pos_tgt=pos_cc,
+                pos_mem=eff_pos_mem_mlo,
+                tgt_key_padding_mask=pad_mask_cc,
+                memory_key_padding_mask=eff_pad_mem_mlo,
                 need_weights=want_w,
             )
+            u_mlo_next, w_mlo = self.layers_mlo_to_cc[idx](
+                tgt=u_mlo,
+                memory=k_cc,
+                pos_tgt=pos_mlo,
+                pos_mem=eff_pos_mem_cc,
+                tgt_key_padding_mask=pad_mask_mlo,
+                memory_key_padding_mask=eff_pad_mem_cc,
+                need_weights=want_w,
+            )
+            u_cc, u_mlo = u_cc_next, u_mlo_next
+            if same_q_mem:
+                k_cc, k_mlo = u_cc, u_mlo
             if want_w:
-                attn_mlo_to_cc = w
+                attn_cc_to_mlo = w_cc
+                attn_mlo_to_cc = w_mlo
 
-        out_cc = feat_cc + self.gamma_cc.view(1, 1, -1) * (x_cc - feat_cc)
-        out_mlo = feat_mlo + self.gamma_mlo.view(1, 1, -1) * (x_mlo - feat_mlo)
+        # Pure additive gated cross-view residual preserving native 08d feature space
+        out_cc = feat_cc + self.gamma_cc.view(1, 1, -1) * u_cc
+        out_mlo = feat_mlo + self.gamma_mlo.view(1, 1, -1) * u_mlo
 
         return out_cc, out_mlo, {
             "attn_cc_to_mlo": attn_cc_to_mlo,

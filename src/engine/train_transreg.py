@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
-from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 from tqdm.auto import tqdm
 
 from src.evaluation.clinical_froc import evaluate_multiview_predictions
@@ -165,7 +165,14 @@ class TransRegTrainer:
         optimizer = build_phase_optimizer(self.model, phase=phase, cfg_dict=self.cfg_dict)
         steps_per_epoch = max(1, math.ceil(len(train_loader) / self.grad_accum))
         total_opt_steps = max(1, int(round(num_epochs * steps_per_epoch)))
-        scheduler = CosineAnnealingLR(optimizer, T_max=total_opt_steps, eta_min=1e-7)
+        warmup_ratio = float(self.tcfg.get("warmup_ratio", 0.10))
+        warmup_steps = int(round(warmup_ratio * total_opt_steps)) if total_opt_steps >= 4 else 0
+        if warmup_steps >= 1 and warmup_steps < total_opt_steps:
+            warm_sched = LinearLR(optimizer, start_factor=0.01, end_factor=1.0, total_iters=warmup_steps)
+            cos_sched = CosineAnnealingLR(optimizer, T_max=max(1, total_opt_steps - warmup_steps), eta_min=1e-7)
+            scheduler: Any = SequentialLR(optimizer, schedulers=[warm_sched, cos_sched], milestones=[warmup_steps])
+        else:
+            scheduler = CosineAnnealingLR(optimizer, T_max=total_opt_steps, eta_min=1e-7)
         scaler = _GradScaler("cuda", enabled=self.use_amp) if _AMP_NEW_API else _GradScaler(enabled=self.use_amp)
 
         opt_step = 0
@@ -271,6 +278,14 @@ class TransRegTrainer:
                 resume_ckpt=resume_ckpt,
             )
             resume_ckpt = None
+            # Reload model_best.pth before Phase 2 so end-to-end fine-tuning starts from best Val FROC
+            best_p = self.run_dir / "model_best.pth"
+            if best_p.is_file():
+                b_ck = torch.load(str(best_p), map_location="cpu", weights_only=False)
+                self.model.load_state_dict(b_ck["model"], strict=True)
+                print(
+                    f"Reloaded model_best.pth (Val FROC={self.best_val_froc:.4f} @ ep {self.best_epoch:.2f}) before Phase 2."
+                )
         else:
             cur_offset = p1_ep
 

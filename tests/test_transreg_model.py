@@ -273,3 +273,142 @@ def test_trainer_resume_skips_completed_steps(tmp_path: Path):
     res2 = tr2.fit(loader)
     assert m2.steps_called == 0
     assert res2["val_history"] == res1["val_history"]
+
+
+def test_v2_position_encoding_scale1000_spectrum_and_scale_invariance():
+    pos = PositionEmbeddingSine(num_pos_feats=512, normalize=True, scale=1000.0)
+    boxes = torch.tensor(
+        [[10.0, 20.0, 50.0, 60.0], [150.0, 200.0, 250.0, 320.0], [260.0, 340.0, 290.0, 390.0]],
+        dtype=torch.float32,
+    )
+    emb_base = pos(boxes, (400, 300))
+    # High-wavelength channels (last 128 dims) must vary significantly across breast positions (not collapsed)
+    assert float(emb_base[:, -128:].std()) > 0.02
+    # Scale invariance across multi-scale resizing (e.g. 1.5x)
+    emb_rescaled = pos(boxes * 1.5, (600, 450))
+    assert torch.allclose(emb_base, emb_rescaled, atol=1e-5)
+
+
+def test_v2_separate_query_and_memory_kv_and_frozen_box_predictor():
+    heads = TransRegROIHeads(
+        crossview_cfg={"d_model": 64, "nhead": 4, "num_layers": 1, "dim_feedforward": 128, "layerscale_init": 1e-2},
+        standalone_in_channels=8,
+        standalone_num_classes=1,
+    )
+
+    class DummyDetector(torch.nn.Module):
+        def __init__(self, roi):
+            super().__init__()
+            self.backbone = torch.nn.Conv2d(3, 8, 3, padding=1)
+            self.roi_heads = roi
+
+    det = DummyDetector(heads)
+    freeze_for_phase1(det)
+    # Phase 1 MUST keep box_predictor frozen so 08d hyperplane does not drift
+    for name, p in det.named_parameters():
+        if name.startswith("roi_heads.box_predictor."):
+            assert p.requires_grad is False
+        elif name.startswith("roi_heads.crossview."):
+            assert p.requires_grad is True
+
+    # Separate N_q=14 sampled queries vs N_mem=9 pure RPN memory proposals
+    heads.eval()
+    q_cc = torch.relu(torch.randn(14, 8, 7, 7) * 10.0)
+    b_q_cc = torch.rand(14, 4) * 100.0
+    m_cc = torch.relu(torch.randn(9, 8, 7, 7) * 10.0)
+    b_m_cc = torch.rand(9, 4) * 100.0
+
+    q_mlo = torch.relu(torch.randn(11, 8, 7, 7) * 10.0)
+    b_q_mlo = torch.rand(11, 4) * 100.0
+    m_mlo = torch.relu(torch.randn(7, 8, 7, 7) * 10.0)
+    b_m_mlo = torch.rand(7, 4) * 100.0
+
+    out = heads.forward_pair_standalone(
+        pooled_cc=q_cc,
+        boxes_cc=b_q_cc,
+        size_cc=(200, 200),
+        proposals_cc=None,
+        supervise_cc=True,
+        pooled_mlo=q_mlo,
+        boxes_mlo=b_q_mlo,
+        size_mlo=(200, 200),
+        proposals_mlo=None,
+        supervise_mlo=True,
+        compute_attn=True,
+        mem_pooled_cc=m_cc,
+        mem_boxes_cc=b_m_cc,
+        mem_pooled_mlo=m_mlo,
+        mem_boxes_mlo=b_m_mlo,
+    )
+    assert out["attn"]["attn_cc_to_mlo"].shape == (1, 14, 7)
+    assert out["attn"]["attn_mlo_to_cc"].shape == (1, 11, 9)
+    assert torch.allclose(out["attn"]["attn_cc_to_mlo"].sum(dim=-1), torch.ones(1, 14), atol=1e-5)
+
+
+def test_v2_synchronized_pair_hflip_and_phase2_reloads_best(tmp_path: Path):
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    arr = np.full((160, 128), 3000, dtype=np.uint16)
+    cv2.imwrite(str(img_dir / "cc.png"), arr)
+    cv2.imwrite(str(img_dir / "mlo.png"), arr)
+
+    pair_rec = {
+        "pair_id": "p_sync",
+        "has_both_views": True,
+        "cc": {"image_id": 1, "file_name": "cc.png", "width": 128, "height": 160, "view": "CC", "canonical_view": "CC", "supervise": True, "annotations": []},
+        "mlo": {"image_id": 2, "file_name": "mlo.png", "width": 128, "height": 160, "view": "MLO", "canonical_view": "MLO", "supervise": True, "annotations": []},
+    }
+    mapper = PairedMammogramMapper(primary_img_dir=str(img_dir), is_train=True, min_size_train=(128, 160), max_size_train=300, seed=7)
+    flips = []
+    for _ in range(24):
+        res = mapper(pair_rec)
+        fl_cc = res["cc"]["aug_meta"]["flipped_h"]
+        fl_mlo = res["mlo"]["aug_meta"]["flipped_h"]
+        assert fl_cc == fl_mlo, "HorizontalFlip MUST be synchronized across (CC, MLO) pair!"
+        assert res["cc"]["height"] == res["mlo"]["height"]
+        flips.append(fl_cc)
+    assert True in flips and False in flips
+
+    # Verify Phase 2 reloads model_best.pth saved before/during Phase 1
+    class BestReloadWrapper(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.backbone = torch.nn.Linear(2, 2)
+            self.roi_heads = torch.nn.Module()
+            self.roi_heads.crossview = torch.nn.Linear(2, 2)
+            self.phase2_saw_best_weight = False
+
+        def forward_pair(self, pair_batch, compute_attn=False):
+            if self.backbone.weight.requires_grad:
+                # We are in Phase 2: check if best marker (42.0) was reloaded!
+                if torch.allclose(self.backbone.weight, torch.full_like(self.backbone.weight, 42.0)):
+                    self.phase2_saw_best_weight = True
+            return {"loss_cls": self.roi_heads.crossview.weight.pow(2).sum()}
+
+    m = BestReloadWrapper()
+    run_d = tmp_path / "run_best"
+    run_d.mkdir()
+    best_sd = {k: v.clone() for k, v in m.state_dict().items()}
+    best_sd["backbone.weight"].fill_(42.0)
+    torch.save({"model": best_sd, "best_val_froc": 0.60}, run_d / "model_best.pth")
+
+    cfg = {
+        "training": {
+            "phase1_epochs": 1.0,
+            "phase1_lr": 1e-3,
+            "phase2_epochs": 1.0,
+            "phase2_lr_backbone": 0.0,
+            "phase2_lr_head": 1e-4,
+            "warmup_ratio": 0.25,
+            "grad_accum_steps": 1,
+            "amp": False,
+            "eval_every_epochs": 1.0,
+            "run_epoch0_baseline_check": False,
+        },
+        "evaluation": {"iou_froc": 0.2, "iou_ap50": 0.5, "iou_ap25": 0.25},
+    }
+    loader = [[{"pair_id": f"p{i}"}] for i in range(4)]
+    trainer = TransRegTrainer(m, cfg_dict=cfg, run_dir=run_d)
+    trainer.best_val_froc = 0.60
+    trainer.fit(loader)
+    assert m.phase2_saw_best_weight is True

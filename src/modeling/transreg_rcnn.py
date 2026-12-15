@@ -311,11 +311,11 @@ def load_08d_champion_weights(
 
 
 def freeze_for_phase1(model: nn.Module) -> Dict[str, int]:
-    """Phase 1: Freeze backbone, proposal_generator, and box_head; train Crossview + pos_encode + box_predictor."""
-    trainable_Prefixes = ("roi_heads.crossview.", "roi_heads.pos_encode.", "roi_heads.box_predictor.")
+    """Phase 1: Freeze backbone, RPN, box_head, AND box_predictor; train ONLY Crossview + pos_encode."""
+    trainable_prefixes = ("roi_heads.crossview.", "roi_heads.pos_encode.")
     n_train, n_frozen = 0, 0
     for name, p in model.named_parameters():
-        if name.startswith(trainable_Prefixes):
+        if name.startswith(trainable_prefixes):
             p.requires_grad = True
             n_train += p.numel()
         else:
@@ -333,31 +333,45 @@ def unfreeze_for_phase2(model: nn.Module) -> Dict[str, int]:
     return {"trainable_params": n_train, "frozen_params": 0}
 
 
+def _split_decay_params(named_params: Sequence[Tuple[str, nn.Parameter]], lr: float, wd: float) -> List[Dict[str, Any]]:
+    """Disable weight decay on 1D norms, biases, and LayerScale gamma parameters."""
+    decay, no_decay = [], []
+    for name, p in named_params:
+        if not p.requires_grad:
+            continue
+        if p.ndim <= 1 or name.endswith(".bias") or "norm" in name.lower() or "gamma_" in name:
+            no_decay.append(p)
+        else:
+            decay.append(p)
+    groups: List[Dict[str, Any]] = []
+    if decay:
+        groups.append({"params": decay, "lr": float(lr), "weight_decay": float(wd)})
+    if no_decay:
+        groups.append({"params": no_decay, "lr": float(lr), "weight_decay": 0.0})
+    return groups
+
+
 def build_phase_optimizer(model: nn.Module, phase: int, cfg_dict: Dict[str, Any]) -> torch.optim.Optimizer:
-    """Create AdamW optimizer for Phase 1 (warmup) or Phase 2 (differential LR)."""
+    """Create AdamW optimizer matching official TransReg weight_decay=1e-3 & lr=1e-5 backbone."""
     tcfg = cfg_dict["training"]
     if phase == 1:
-        params = [p for p in model.parameters() if p.requires_grad]
-        return torch.optim.AdamW(
-            params,
-            lr=float(tcfg.get("phase1_lr", 1e-4)),
-            weight_decay=float(tcfg.get("phase1_weight_decay", 1e-4)),
-        )
+        lr1 = float(tcfg.get("phase1_lr", 5e-5))
+        wd1 = float(tcfg.get("phase1_weight_decay", 1e-3))
+        groups = _split_decay_params(list(model.named_parameters()), lr=lr1, wd=wd1)
+        return torch.optim.AdamW(groups)
     if phase == 2:
-        head_prefixes = ("roi_heads.crossview.", "roi_heads.pos_encode.", "roi_heads.box_predictor.")
-        head_params, base_params = [], []
+        # box_predictor stays with backbone/box_head at 1e-5 so 08d calibration is gently refined
+        cross_prefixes = ("roi_heads.crossview.", "roi_heads.pos_encode.")
+        cross_named, base_named = [], []
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
-            if name.startswith(head_prefixes):
-                head_params.append(p)
+            if name.startswith(cross_prefixes):
+                cross_named.append((name, p))
             else:
-                base_params.append(p)
-        return torch.optim.AdamW(
-            [
-                {"params": base_params, "lr": float(tcfg.get("phase2_lr_backbone", 1e-5))},
-                {"params": head_params, "lr": float(tcfg.get("phase2_lr_head", 5e-5))},
-            ],
-            weight_decay=float(tcfg.get("phase2_weight_decay", 1e-4)),
-        )
+                base_named.append((name, p))
+        wd2 = float(tcfg.get("phase2_weight_decay", 1e-3))
+        groups = _split_decay_params(base_named, lr=float(tcfg.get("phase2_lr_backbone", 1e-5)), wd=wd2)
+        groups.extend(_split_decay_params(cross_named, lr=float(tcfg.get("phase2_lr_head", 3e-5)), wd=wd2))
+        return torch.optim.AdamW(groups)
     raise ValueError(f"phase must be 1 or 2, got {phase}")

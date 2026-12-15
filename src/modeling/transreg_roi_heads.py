@@ -70,17 +70,18 @@ class TransRegBoxFusionMixin:
         self,
         d_model: int = 1024,
         nhead: int = 8,
-        num_layers: int = 2,
+        num_layers: int = 1,
         dim_feedforward: int = 2048,
-        dropout: float = 0.1,
+        dropout: float = 0.15,
         use_self_attn: bool = False,
         layerscale_init: float = 1e-3,
-        top_k_proposals_infer: int = 128,
-        top_k_proposals_train_companion: int = 128,
+        top_k_proposals_infer: int = 512,
+        top_k_proposals_train_companion: int = 512,
+        pos_scale: float = 1000.0,
     ) -> None:
         if int(d_model) % 2 != 0:
             raise ValueError(f"d_model must be even for 2D PositionEmbeddingSine, got {d_model}")
-        self.pos_encode = PositionEmbeddingSine(num_pos_feats=int(d_model) // 2)
+        self.pos_encode = PositionEmbeddingSine(num_pos_feats=int(d_model) // 2, normalize=True, scale=float(pos_scale))
         self.crossview = CrossviewTransformer(
             d_model=int(d_model),
             nhead=int(nhead),
@@ -102,9 +103,28 @@ class TransRegBoxFusionMixin:
         boxes_mlo: Optional[torch.Tensor],
         size_mlo: Optional[Tuple[int, int]],
         compute_attn: bool = False,
+        mem_feat_cc: Optional[torch.Tensor] = None,
+        mem_boxes_cc: Optional[torch.Tensor] = None,
+        mem_feat_mlo: Optional[torch.Tensor] = None,
+        mem_boxes_mlo: Optional[torch.Tensor] = None,
     ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Dict[str, Optional[torch.Tensor]]]:
-        """Fuse (N_cc, D) and (N_mlo, D) box features via PositionEmbeddingSine + CrossviewTransformer."""
-        if feat_cc is None or feat_mlo is None or feat_cc.shape[0] == 0 or feat_mlo.shape[0] == 0:
+        """Fuse (N_cc, D) and (N_mlo, D) box features via PositionEmbeddingSine + CrossviewTransformer.
+
+        Supports separate pure-RPN memory features/boxes (mem_feat_*, mem_boxes_*) during training
+        so appended GT boxes in label_and_sample_proposals never leak into cross-attention keys/values.
+        """
+        eff_mem_cc = feat_cc if mem_feat_cc is None else mem_feat_cc
+        eff_mem_mlo = feat_mlo if mem_feat_mlo is None else mem_feat_mlo
+        if (
+            feat_cc is None
+            or feat_mlo is None
+            or eff_mem_cc is None
+            or eff_mem_mlo is None
+            or feat_cc.shape[0] == 0
+            or feat_mlo.shape[0] == 0
+            or eff_mem_cc.shape[0] == 0
+            or eff_mem_mlo.shape[0] == 0
+        ):
             return feat_cc, feat_mlo, {"attn_cc_to_mlo": None, "attn_mlo_to_cc": None}
 
         assert boxes_cc is not None and size_cc is not None
@@ -112,12 +132,28 @@ class TransRegBoxFusionMixin:
 
         pos_cc = self.pos_encode(boxes_cc, size_cc).unsqueeze(0)
         pos_mlo = self.pos_encode(boxes_mlo, size_mlo).unsqueeze(0)
+
+        pos_mem_cc = (
+            self.pos_encode(mem_boxes_cc, size_cc).unsqueeze(0)
+            if (mem_feat_cc is not None and mem_boxes_cc is not None)
+            else None
+        )
+        pos_mem_mlo = (
+            self.pos_encode(mem_boxes_mlo, size_mlo).unsqueeze(0)
+            if (mem_feat_mlo is not None and mem_boxes_mlo is not None)
+            else None
+        )
+
         out_cc_b, out_mlo_b, attn = self.crossview(
             feat_cc=feat_cc.unsqueeze(0),
             feat_mlo=feat_mlo.unsqueeze(0),
             pos_cc=pos_cc,
             pos_mlo=pos_mlo,
             compute_attn=compute_attn,
+            mem_cc=mem_feat_cc.unsqueeze(0) if mem_feat_cc is not None else None,
+            mem_mlo=mem_feat_mlo.unsqueeze(0) if mem_feat_mlo is not None else None,
+            pos_mem_cc=pos_mem_cc,
+            pos_mem_mlo=pos_mem_mlo,
         )
         assert out_cc_b is not None and out_mlo_b is not None
         return out_cc_b.squeeze(0), out_mlo_b.squeeze(0), attn
@@ -150,13 +186,14 @@ class TransRegROIHeads(TransRegBoxFusionMixin, StandardROIHeads):
         self._init_crossview_modules(
             d_model=d_model,
             nhead=int(cv_cfg.get("nhead", 8)),
-            num_layers=int(cv_cfg.get("num_layers", 2)),
+            num_layers=int(cv_cfg.get("num_layers", 1)),
             dim_feedforward=int(cv_cfg.get("dim_feedforward", 2048)),
-            dropout=float(cv_cfg.get("dropout", 0.1)),
+            dropout=float(cv_cfg.get("dropout", 0.15)),
             use_self_attn=bool(cv_cfg.get("use_self_attn", False)),
             layerscale_init=float(cv_cfg.get("layerscale_init", 1e-3)),
-            top_k_proposals_infer=int(cv_cfg.get("top_k_proposals_infer", 128)),
-            top_k_proposals_train_companion=int(cv_cfg.get("top_k_proposals_train_companion", 128)),
+            top_k_proposals_infer=int(cv_cfg.get("top_k_proposals_infer", 512)),
+            top_k_proposals_train_companion=int(cv_cfg.get("top_k_proposals_train_companion", 512)),
+            pos_scale=float(cv_cfg.get("pos_scale", 1000.0)),
         )
 
     @classmethod
@@ -164,7 +201,6 @@ class TransRegROIHeads(TransRegBoxFusionMixin, StandardROIHeads):
         """Wrap an already-constructed Detectron2 StandardROIHeads instance in-place without losing any attribute."""
         obj = cls.__new__(cls)
         nn.Module.__init__(obj)
-        # Copy all registered submodules/buffers/attributes from std_heads
         for k, v in std_heads.__dict__.items():
             if k.startswith("_") and k in ("_modules", "_parameters", "_buffers"):
                 continue
@@ -181,13 +217,14 @@ class TransRegROIHeads(TransRegBoxFusionMixin, StandardROIHeads):
         obj._init_crossview_modules(
             d_model=d_model,
             nhead=int(cv_cfg.get("nhead", 8)),
-            num_layers=int(cv_cfg.get("num_layers", 2)),
+            num_layers=int(cv_cfg.get("num_layers", 1)),
             dim_feedforward=int(cv_cfg.get("dim_feedforward", 2048)),
-            dropout=float(cv_cfg.get("dropout", 0.1)),
+            dropout=float(cv_cfg.get("dropout", 0.15)),
             use_self_attn=bool(cv_cfg.get("use_self_attn", False)),
             layerscale_init=float(cv_cfg.get("layerscale_init", 1e-3)),
-            top_k_proposals_infer=int(cv_cfg.get("top_k_proposals_infer", 128)),
-            top_k_proposals_train_companion=int(cv_cfg.get("top_k_proposals_train_companion", 128)),
+            top_k_proposals_infer=int(cv_cfg.get("top_k_proposals_infer", 512)),
+            top_k_proposals_train_companion=int(cv_cfg.get("top_k_proposals_train_companion", 512)),
+            pos_scale=float(cv_cfg.get("pos_scale", 1000.0)),
         )
         return obj
 
@@ -219,31 +256,51 @@ class TransRegROIHeads(TransRegBoxFusionMixin, StandardROIHeads):
         supervise_mlo: bool,
         size_mlo: Optional[Tuple[int, int]],
     ) -> Dict[str, torch.Tensor]:
-        """Train forward for one (CC, MLO) pair in Detectron2, respecting supervise flags."""
+        """Train forward for one (CC, MLO) pair in Detectron2 without leaking GT boxes into K/V memory."""
         if not HAS_DETECTRON2:
             raise RuntimeError("forward_pair_train_d2 requires Detectron2")
+
+        has_cc = features_cc is not None and proposals_cc is not None
+        has_mlo = features_mlo is not None and proposals_mlo is not None
 
         samp_cc = samp_mlo = None
         feat_cc = feat_mlo = None
         boxes_cc = boxes_mlo = None
+        mem_feat_cc = mem_feat_mlo = None
+        mem_boxes_cc = mem_boxes_mlo = None
 
-        if features_cc is not None and proposals_cc is not None:
+        # Pure RPN top-K memory proposals (extracted BEFORE label_and_sample_proposals appends GT boxes!)
+        if has_cc and has_mlo:
+            raw_top_cc = [self._select_top_k_proposals(proposals_cc[0], self.top_k_proposals_train_companion)]
+            pb_mem_cc = [p.proposal_boxes for p in raw_top_cc]
+            mem_feat_cc = self._extract_box_features_d2(features_cc, pb_mem_cc)
+            mem_boxes_cc = pb_mem_cc[0].tensor
+
+            raw_top_mlo = [self._select_top_k_proposals(proposals_mlo[0], self.top_k_proposals_train_companion)]
+            pb_mem_mlo = [p.proposal_boxes for p in raw_top_mlo]
+            mem_feat_mlo = self._extract_box_features_d2(features_mlo, pb_mem_mlo)
+            mem_boxes_mlo = pb_mem_mlo[0].tensor
+
+        if has_cc:
             if supervise_cc and targets_cc is not None:
-                samp_cc = self.label_and_sample_proposals(proposals_cc, targets_cc)
+                # Copy proposals list so in-place GT appending never mutates raw RPN proposals
+                samp_cc = self.label_and_sample_proposals([proposals_cc[0]], targets_cc)
+                pb_cc = [p.proposal_boxes for p in samp_cc]
+                feat_cc = self._extract_box_features_d2(features_cc, pb_cc)
+                boxes_cc = pb_cc[0].tensor
             else:
-                samp_cc = [self._select_top_k_proposals(proposals_cc[0], self.top_k_proposals_train_companion)]
-            pb_cc = [p.proposal_boxes for p in samp_cc]
-            feat_cc = self._extract_box_features_d2(features_cc, pb_cc)
-            boxes_cc = pb_cc[0].tensor
+                feat_cc = mem_feat_cc
+                boxes_cc = mem_boxes_cc
 
-        if features_mlo is not None and proposals_mlo is not None:
+        if has_mlo:
             if supervise_mlo and targets_mlo is not None:
-                samp_mlo = self.label_and_sample_proposals(proposals_mlo, targets_mlo)
+                samp_mlo = self.label_and_sample_proposals([proposals_mlo[0]], targets_mlo)
+                pb_mlo = [p.proposal_boxes for p in samp_mlo]
+                feat_mlo = self._extract_box_features_d2(features_mlo, pb_mlo)
+                boxes_mlo = pb_mlo[0].tensor
             else:
-                samp_mlo = [self._select_top_k_proposals(proposals_mlo[0], self.top_k_proposals_train_companion)]
-            pb_mlo = [p.proposal_boxes for p in samp_mlo]
-            feat_mlo = self._extract_box_features_d2(features_mlo, pb_mlo)
-            boxes_mlo = pb_mlo[0].tensor
+                feat_mlo = mem_feat_mlo
+                boxes_mlo = mem_boxes_mlo
 
         fused_cc, fused_mlo, _ = self.fuse_single_pair_features(
             feat_cc=feat_cc,
@@ -253,6 +310,10 @@ class TransRegROIHeads(TransRegBoxFusionMixin, StandardROIHeads):
             boxes_mlo=boxes_mlo,
             size_mlo=size_mlo,
             compute_attn=False,
+            mem_feat_cc=mem_feat_cc,
+            mem_boxes_cc=mem_boxes_cc,
+            mem_feat_mlo=mem_feat_mlo,
+            mem_boxes_mlo=mem_boxes_mlo,
         )
 
         losses: Dict[str, torch.Tensor] = {}
@@ -343,10 +404,16 @@ class TransRegROIHeads(TransRegBoxFusionMixin, StandardROIHeads):
         proposals_mlo: Optional[Sequence[Dict[str, torch.Tensor]]],
         supervise_mlo: bool,
         compute_attn: bool = False,
+        mem_pooled_cc: Optional[torch.Tensor] = None,
+        mem_boxes_cc: Optional[torch.Tensor] = None,
+        mem_pooled_mlo: Optional[torch.Tensor] = None,
+        mem_boxes_mlo: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         """Pure-PyTorch forward for unit testing and Detectron2-free verification."""
         feat_cc = self.box_head(pooled_cc) if pooled_cc is not None else None
         feat_mlo = self.box_head(pooled_mlo) if pooled_mlo is not None else None
+        mem_feat_cc = self.box_head(mem_pooled_cc) if mem_pooled_cc is not None else None
+        mem_feat_mlo = self.box_head(mem_pooled_mlo) if mem_pooled_mlo is not None else None
 
         fused_cc, fused_mlo, attn = self.fuse_single_pair_features(
             feat_cc=feat_cc,
@@ -356,6 +423,10 @@ class TransRegROIHeads(TransRegBoxFusionMixin, StandardROIHeads):
             boxes_mlo=boxes_mlo,
             size_mlo=size_mlo,
             compute_attn=compute_attn,
+            mem_feat_cc=mem_feat_cc,
+            mem_boxes_cc=mem_boxes_cc,
+            mem_feat_mlo=mem_feat_mlo,
+            mem_boxes_mlo=mem_boxes_mlo,
         )
 
         out: Dict[str, Any] = {"fused_cc": fused_cc, "fused_mlo": fused_mlo, "attn": attn, "losses": {}}

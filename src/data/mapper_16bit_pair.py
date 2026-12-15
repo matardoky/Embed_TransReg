@@ -268,7 +268,7 @@ class PairedMammogramMapper:
         use_horizontal_flip: bool = True,
         use_photometric_aug: bool = True,
         photometric_aug_prob: float = 0.80,
-        use_lesion_aware_crop: bool = True,
+        use_lesion_aware_crop: bool = False,
         lesion_crop_prob: float = 0.35,
         lesion_crop_scale: Tuple[float, float] = (0.65, 0.90),
         seed: Optional[int] = None,
@@ -300,7 +300,12 @@ class PairedMammogramMapper:
                 return cand_base
         raise FileNotFoundError(f"16-bit PNG not found for {file_name} in {[self.primary_img_dir] + self.companion_img_dirs}")
 
-    def _process_view(self, view_entry: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    def _process_view(
+        self,
+        view_entry: Optional[Dict[str, Any]],
+        force_hflip: Optional[bool] = None,
+        short_edge_override: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
         if view_entry is None:
             return None
 
@@ -333,9 +338,9 @@ class PairedMammogramMapper:
                 image_bgr, boxes_xyxy, annos=annos, scale_range=self.lesion_crop_scale, rng=self._rng
             )
 
-        # Short-edge resize
+        # Short-edge resize (synchronized across pair when short_edge_override is passed)
         if self.is_train:
-            short_edge = int(self._rng.choice(self.min_size_train))
+            short_edge = int(short_edge_override) if short_edge_override is not None else int(self._rng.choice(self.min_size_train))
             max_sz = self.max_size_train
         else:
             short_edge = self.min_size_test
@@ -343,11 +348,14 @@ class PairedMammogramMapper:
 
         image_bgr, boxes_xyxy = resize_float32_short_edge(image_bgr, boxes_xyxy, short_edge=short_edge, max_size=max_sz)
 
-        # Independent horizontal flip ONLY (never vertical!)
-        flipped_h = False
-        if self.is_train and self.use_horizontal_flip and (float(self._rng.random()) < 0.50):
+        # Synchronized horizontal flip ONLY (never vertical!) preserving CC<->MLO chest-wall alignment
+        if force_hflip is None:
+            do_flip = bool(self.is_train and self.use_horizontal_flip and (float(self._rng.random()) < 0.50))
+        else:
+            do_flip = bool(force_hflip)
+        if do_flip:
             image_bgr, boxes_xyxy = apply_horizontal_flip(image_bgr, boxes_xyxy)
-            flipped_h = True
+        flipped_h = do_flip
 
         # Post-resize photometric jitter on tissue only
         if apply_photo:
@@ -379,8 +387,11 @@ class PairedMammogramMapper:
         }
 
     def __call__(self, pair_record: Dict[str, Any]) -> Dict[str, Any]:
-        cc_out = self._process_view(pair_record.get("cc"))
-        mlo_out = self._process_view(pair_record.get("mlo"))
+        # Synchronize horizontal flip and short-edge scale across (CC, MLO) pair
+        flip_pair = bool(self.is_train and self.use_horizontal_flip and (float(self._rng.random()) < 0.50))
+        short_pair = int(self._rng.choice(self.min_size_train)) if self.is_train else None
+        cc_out = self._process_view(pair_record.get("cc"), force_hflip=flip_pair, short_edge_override=short_pair)
+        mlo_out = self._process_view(pair_record.get("mlo"), force_hflip=flip_pair, short_edge_override=short_pair)
         has_both = bool(cc_out is not None and mlo_out is not None)
         return {
             "pair_id": str(pair_record.get("pair_id", "")),
