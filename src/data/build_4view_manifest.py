@@ -8,11 +8,6 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-# Pointer vers votre dépôt Embed_TransReg sur Drive (ou clone local Colab)
-REPO_DIR = "/content/drive/MyDrive/Embed_TransReg"
-if REPO_DIR not in sys.path:
-    sys.path.insert(0, REPO_DIR)
-
 from src.data.companion_index import (
     _find_recovered_companion,
     _format_view_entry,
@@ -37,8 +32,13 @@ SLOTS_4V: Tuple[Tuple[str, str, str], ...] = (
 def find_missing_4view_slots(
     split_jsons: Dict[str, str | Path],
     existing_companion_index: Optional[Dict[Tuple[str, str, str], List[Dict[str, Any]]]] = None,
+    only_ipsilateral_cc_mlo: bool = False,
 ) -> Dict[str, Any]:
-    """Identifie les slots manquants parmi (L_CC, R_CC, L_MLO, R_MLO) non déjà présents dans 08a ni sur disque."""
+    """Identifie les slots manquants parmi (L_CC, R_CC, L_MLO, R_MLO) non déjà présents dans 08a/08b ni sur disque.
+
+    Si `only_ipsilateral_cc_mlo=True`, ne recherche que la vue orthogonale (CC <-> MLO) des seins
+    déjà présents dans le split (zéro décodage inutile de vues contralatérales).
+    """
     comp_idx = existing_companion_index or {}
     missing_slots_by_split: Dict[str, List[Dict[str, str]]] = {}
     all_08a_files: set[str] = set()
@@ -68,9 +68,12 @@ def find_missing_4view_slots(
         n_already_disk = 0
         for (empi, acc) in sorted(exams.keys()):
             present = exams[(empi, acc)]
+            present_sides = {s for s, _ in present}
             prefix = f"{empi}_{acc}"
             for _, side, cview in SLOTS_4V:
                 if (side, cview) in present:
+                    continue
+                if only_ipsilateral_cc_mlo and side not in present_sides:
                     continue
                 # Déjà décodé dans NB03 ou companion_images_16bit -> inutile de redécoder
                 if comp_idx.get((prefix, side, cview)):
@@ -272,3 +275,115 @@ def build_split_exams_4view(
         "exams": records,
         "_patients": sorted({r["empi_anon"] for r in records if r.get("empi_anon")}),
     }
+
+
+def _pack_view_record_for_pair(view: Optional[Dict[str, Any]], slot_name: str) -> Optional[Dict[str, Any]]:
+    """Convertit une entrée vue de `exams_4view_{split}.json` en enregistrement prêt pour `EC-CrossSE`."""
+    if view is None:
+        return None
+    supervise = bool(view.get("supervise", False))
+    gt_boxes: List[List[float]] = []
+    gt_cancers: List[bool] = []
+    gt_subtypes: List[str] = []
+    gt_massshapes: List[str] = []
+    if supervise:
+        for a in view.get("annotations", []):
+            if int(a.get("iscrowd", 0)) != 0:
+                continue
+            x, y, bw, bh = a["bbox"]
+            gt_boxes.append([float(x), float(y), float(x + bw), float(y + bh)])
+            gt_cancers.append(bool(a.get("is_cancer", False)))
+            gt_subtypes.append(str(a.get("subtype_orig") or a.get("lesion_subtype") or "Mass"))
+            gt_massshapes.append(str(a.get("massshape") or ""))
+
+    side = str(view.get("side") or slot_name[0]).strip().upper()
+    cview = str(view.get("canonical_view") or ("MLO" if "MLO" in slot_name else "CC")).strip().upper()
+    return {
+        "image_id": int(view.get("image_id", -1)),
+        "file_name": str(view["file_name"]),
+        "slot": slot_name,
+        "canonical_view": cview,
+        "side": side,
+        "supervise": supervise,
+        "tissueden": int(view["tissueden_clean"]) if view.get("tissueden_clean") is not None else 2,
+        "manufacturer": str(view.get("manufacturer") or "Unknown"),
+        "source": str(view.get("source") or "08a"),
+        "gt_boxes": gt_boxes,
+        "gt_cancers": gt_cancers,
+        "gt_subtypes": gt_subtypes,
+        "gt_massshapes": gt_massshapes,
+    }
+
+
+def collect_ipsilateral_pairs(exams_json_path: str | Path) -> List[Dict[str, Any]]:
+    """Extrait déterministement toutes les paires ipsilatérales `(CC, MLO)` par sein (`L` et `R`).
+
+    Invariant strict 1:1 :
+    - chaque `image_id` `supervise=True` présent dans `exams_4view_{split}.json` apparaît
+      **exactement une fois** avec `supervise=True` dans la liste retournée.
+    Modes :
+    - `"dual_supervised"`       : CC et MLO toutes deux `supervise=True` (1 passe siamoise = 2 vues supervisées) ;
+    - `"single_with_companion"` : 1 vue `supervise=True` + 1 compagne orthogonale `supervise=False` (`no_grad`) ;
+    - `"mono_fallback"`         : 1 vue `supervise=True` sans compagne (bypass identité propre).
+    """
+    data = json.loads(Path(exams_json_path).read_text(encoding="utf-8"))
+    exams = data.get("exams", [])
+
+    expected_sup_ids: List[int] = []
+    pairs: List[Dict[str, Any]] = []
+    pair_idx = 0
+
+    for ex in exams:
+        views = ex.get("views", {})
+        for v in views.values():
+            if v is not None and bool(v.get("supervise", False)):
+                expected_sup_ids.append(int(v["image_id"]))
+
+        for side, cc_slot, mlo_slot in (("L", "L_CC", "L_MLO"), ("R", "R_CC", "R_MLO")):
+            v_cc = _pack_view_record_for_pair(views.get(cc_slot), cc_slot)
+            v_mlo = _pack_view_record_for_pair(views.get(mlo_slot), mlo_slot)
+            sup_cc = v_cc is not None and v_cc["supervise"]
+            sup_mlo = v_mlo is not None and v_mlo["supervise"]
+            if not (sup_cc or sup_mlo):
+                continue
+
+            pair_idx += 1
+            if sup_cc and sup_mlo:
+                pair_mode = "dual_supervised"
+                view_a, view_b = v_cc, v_mlo
+                n_sup = 2
+            elif sup_cc:
+                pair_mode = "single_with_companion" if v_mlo is not None else "mono_fallback"
+                view_a, view_b = v_cc, v_mlo
+                n_sup = 1
+            else:
+                pair_mode = "single_with_companion" if v_cc is not None else "mono_fallback"
+                view_a, view_b = v_mlo, v_cc
+                n_sup = 1
+
+            pairs.append(
+                {
+                    "pair_id": f"{ex.get('exam_id', 'ex')}_{side}_{pair_idx:06d}",
+                    "exam_id": str(ex.get("exam_id", "")),
+                    "empi_anon": str(ex.get("empi_anon", "")),
+                    "acc_anon": str(ex.get("acc_anon", "")),
+                    "side": side,
+                    "pair_mode": pair_mode,
+                    "n_supervised": n_sup,
+                    "view_a": view_a,
+                    "view_b": view_b,
+                }
+            )
+
+    emitted_sup_ids: List[int] = []
+    for p in pairs:
+        for key in ("view_a", "view_b"):
+            vk = p[key]
+            if vk is not None and vk["supervise"]:
+                emitted_sup_ids.append(int(vk["image_id"]))
+
+    assert len(emitted_sup_ids) == len(expected_sup_ids) and set(emitted_sup_ids) == set(expected_sup_ids), (
+        f"Invariant 1:1 rompu dans collect_ipsilateral_pairs({exams_json_path}): "
+        f"émis={len(emitted_sup_ids)} (uniques={len(set(emitted_sup_ids))}) vs attendus={len(expected_sup_ids)}"
+    )
+    return pairs

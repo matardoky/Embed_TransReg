@@ -1,0 +1,1029 @@
+"""Entraîneur crash-safe & Évaluateur Clinique pour `EC-CrossSE` (`CC <-> MLO`, sans `LesionCrop`).
+
+Fonctionnalités clés :
+- Dataset de paires ipsilatérales `IpsilateralPairDataset16Bit` (dual 16-bit 6 ch, **zéro `LesionCrop`**,
+  `ResizeShortestEdge` standard `(640..800)x1333` Train / `800x1333` Test, `FlipH` synchro avec cartes PNL).
+- Dégel progressif LoRA en 3 paliers (`from_nb04_14ep` : `2 + 4 + 8 = 14` ép. ; `warm_08f_v3` : `1.5 + 2.0 + 2.5 = 6` ép.).
+- **Accumulation exacte au nombre de vues supervisées (`target_supervised_views_per_step = 16`)** :
+  perte de chaque vue supervisée divisée par `16.0` (poids rigoureusement égal entre paires doubles et simples).
+- Optimiseur `AdamW` avec groupes `ec_bridge` (`lr_bridge = 3e-4`), `head` (`1.5e-4`), `backbone` LoRA + LLRD (`0.90`),
+  `no_decay` (`gamma`, `alpha`, `log_sigma`, `log_tau`, `td_gate`, `spm.g2..g4`, `norm`, `bias`) et `TrainableModelEMA`.
+- Reprise intra-époque atomique crash-safe sur Drive (`run_state.json`, `keep=2`, `SIGTERM`, fallback anti-corruption).
+- Sélection `model_best.pth` sur `0.65 * froc_mean + 0.35 * ap50`, seuils verrouillés CLAIM `tau_Val`,
+  évaluation unique `Test Vierge` + audits stratifiés et export `ec_cross_se_{val,test}_predictions.json`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import math
+import os
+import random
+import re
+import signal
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, Dataset, Sampler
+from tqdm.auto import tqdm
+
+from src.data.build_4view_manifest import collect_ipsilateral_pairs
+from src.evaluation.clinical_froc import compute_ap_and_froc, evaluate_at_fixed_threshold
+from src.multiview_4v.ec_cross_se import (
+    SiameseECCrossSEDetector,
+    compute_anatomical_pnl_maps,
+    flip_anatomy_maps_horizontal,
+)
+from src.multiview_4v.vitdet_v3_backbone import build_08f_v3_base_detector
+
+
+# ==============================================================================
+# 1. UTILITAIRES ATOMIQUES & GESTIONNAIRE CRASH-SAFE
+# ==============================================================================
+def seed_everything(seed: int = 42) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(f"{path}.tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(str(tmp), str(path))
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(f"{path}.tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        df.to_csv(f, index=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(str(tmp), str(path))
+
+
+def _atomic_torch_save(obj: Any, path: Path) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(f"{path}.tmp.{os.getpid()}")
+    with open(tmp, "wb") as f:
+        torch.save(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(str(tmp), str(path))
+
+
+def _capture_rng_state() -> Dict[str, Any]:
+    return {
+        "torch_cpu": torch.get_rng_state(),
+        "torch_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        "numpy": np.random.get_state(),
+        "python": random.getstate(),
+    }
+
+
+def _restore_rng_state(rng_doc: Optional[Dict[str, Any]]) -> None:
+    if not isinstance(rng_doc, dict):
+        return
+    try:
+        if rng_doc.get("torch_cpu") is not None:
+            torch.set_rng_state(rng_doc["torch_cpu"])
+        if torch.cuda.is_available() and rng_doc.get("torch_cuda") is not None:
+            cuda_states = rng_doc["torch_cuda"]
+            if len(cuda_states) == torch.cuda.device_count():
+                torch.cuda.set_rng_state_all(cuda_states)
+        if rng_doc.get("numpy") is not None:
+            np.random.set_state(rng_doc["numpy"])
+        if rng_doc.get("python") is not None:
+            random.setstate(rng_doc["python"])
+    except Exception as exc:
+        print(f"⚠️ Restauration RNG partielle ({exc}).")
+
+
+def _prune_old_checkpoints(out_dir: Path, max_to_keep: int, protected: Sequence[str] = ()) -> None:
+    keep_n = max(1, int(max_to_keep))
+    prot = set(protected or ())
+    cands: List[Tuple[int, Path, str]] = []
+    for fp_str in glob.glob(str(Path(out_dir) / "ckpt_ec_step_*.pth")):
+        fp = Path(fp_str)
+        m = re.fullmatch(r"ckpt_ec_step_(\d+)\.pth", fp.name)
+        if m:
+            cands.append((int(m.group(1)), fp, fp.name))
+    cands.sort(key=lambda x: x[0], reverse=True)
+    for _, fp, bn in cands[keep_n:]:
+        if bn in prot:
+            continue
+        try:
+            fp.unlink()
+        except OSError:
+            pass
+
+
+def _write_run_state(
+    out_dir: Path,
+    status: str,
+    epoch: int,
+    pairs_seen_in_epoch: int,
+    total_epochs: float,
+    global_opt_step: int,
+    stage_idx: int,
+    last_ckpt: str,
+    best_state: Dict[str, Any],
+) -> None:
+    doc = {
+        "schema": "ec_cross_se_run_state_v1",
+        "status": str(status),
+        "epoch": int(epoch),
+        "pairs_seen_in_epoch": int(pairs_seen_in_epoch),
+        "total_epochs": float(total_epochs),
+        "global_opt_step": int(global_opt_step),
+        "stage_idx": int(stage_idx),
+        "last_checkpoint": str(last_ckpt),
+        "best_state": best_state,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _atomic_write_json(Path(out_dir) / "run_state.json", doc)
+
+
+class EpochResumableSampler(Sampler[int]):
+    """Sampler déterministe par époque pour reprise intra-époque exacte sans doublon ni saut."""
+
+    def __init__(self, n_samples: int, seed: int, epoch: int, start_index: int = 0):
+        self.n_samples = int(n_samples)
+        self.seed = int(seed)
+        self.epoch = int(epoch)
+        self.start_index = max(0, min(int(start_index), self.n_samples))
+
+    def __iter__(self) -> Iterator[int]:
+        g = torch.Generator()
+        g.manual_seed(self.seed + 10007 * self.epoch)
+        perm = torch.randperm(self.n_samples, generator=g).tolist()
+        return iter(perm[self.start_index :])
+
+    def __len__(self) -> int:
+        return max(0, self.n_samples - self.start_index)
+
+
+# ==============================================================================
+# 2. DONNÉES DUAL 16-BIT SANS LESIONCROP (PARITÉ 08f v3)
+# ==============================================================================
+def _resolve_image_path(file_name: str, search_dirs: Sequence[Path]) -> Optional[Path]:
+    for d in search_dirs:
+        cand = Path(d) / file_name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _compute_resize_hw(orig_h: int, orig_w: int, min_size: int, max_size: int) -> Tuple[int, int]:
+    scale = float(min_size) / float(max(min(orig_h, orig_w), 1))
+    if max(orig_h, orig_w) * scale > max_size:
+        scale = float(max_size) / float(max(orig_h, orig_w, 1))
+    return max(16, int(round(orig_h * scale))), max(16, int(round(orig_w * scale)))
+
+
+def _apply_mild_photometric_16bit(arr6: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Jitter photométrique 16-bit doux (cohérent 08f v3) appliqué après resize sur les 6 canaux [0, 255]."""
+    out = arr6.astype(np.float32, copy=True)
+    # Luminosité / contraste multiplicatif doux + gamma léger
+    gain = float(rng.uniform(0.92, 1.08))
+    bias = float(rng.uniform(-6.0, 6.0))
+    gamma = float(rng.uniform(0.92, 1.08))
+    norm = np.clip((out * gain + bias) / 255.0, 0.0, 1.0)
+    norm = np.power(norm, gamma, dtype=np.float32)
+    if rng.random() < 0.5:
+        sigma = float(rng.uniform(0.0, 1.8)) / 255.0
+        norm = np.clip(norm + rng.normal(0.0, sigma, size=norm.shape).astype(np.float32), 0.0, 1.0)
+    return norm * np.float32(255.0)
+
+
+def build_dual_16bit_view_and_anatomy(
+    raw_img: np.ndarray,
+    canonical_view: str,
+    min_size: int = 800,
+    max_size: int = 1333,
+    do_flip: bool = False,
+    photometric_prob: float = 0.0,
+    rng: Optional[np.random.Generator] = None,
+    skin_erosion_frac: float = 0.03,
+) -> Tuple[torch.Tensor, Dict[str, Any], Tuple[int, int], Tuple[int, int]]:
+    """Construit `(tensor_6ch, anatomy_maps, orig_hw, resized_hw)` sans aucun `LesionCrop`."""
+    img = raw_img[:, :, 0] if raw_img.ndim == 3 else raw_img
+    orig_h, orig_w = int(img.shape[0]), int(img.shape[1])
+
+    # 1. Cartes anatomiques calculées sur l'image complète AVANT tout flip/resize
+    anat = compute_anatomical_pnl_maps(img, canonical_view=canonical_view, skin_erosion_frac=skin_erosion_frac)
+
+    if do_flip:
+        img = np.ascontiguousarray(np.fliplr(img))
+        anat = flip_anatomy_maps_horizontal(anat, orig_width=float(orig_w))
+
+    # 2. Encodage 6 canaux dual_16bit : [Linear x3, CLAHE16, Dense-FG, Global]
+    step = max(1, min(orig_h, orig_w) // 300)
+    sub = img[::step, ::step]
+    lo_g, hi_g = np.percentile(sub, (1.0, 99.0))
+    img_f32 = img.astype(np.float32)
+    f_glob = np.clip((img_f32 - np.float32(lo_g)) / np.float32(max(float(hi_g - lo_g), 1e-6)), 0.0, 1.0)
+    ch_r = (f_glob * np.float32(255.0)).astype(np.float32)
+
+    fg_mask = sub > lo_g
+    fg = sub[fg_mask] if int(fg_mask.sum()) >= 64 else sub
+    lo_d, hi_d = np.percentile(fg, (25.0, 99.5))
+    f_dense = np.clip((img_f32 - np.float32(lo_d)) / np.float32(max(float(hi_d - lo_d), 1e-6)), 0.0, 1.0)
+    ch_g = (f_dense * np.float32(255.0)).astype(np.float32)
+
+    u16_norm = np.round(f_glob * np.float32(65535.0)).astype(np.uint16)
+    clahe16 = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    ch_b = (clahe16.apply(u16_norm).astype(np.float32) * np.float32(255.0 / 65535.0)).astype(np.float32)
+
+    new_h, new_w = _compute_resize_hw(orig_h, orig_w, int(min_size), int(max_size))
+    ch_r_rs = cv2.resize(ch_r, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    ch_g_rs = cv2.resize(ch_g, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    ch_b_rs = cv2.resize(ch_b, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+
+    arr6 = np.stack([ch_r_rs, ch_r_rs, ch_r_rs, ch_b_rs, ch_g_rs, ch_r_rs], axis=0)
+    if rng is not None and photometric_prob > 0.0 and float(rng.random()) < float(photometric_prob):
+        arr6 = _apply_mild_photometric_16bit(arr6, rng)
+
+    return torch.from_numpy(np.ascontiguousarray(arr6, dtype=np.float32)), anat, (orig_h, orig_w), (new_h, new_w)
+
+
+class IpsilateralPairDataset16Bit(Dataset):
+    """Dataset de paires ipsilatérales `(CC, MLO)` 16-bit **sans `LesionCrop`**."""
+
+    def __init__(
+        self,
+        pairs: Sequence[Dict[str, Any]],
+        search_dirs: Sequence[Path],
+        is_train: bool = True,
+        min_sizes: Sequence[int] = (640, 672, 704, 736, 768, 800),
+        max_size: int = 1333,
+        flip_prob: float = 0.5,
+        photometric_prob: float = 0.35,
+        skin_erosion_frac: float = 0.03,
+        seed: int = 42,
+    ):
+        self.pairs = list(pairs)
+        self.search_dirs = [Path(d) for d in search_dirs]
+        self.is_train = bool(is_train)
+        self.min_sizes = tuple(int(s) for s in min_sizes)
+        self.max_size = int(max_size)
+        self.flip_prob = float(flip_prob) if is_train else 0.0
+        self.photometric_prob = float(photometric_prob) if is_train else 0.0
+        self.skin_erosion_frac = float(skin_erosion_frac)
+        self._rng = np.random.default_rng(seed)
+
+    def __len__(self) -> int:
+        return len(self.pairs)
+
+    def _build_one_view(self, vmeta: Optional[Dict[str, Any]], min_sz: int) -> Optional[Dict[str, Any]]:
+        if vmeta is None:
+            return None
+        fp = _resolve_image_path(vmeta["file_name"], self.search_dirs)
+        if fp is None:
+            return None
+        raw = cv2.imread(str(fp), cv2.IMREAD_UNCHANGED)
+        if raw is None:
+            return None
+
+        do_flip = bool(self.is_train and float(self._rng.random()) < self.flip_prob)
+        tensor6, anat, (oh, ow), (nh, nw) = build_dual_16bit_view_and_anatomy(
+            raw_img=raw,
+            canonical_view=str(vmeta.get("canonical_view", "CC")),
+            min_size=min_sz,
+            max_size=self.max_size,
+            do_flip=do_flip,
+            photometric_prob=self.photometric_prob,
+            rng=self._rng,
+            skin_erosion_frac=self.skin_erosion_frac,
+        )
+
+        out: Dict[str, Any] = {
+            "image_id": int(vmeta["image_id"]),
+            "file_name": str(vmeta["file_name"]),
+            "canonical_view": str(vmeta.get("canonical_view", "CC")),
+            "side": str(vmeta.get("side", "L")),
+            "supervise": bool(vmeta.get("supervise", False)),
+            "image": tensor6,
+            "height": oh,
+            "width": ow,
+            "resized_hw": (nh, nw),
+            "anatomy": anat,
+        }
+
+        if self.is_train and out["supervise"]:
+            from detectron2.structures import Boxes, Instances
+
+            gt_b = np.asarray(vmeta.get("gt_boxes", []), dtype=np.float32).reshape(-1, 4).copy()
+            if len(gt_b) > 0:
+                if do_flip:
+                    x1_o = gt_b[:, 0].copy()
+                    x2_o = gt_b[:, 2].copy()
+                    gt_b[:, 0] = np.clip(float(ow) - x2_o, 0.0, float(ow - 1))
+                    gt_b[:, 2] = np.clip(float(ow) - x1_o, 1.0, float(ow))
+                sx = float(nw) / max(float(ow), 1.0)
+                sy = float(nh) / max(float(oh), 1.0)
+                gt_b[:, [0, 2]] *= sx
+                gt_b[:, [1, 3]] *= sy
+                gt_b[:, 0] = np.clip(gt_b[:, 0], 0.0, float(nw - 1))
+                gt_b[:, 2] = np.clip(gt_b[:, 2], gt_b[:, 0] + 1.0, float(nw))
+                gt_b[:, 1] = np.clip(gt_b[:, 1], 0.0, float(nh - 1))
+                gt_b[:, 3] = np.clip(gt_b[:, 3], gt_b[:, 1] + 1.0, float(nh))
+            inst = Instances((nh, nw))
+            inst.gt_boxes = Boxes(torch.from_numpy(gt_b).float())
+            inst.gt_classes = torch.zeros((len(gt_b),), dtype=torch.long)
+            out["instances"] = inst
+
+        return out
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        pair = self.pairs[idx]
+        min_sz = (
+            int(self._rng.choice(self.min_sizes))
+            if (self.is_train and len(self.min_sizes) > 1)
+            else int(self.min_sizes[-1])
+        )
+        va = self._build_one_view(pair["view_a"], min_sz)
+        vb = self._build_one_view(pair["view_b"], min_sz)
+        if va is None:
+            raise FileNotFoundError(f"Image supervisée introuvable : {pair['view_a']['file_name']}")
+        return {
+            "pair_id": pair["pair_id"],
+            "pair_mode": pair["pair_mode"],
+            "view_a": va,
+            "view_b": vb,
+        }
+
+
+def _worker_init_fn(worker_id: int) -> None:
+    wi = torch.utils.data.get_worker_info()
+    if wi is not None and hasattr(wi.dataset, "_rng"):
+        wi.dataset._rng = np.random.default_rng(int(wi.seed % (2**31)) + int(worker_id))
+
+
+def pair_collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
+    assert len(batch) == 1, "Utiliser batch_size=1 paire (accumulation contrôlée par nombre exact de vues supervisées)."
+    return batch[0]
+
+
+# ==============================================================================
+# 3. OPTIMISEUR LLRD + NO_DECAY, EMA & SCHEDULE 3 PALIERS
+# ==============================================================================
+def _is_no_decay_param(name: str) -> bool:
+    lname = name.lower()
+    if lname.endswith(".bias") or ".norm" in lname or "ln" in lname or "gn" in lname or "pre_norm" in lname:
+        return True
+    for tok in ("gamma", "alpha", "log_sigma", "log_tau", "td_gate", "spm.g2", "spm.g3", "spm.g4", "pos_embed", "zero_conv"):
+        if tok in lname:
+            return True
+    return False
+
+
+def _block_index_from_name(name: str) -> Optional[int]:
+    m = re.search(r"blocks\.(\d+)\.", name)
+    return int(m.group(1)) if m else None
+
+
+def build_ec_cross_se_optimizer(model: SiameseECCrossSEDetector, cfg_dict: Dict[str, Any]) -> torch.optim.AdamW:
+    """Construit AdamW avec LR dédiés (`ec_bridge`, `head`, `backbone` LoRA + LLRD) et `no_decay` complet."""
+    init_mode = str(cfg_dict.get("init_mode", "from_nb04_14ep"))
+    lr_bridge = float(cfg_dict.get("lr_bridge", 3.0e-4))
+    lr_head = float(cfg_dict.get("lr_head", 1.5e-4 if init_mode == "from_nb04_14ep" else 3.0e-5))
+    lr_bb = float(cfg_dict.get("lr_backbone", 1.0e-4 if init_mode == "from_nb04_14ep" else 2.5e-5))
+    llrd = float(cfg_dict.get("layer_decay", 0.90))
+    wd = float(cfg_dict.get("weight_decay", 0.05))
+    depth = int(getattr(model.base_detector.backbone.vit_net, "depth", 24))
+
+    groups: Dict[Tuple[str, float, float], List[nn.Parameter]] = {}
+    for name, p in model.named_parameters():
+        if name.startswith("ec_bridge."):
+            lr_g, role = lr_bridge, "bridge"
+        elif "backbone.vit_net.model.blocks." in name:
+            bidx = _block_index_from_name(name)
+            scale = (llrd ** max(0, depth - 1 - bidx)) if bidx is not None else 1.0
+            lr_g, role = lr_bb * scale, "backbone"
+        elif "backbone.vit_net.model.norm" in name:
+            lr_g, role = lr_bb, "backbone"
+        else:
+            lr_g, role = lr_head, "head"
+        wd_g = 0.0 if _is_no_decay_param(name) else wd
+        groups.setdefault((role, round(lr_g, 10), wd_g), []).append(p)
+
+    param_groups = [
+        {"params": ps, "lr": lr_g, "weight_decay": wd_g, "role": role, "initial_lr": lr_g}
+        for (role, lr_g, wd_g), ps in groups.items()
+    ]
+    return torch.optim.AdamW(param_groups, betas=(0.9, 0.999), eps=1e-8)
+
+
+def resolve_stage_for_epoch(epoch_float: float, stage_epochs: Tuple[float, float, float]) -> int:
+    e1, e2, _ = [float(x) for x in stage_epochs]
+    if epoch_float < e1 - 1e-9:
+        return 1
+    if epoch_float < (e1 + e2) - 1e-9:
+        return 2
+    return 3
+
+
+def compute_step_lr_multiplier(step: int, total_steps: int, warmup_steps: int, min_lr_ratio: float = 0.02) -> float:
+    if warmup_steps > 0 and step < warmup_steps:
+        return max(0.01, float(step + 1) / float(max(1, warmup_steps)))
+    progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+    progress = max(0.0, min(1.0, progress))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+
+class TrainableModelEMA:
+    """EMA léger couvrant tous les paramètres entraînables du modèle (exclut les poids figés de DINOv2)."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.995):
+        self.decay = float(decay)
+        self.updates = 0
+        self.shadow: Dict[str, torch.Tensor] = {}
+        self.backup: Dict[str, torch.Tensor] = {}
+        for name, p in model.named_parameters():
+            if "backbone.vit_net.model." in name and not ("lora_" in name or ".norm." in name or "pos_embed" in name):
+                continue
+            self.shadow[name] = p.detach().float().cpu().clone()
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        self.updates += 1
+        d = self.decay
+        for name, p in model.named_parameters():
+            if name in self.shadow:
+                self.shadow[name].mul_(d).add_(p.detach().float().cpu(), alpha=1.0 - d)
+
+    def apply_to(self, model: nn.Module) -> None:
+        self.backup = {}
+        for name, p in model.named_parameters():
+            if name in self.shadow:
+                self.backup[name] = p.detach().clone()
+                p.data.copy_(self.shadow[name].to(device=p.device, dtype=p.dtype))
+
+    def restore(self, model: nn.Module) -> None:
+        for name, p in model.named_parameters():
+            if name in self.backup:
+                p.data.copy_(self.backup[name])
+        self.backup = {}
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {"decay": self.decay, "updates": self.updates, "shadow": self.shadow}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        self.decay = float(state.get("decay", self.decay))
+        self.updates = int(state.get("updates", 0))
+        self.shadow = {k: v.float().cpu().clone() for k, v in state.get("shadow", {}).items()}
+
+
+# ==============================================================================
+# 4. ÉVALUATION CLINIQUE (FROC, AP50, SELECT_SCORE, AUDITS STRATIFIÉS CLAIM)
+# ==============================================================================
+def _collect_supervised_targets_from_pairs(pairs: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    tgts: List[Dict[str, Any]] = []
+    seen = set()
+    for p in pairs:
+        for key in ("view_a", "view_b"):
+            v = p[key]
+            if v is not None and bool(v.get("supervise", False)):
+                iid = int(v["image_id"])
+                assert iid not in seen, f"Doublon supervise=True sur image_id={iid}"
+                seen.add(iid)
+                tgts.append(
+                    {
+                        "image_id": iid,
+                        "boxes": np.asarray(v.get("gt_boxes", []), dtype=np.float32).reshape(-1, 4),
+                        "is_cancers": list(v.get("gt_cancers", [])),
+                        "subtypes": list(v.get("gt_subtypes", [])),
+                        "massshapes": list(v.get("gt_massshapes", [])),
+                        "tissueden": int(v.get("tissueden", 2)),
+                        "manufacturer": str(v.get("manufacturer", "Unknown")),
+                        "canonical_view": str(v.get("canonical_view", "CC")),
+                        "pair_mode": str(p.get("pair_mode", "unknown")),
+                    }
+                )
+    return tgts
+
+
+def _subset_audit_row(label: str, sub_preds: List[Dict[str, Any]], sub_tgts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    m50 = compute_ap_and_froc(sub_preds, sub_tgts, iou_ap=0.50, iou_froc=0.20, cancer_only=False)
+    mcan = compute_ap_and_froc(sub_preds, sub_tgts, iou_ap=0.50, iou_froc=0.20, cancer_only=True)
+    n_can = sum(sum(1 for c in t.get("is_cancers", []) if c) for t in sub_tgts)
+    return {
+        "Strate": label,
+        "N_Images": len(sub_tgts),
+        "N_Lesions": int(m50["n_gt"]),
+        "N_Cancers": int(n_can),
+        "FROC_Mean": None if math.isnan(m50["froc_mean"]) else round(float(m50["froc_mean"]), 4),
+        "Sens_1FP": None if math.isnan(m50["sens@1.0"]) else round(float(m50["sens@1.0"]), 4),
+        "Cancer_Sens_1FP": None if math.isnan(mcan["sens@1.0"]) else round(float(mcan["sens@1.0"]), 4),
+        "AP50": None if math.isnan(m50["ap"]) else round(float(m50["ap"]), 4),
+    }
+
+
+def evaluate_predictions_clinical(
+    tgts_all: Sequence[Dict[str, Any]],
+    preds_by_id: Dict[int, Dict[str, Any]],
+    locked_val_thresholds: Optional[Dict[str, Any]] = None,
+    select_froc_weight: float = 0.65,
+    select_ap50_weight: float = 0.35,
+) -> Dict[str, Any]:
+    empty = {"boxes": np.zeros((0, 4), dtype=np.float32), "scores": np.zeros((0,), dtype=np.float32)}
+    preds_all = [preds_by_id.get(int(t["image_id"]), empty) for t in tgts_all]
+
+    m50 = compute_ap_and_froc(preds_all, tgts_all, iou_ap=0.50, iou_froc=0.20, cancer_only=False)
+    m25 = compute_ap_and_froc(preds_all, tgts_all, iou_ap=0.25, iou_froc=0.20, cancer_only=False)
+    mcan = compute_ap_and_froc(preds_all, tgts_all, iou_ap=0.50, iou_froc=0.20, cancer_only=True)
+
+    froc = 0.0 if math.isnan(m50["froc_mean"]) else float(m50["froc_mean"])
+    ap50 = 0.0 if math.isnan(m50["ap"]) else float(m50["ap"])
+    ap25 = 0.0 if math.isnan(m25["ap"]) else float(m25["ap"])
+    select_score = float(select_froc_weight) * froc + float(select_ap50_weight) * ap50
+
+    clinical = {
+        "froc_mean": round(froc, 4),
+        "select_score": round(select_score, 4),
+        "sens_0.25fp": round(0.0 if math.isnan(m50["sens@0.25"]) else float(m50["sens@0.25"]), 4),
+        "sens_0.5fp": round(0.0 if math.isnan(m50["sens@0.5"]) else float(m50["sens@0.5"]), 4),
+        "sens_1.0fp": round(0.0 if math.isnan(m50["sens@1.0"]) else float(m50["sens@1.0"]), 4),
+        "sens_2.0fp": round(0.0 if math.isnan(m50["sens@2.0"]) else float(m50["sens@2.0"]), 4),
+        "cancer_froc_mean": round(0.0 if math.isnan(mcan["froc_mean"]) else float(mcan["froc_mean"]), 4),
+        "cancer_sens_0.5fp": round(0.0 if math.isnan(mcan["sens@0.5"]) else float(mcan["sens@0.5"]), 4),
+        "cancer_sens_1.0fp": round(0.0 if math.isnan(mcan["sens@1.0"]) else float(mcan["sens@1.0"]), 4),
+        "cancer_sens_2.0fp": round(0.0 if math.isnan(mcan["sens@2.0"]) else float(mcan["sens@2.0"]), 4),
+        "ap50": round(ap50, 4),
+        "ap25": round(ap25, 4),
+        "composite": round(0.5 * froc + 0.5 * ap50, 4),
+    }
+
+    th = m50.get("thresholds", {})
+    operating_points = {
+        "high_precision_0.25fp": {"target_fppi": 0.25, "score_threshold": round(float(th.get("tau@0.25", 0.5)), 4)},
+        "screening_0.5fp": {"target_fppi": 0.50, "score_threshold": round(float(th.get("tau@0.5", 0.3)), 4)},
+        "balanced_1.0fp": {"target_fppi": 1.00, "score_threshold": round(float(th.get("tau@1.0", 0.2)), 4)},
+        "high_recall_2.0fp": {"target_fppi": 2.00, "score_threshold": round(float(th.get("tau@2.0", 0.1)), 4)},
+    }
+
+    def _filt(mask: List[bool], lbl: str):
+        idxs = [i for i, keep in enumerate(mask) if keep]
+        return _subset_audit_row(lbl, [preds_all[i] for i in idxs], [tgts_all[i] for i in idxs]) if idxs else None
+
+    audits = {
+        "densite": [
+            r for lbl, m in (
+                ("Non-Dense (A/B)", [t["tissueden"] in (1, 2) for t in tgts_all]),
+                ("Dense (C/D)", [t["tissueden"] in (3, 4) for t in tgts_all]),
+                ("Densite C (3)", [t["tissueden"] == 3 for t in tgts_all]),
+                ("Densite D (4)", [t["tissueden"] == 4 for t in tgts_all]),
+            ) if (r := _filt(m, lbl)) is not None
+        ],
+        "view": [
+            r for vw in ("CC", "MLO") if (r := _filt([t["canonical_view"] == vw for t in tgts_all], vw)) is not None
+        ],
+        "pairing": [
+            r for pm in ("dual_supervised", "single_with_companion", "mono_fallback")
+            if (r := _filt([t["pair_mode"] == pm for t in tgts_all], pm)) is not None
+        ],
+        "subtypes": [],
+    }
+    for sname in ("Mass", "Asymmetry", "ArchDistortion"):
+        sub_tgts = []
+        for t in tgts_all:
+            b = np.asarray(t["boxes"], dtype=np.float32).reshape(-1, 4)
+            mask = np.asarray([su == sname for su in t["subtypes"]], dtype=bool)
+            sub_tgts.append({**t, "boxes": b[mask] if len(b) > 0 else np.zeros((0, 4), dtype=np.float32),
+                             "is_cancers": [c for c, k in zip(t["is_cancers"], mask) if k]})
+        audits["subtypes"].append(_subset_audit_row(sname, preds_all, sub_tgts))
+
+    locked_rows = []
+    if locked_val_thresholds:
+        for mname, op in locked_val_thresholds.get("operating_points", {}).items():
+            tau = float(op["score_threshold"])
+            ev_all = evaluate_at_fixed_threshold(preds_all, tgts_all, tau, iou_froc=0.20, cancer_only=False)
+            ev_can = evaluate_at_fixed_threshold(preds_all, tgts_all, tau, iou_froc=0.20, cancer_only=True)
+            locked_rows.append({
+                "Mode": mname,
+                "Val_Target_FPPI": float(op["target_fppi"]),
+                "Locked_Tau_Val": round(tau, 4),
+                "Realized_Test_FPPI": ev_all["realized_fppi"],
+                "Test_Lesion_Sens": ev_all["sensitivity"],
+                "Test_Cancer_Sens": ev_can["sensitivity"],
+                "Healthy_Spec_0FP": ev_all["healthy_specificity"],
+            })
+
+    return {
+        "n_supervised_images": len(tgts_all),
+        "n_gt_lesions": int(m50["n_gt"]),
+        "n_gt_cancers": int(mcan["n_gt"]),
+        "clinical": clinical,
+        "operating_thresholds": {"operating_points": operating_points},
+        "locked_test_eval": locked_rows,
+        "audits": audits,
+    }
+
+
+@torch.inference_mode()
+def evaluate_model_on_pairs(
+    model: SiameseECCrossSEDetector,
+    pairs: Sequence[Dict[str, Any]],
+    loader: DataLoader,
+    amp_enabled: bool = True,
+    amp_dtype: torch.dtype = torch.bfloat16,
+    locked_val_thresholds: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Dict[int, Dict[str, Any]]]:
+    model.eval()
+    device = model.device
+    preds_by_id: Dict[int, Dict[str, Any]] = {}
+
+    for batch in tqdm(loader, desc="Eval EC-CrossSE", leave=False):
+        with torch.amp.autocast("cuda", enabled=amp_enabled and device.type == "cuda", dtype=amp_dtype):
+            outs = model.forward_pair(batch["view_a"], batch["view_b"], return_attention=False)
+        for item in outs:
+            inst = item["instances"].to("cpu")
+            boxes = inst.pred_boxes.tensor.float().numpy().astype(np.float32) if len(inst) > 0 else np.zeros((0, 4), dtype=np.float32)
+            scores = inst.scores.float().numpy().astype(np.float32) if len(inst) > 0 else np.zeros((0,), dtype=np.float32)
+            preds_by_id[int(item["image_id"])] = {"boxes": boxes, "scores": scores}
+
+    tgts_all = _collect_supervised_targets_from_pairs(pairs)
+    eval_res = evaluate_predictions_clinical(tgts_all, preds_by_id, locked_val_thresholds=locked_val_thresholds)
+    return eval_res, preds_by_id
+
+
+def _save_preds_json(preds_by_id: Dict[int, Dict[str, Any]], out_path: Path, meta: Dict[str, Any]) -> None:
+    serial = {
+        str(k): {
+            "boxes": np.round(v["boxes"], 2).tolist(),
+            "scores": np.round(v["scores"], 4).tolist(),
+        }
+        for k, v in preds_by_id.items()
+    }
+    _atomic_write_json(out_path, {**meta, "preds_by_id": serial})
+
+
+def _extract_trainable_state_dict(model: SiameseECCrossSEDetector) -> Dict[str, torch.Tensor]:
+    out: Dict[str, torch.Tensor] = {}
+    for name, p in model.named_parameters():
+        if "backbone.vit_net.model." in name and not ("lora_" in name or ".norm." in name or "pos_embed" in name):
+            continue
+        out[name] = p.detach().cpu()
+    return out
+
+
+def _load_trainable_state_dict(model: SiameseECCrossSEDetector, sd: Dict[str, torch.Tensor]) -> None:
+    params_map = dict(model.named_parameters())
+    with torch.no_grad():
+        for name, ten in sd.items():
+            if name in params_map:
+                params_map[name].copy_(ten.to(device=params_map[name].device, dtype=params_map[name].dtype))
+
+
+# ==============================================================================
+# 5. BOUCLE D'ENTRAÎNEMENT CRASH-SAFE & CLI
+# ==============================================================================
+def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
+    seed = int(cfg_dict.get("seed", 42))
+    seed_everything(seed)
+
+    out_dir = Path(cfg_dict["out_dir"])
+    rep_dir = out_dir / "rapports"
+    rep_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(out_dir / "ec_cross_se_params.json", cfg_dict)
+
+    init_mode = str(cfg_dict.get("init_mode", "from_nb04_14ep"))
+    stage_epochs = tuple(float(x) for x in cfg_dict.get("stage_epochs", (2.0, 4.0, 8.0) if init_mode == "from_nb04_14ep" else (1.5, 2.0, 2.5)))
+    total_epochs = int(math.ceil(sum(stage_epochs)))
+    target_views_per_step = int(cfg_dict.get("target_supervised_views_per_step", 16))
+    amp_enabled = bool(cfg_dict.get("amp_enabled", True)) and torch.cuda.is_available()
+    amp_dtype = torch.bfloat16 if str(cfg_dict.get("amp_dtype", "bf16")).lower() == "bf16" else torch.float16
+    use_scaler = amp_enabled and amp_dtype == torch.float16
+    eval_every_epochs = float(cfg_dict.get("eval_every_epochs", 0.5))
+    ckpt_period = int(cfg_dict.get("checkpoint_period", 50))
+    keep_ckpts = int(cfg_dict.get("ckpt_max_to_keep", 2))
+    smoke_pairs = cfg_dict.get("smoke_test_pairs")
+    run_mode = str(cfg_dict.get("run_mode", "auto"))
+
+    search_dirs = [Path(d) for d in cfg_dict["image_search_dirs"]]
+    train_pairs = collect_ipsilateral_pairs(cfg_dict["train_exams_json"])
+    val_pairs = collect_ipsilateral_pairs(cfg_dict["val_exams_json"])
+    test_pairs = collect_ipsilateral_pairs(cfg_dict["test_exams_json"])
+    if smoke_pairs:
+        n_s = int(smoke_pairs)
+        train_pairs, val_pairs, test_pairs = train_pairs[:n_s], val_pairs[: max(4, n_s // 2)], test_pairs[: max(4, n_s // 2)]
+
+    print(f"📦 Paires ipsilatérales : Train={len(train_pairs):,} | Val={len(val_pairs):,} | Test={len(test_pairs):,}")
+    n_train_sup = sum(int(p["n_supervised"]) for p in train_pairs)
+    est_steps_per_ep = max(1, math.ceil(n_train_sup / float(target_views_per_step)))
+    total_opt_steps = int(round(total_epochs * est_steps_per_ep))
+    warmup_steps = max(1, int(round(float(cfg_dict.get("warmup_length", 0.08)) * total_opt_steps)))
+
+    base_det, _ = build_08f_v3_base_detector(cfg_dict)
+    model = SiameseECCrossSEDetector(
+        base_detector=base_det,
+        fpn_channels=256,
+        num_heads=int(cfg_dict.get("num_heads", 4)),
+        head_dim=int(cfg_dict.get("head_dim", 64)),
+        gamma_init=float(cfg_dict.get("gamma_init", 0.70)),
+        alpha_init=float(cfg_dict.get("alpha_init", 1.0)),
+        use_out_of_band_contrast=bool(cfg_dict.get("use_out_of_band_contrast", True)),
+        use_grad_checkpoint=bool(cfg_dict.get("use_grad_checkpoint", True)),
+        max_kv_tokens=int(cfg_dict.get("max_kv_tokens", 2048)),
+    ).to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+
+    optimizer = build_ec_cross_se_optimizer(model, cfg_dict)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if use_scaler else None
+    ema = TrainableModelEMA(model, decay=float(cfg_dict.get("ema_decay", 0.995)))
+
+    val_ds = IpsilateralPairDataset16Bit(
+        val_pairs, search_dirs, is_train=False,
+        min_sizes=(int(cfg_dict.get("min_size_test", 800)),),
+        max_size=int(cfg_dict.get("max_size_test", 1333)),
+        skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
+    )
+    test_ds = IpsilateralPairDataset16Bit(
+        test_pairs, search_dirs, is_train=False,
+        min_sizes=(int(cfg_dict.get("min_size_test", 800)),),
+        max_size=int(cfg_dict.get("max_size_test", 1333)),
+        skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
+    )
+    num_workers = int(cfg_dict.get("num_workers", min(4, os.cpu_count() or 2)))
+    val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=num_workers, collate_fn=pair_collate_fn)
+    test_loader = DataLoader(test_ds, batch_size=1, shuffle=False, num_workers=num_workers, collate_fn=pair_collate_fn)
+
+    # Reprise crash-safe
+    start_epoch, start_pair_idx, global_opt_step = 0, 0, 0
+    best_score = -1.0
+    best_state: Dict[str, Any] = {"select_score": -1.0, "froc_mean": 0.0, "ap50": 0.0, "epoch": 0.0}
+    val_history: List[Dict[str, Any]] = []
+    train_done = False
+
+    state_file = out_dir / "run_state.json"
+    if state_file.is_file() and run_mode != "eval_only":
+        try:
+            rs = json.loads(state_file.read_text(encoding="utf-8"))
+            if rs.get("status") in ("train_completed", "eval_completed") and (out_dir / "model_best.pth").is_file():
+                train_done = True
+                best_state = dict(rs.get("best_state") or best_state)
+        except Exception:
+            pass
+
+    if (not train_done) and run_mode != "eval_only":
+        ck_cands = sorted(glob.glob(str(out_dir / "ckpt_ec_step_*.pth")), key=os.path.getmtime, reverse=True)
+        for cp in ck_cands:
+            try:
+                ck = torch.load(cp, map_location="cpu", weights_only=False)
+                _load_trainable_state_dict(model, ck["model"])
+                optimizer.load_state_dict(ck["optimizer"])
+                if scaler is not None and ck.get("scaler") is not None:
+                    scaler.load_state_dict(ck["scaler"])
+                if ck.get("ema") is not None:
+                    ema.load_state_dict(ck["ema"])
+                start_epoch = int(ck["epoch"])
+                start_pair_idx = int(ck["pairs_seen_in_epoch"])
+                global_opt_step = int(ck["global_opt_step"])
+                best_score = float(ck.get("best_score", -1.0))
+                best_state = dict(ck.get("best_state") or best_state)
+                val_history = list(ck.get("history", []))
+                _restore_rng_state(ck.get("rng_state"))
+                print(f"♻️ Reprise crash-safe depuis {Path(cp).name} : ep={start_epoch}, pair={start_pair_idx}/{len(train_pairs)}, step={global_opt_step}")
+                break
+            except Exception as exc:
+                print(f"⚠️ Checkpoint corrompu ignoré ({cp}) : {exc}")
+
+    # Gestionnaire SIGTERM pour sauvegarde propre avant coupure Colab
+    stop_flag = {"requested": False}
+    prev_handler = signal.getsignal(signal.SIGTERM)
+    def _on_sigterm(signum, frame):
+        stop_flag["requested"] = True
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except Exception:
+        pass
+
+    def _save_ckpt(name: str, ep: int, p_seen: int, st_idx: int, status: str = "training") -> None:
+        _atomic_torch_save({
+            "schema": "ec_cross_se_ckpt_v1",
+            "epoch": ep,
+            "pairs_seen_in_epoch": p_seen,
+            "global_opt_step": global_opt_step,
+            "stage_idx": st_idx,
+            "model": _extract_trainable_state_dict(model),
+            "optimizer": optimizer.state_dict(),
+            "scaler": scaler.state_dict() if scaler is not None else None,
+            "ema": ema.state_dict(),
+            "best_score": best_score,
+            "best_state": best_state,
+            "history": val_history,
+            "rng_state": _capture_rng_state(),
+        }, out_dir / name)
+        _atomic_write_text(out_dir / "last_checkpoint", name)
+        _write_run_state(out_dir, status, ep, p_seen, total_epochs, global_opt_step, st_idx, name, best_state)
+        _prune_old_checkpoints(out_dir, keep_ckpts, protected=(name,))
+
+    if run_mode != "eval_only" and not train_done:
+        # Contrôle parité ep 0.0 si warm_08f_v3
+        if global_opt_step == 0 and start_epoch == 0 and init_mode == "warm_08f_v3":
+            ev0, _ = evaluate_model_on_pairs(model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
+            print(f"📌 [EC-CrossSE Parité Val @ ep 0.0] FROC={100*ev0['clinical']['froc_mean']:.2f}% | AP50={100*ev0['clinical']['ap50']:.2f}% | Select={100*ev0['clinical']['select_score']:.2f}%")
+            val_history.append({"epoch": 0.0, "stage": 1, **ev0["clinical"], "gates": model.ec_bridge.gate_summary()})
+            _atomic_write_json(rep_dir / "ec_cross_se_val_history.json", val_history)
+
+        eval_every_steps = max(1, int(round(est_steps_per_ep * eval_every_epochs)))
+        cur_stage = 0
+
+        for ep in range(start_epoch, total_epochs):
+            p_start = start_pair_idx if ep == start_epoch else 0
+            sampler = EpochResumableSampler(len(train_pairs), seed=seed, epoch=ep, start_index=p_start)
+            tr_ds = IpsilateralPairDataset16Bit(
+                train_pairs, search_dirs, is_train=True,
+                min_sizes=tuple(int(s) for s in cfg_dict.get("min_size_train", (640, 672, 704, 736, 768, 800))),
+                max_size=int(cfg_dict.get("max_size_train", 1333)),
+                flip_prob=0.5 if cfg_dict.get("use_horizontal_flip", True) else 0.0,
+                photometric_prob=float(cfg_dict.get("photometric_aug_prob", 0.35)),
+                skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
+                seed=seed + ep,
+            )
+            tr_loader = DataLoader(
+                tr_ds, batch_size=1, sampler=sampler, num_workers=num_workers,
+                collate_fn=pair_collate_fn, worker_init_fn=_worker_init_fn,
+            )
+
+            optimizer.zero_grad(set_to_none=True)
+            acc_views = 0
+            running_loss = 0.0
+            pairs_seen = p_start
+
+            pbar = tqdm(tr_loader, desc=f"EC-CrossSE Ep {ep+1}/{total_epochs}", leave=True)
+            for batch in pbar:
+                ep_float = ep + (pairs_seen / max(1, len(train_pairs)))
+                tgt_stage = resolve_stage_for_epoch(ep_float, stage_epochs)
+                if tgt_stage != cur_stage:
+                    counts = model.configure_training_stage(init_mode, tgt_stage)
+                    cur_stage = tgt_stage
+                    print(f"🔓 Passage Palier {cur_stage}/3 @ ep={ep_float:.2f} | params entraînables={counts['trainable']:,}/{counts['total']:,}")
+
+                model.train()
+                with torch.amp.autocast("cuda", enabled=amp_enabled, dtype=amp_dtype):
+                    loss_dict, n_sup = model.forward_pair(batch["view_a"], batch["view_b"], return_attention=False)
+                    loss_sum = sum(v for v in loss_dict.values())
+                    # Normalisation exacte par 16 vues supervisées -> poids rigoureusement identique paires doubles/simples
+                    loss_scaled = loss_sum / float(target_views_per_step)
+
+                if scaler is not None:
+                    scaler.scale(loss_scaled).backward()
+                else:
+                    loss_scaled.backward()
+
+                running_loss += float(loss_sum.detach().item())
+                acc_views += int(n_sup)
+                pairs_seen += 1
+
+                if acc_views >= target_views_per_step or pairs_seen >= len(train_pairs):
+                    # Si dernier reliquat < target_views_per_step, renormalise exactement les gradients
+                    if acc_views > 0 and acc_views != target_views_per_step:
+                        scale_fix = float(target_views_per_step) / float(acc_views)
+                        for p in model.parameters():
+                            if p.grad is not None:
+                                p.grad.mul_(scale_fix)
+
+                    mult = compute_step_lr_multiplier(global_opt_step, total_opt_steps, warmup_steps)
+                    for pg in optimizer.param_groups:
+                        pg["lr"] = float(pg["initial_lr"]) * mult
+
+                    if scaler is not None:
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg_dict.get("clip_grad_norm", 1.0)))
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg_dict.get("clip_grad_norm", 1.0)))
+                        optimizer.step()
+
+                    optimizer.zero_grad(set_to_none=True)
+                    ema.update(model)
+                    global_opt_step += 1
+
+                    pbar.set_postfix({"st": cur_stage, "step": global_opt_step, "loss": f"{running_loss/max(acc_views,1):.3f}", "α4": f"{model.ec_bridge.bridge_p4.alpha.item():.2f}"})
+                    acc_views = 0
+                    running_loss = 0.0
+
+                    if global_opt_step % eval_every_steps == 0 or pairs_seen >= len(train_pairs):
+                        ep_tag = round(ep + pairs_seen / max(1, len(train_pairs)), 2)
+                        ema.apply_to(model)
+                        ev_val, _ = evaluate_model_on_pairs(model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
+                        ema.restore(model)
+                        cl = ev_val["clinical"]
+                        gates = model.ec_bridge.gate_summary()
+                        rec = {"epoch": ep_tag, "stage": cur_stage, "global_opt_step": global_opt_step, **cl, "gates": gates}
+                        val_history.append(rec)
+                        _atomic_write_json(rep_dir / "ec_cross_se_val_history.json", val_history)
+                        print(
+                            f"📊 [Val @ ep {ep_tag:.2f} | Palier {cur_stage}] FROC={100*cl['froc_mean']:.2f}% "
+                            f"| AP50={100*cl['ap50']:.2f}% | Select={100*cl['select_score']:.2f}% "
+                            f"| Can@1FP={100*cl['cancer_sens_1.0fp']:.1f}% | γ4={gates['gamma_p4']:.2f}"
+                        )
+                        if cl["select_score"] > best_score:
+                            best_score = float(cl["select_score"])
+                            best_state = {**cl, "epoch": ep_tag, "stage": cur_stage, "gates": gates}
+                            ema.apply_to(model)
+                            _atomic_torch_save({"model": _extract_trainable_state_dict(model), "best_state": best_state}, out_dir / "model_best.pth")
+                            ema.restore(model)
+                            print(f"🏆 Nouveau meilleur model_best.pth sauvegardé (Select={100*best_score:.2f}%)")
+
+                    if stop_flag["requested"]:
+                        _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
+                        print("🛑 SIGTERM reçu — checkpoint atomique sauvegardé proprement.")
+                        raise SystemExit(0)
+
+                    if global_opt_step % ckpt_period == 0:
+                        _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
+
+            _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep + 1, 0, cur_stage, status="training")
+
+        ema.apply_to(model)
+        _atomic_torch_save({"model": _extract_trainable_state_dict(model), "best_state": best_state}, out_dir / "model_final.pth")
+        ema.restore(model)
+        _write_run_state(out_dir, "train_completed", total_epochs, 0, total_epochs, global_opt_step, 3, "model_final.pth", best_state)
+
+    try:
+        signal.signal(signal.SIGTERM, prev_handler)
+    except Exception:
+        pass
+
+    # Évaluation finale CLAIM : Val (verrouillage seuils) -> Test Vierge (1 seule passe)
+    if run_mode == "train_only":
+        return {"status": "train_completed", "best_state": best_state}
+
+    eval_ckpt = out_dir / str(cfg_dict.get("eval_ckpt_name", "model_best.pth"))
+    if not eval_ckpt.is_file():
+        eval_ckpt = out_dir / "model_final.pth"
+    assert eval_ckpt.is_file(), f"❌ Checkpoint introuvable pour évaluation : {eval_ckpt}"
+    ck_eval = torch.load(str(eval_ckpt), map_location="cpu", weights_only=False)
+    _load_trainable_state_dict(model, ck_eval["model"])
+
+    val_res, val_preds = evaluate_model_on_pairs(model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
+    _save_preds_json(val_preds, rep_dir / "ec_cross_se_val_predictions.json", {"split": "val", "ckpt": eval_ckpt.name})
+    _atomic_write_json(rep_dir / "ec_cross_se_val_operating_thresholds.json", val_res["operating_thresholds"])
+
+    test_res, test_preds = evaluate_model_on_pairs(
+        model, test_pairs, test_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
+        locked_val_thresholds=val_res["operating_thresholds"],
+    )
+    _save_preds_json(test_preds, rep_dir / "ec_cross_se_test_predictions.json", {"split": "test", "ckpt": eval_ckpt.name})
+
+    summary = {
+        "schema": "ec_cross_se_test_summary_v1",
+        "exp_tag": cfg_dict.get("exp_tag", out_dir.name),
+        "dataset_variant": cfg_dict.get("dataset_variant", "1class_focal"),
+        "init_mode": init_mode,
+        "use_out_of_band_contrast": bool(cfg_dict.get("use_out_of_band_contrast", True)),
+        "eval_ckpt": eval_ckpt.name,
+        "gates": model.ec_bridge.gate_summary(),
+        "val_clinical": val_res["clinical"],
+        "test_clinical": test_res["clinical"],
+        "locked_test_eval": test_res["locked_test_eval"],
+        "audits": test_res["audits"],
+    }
+    _atomic_write_json(rep_dir / "ec_cross_se_test_summary.json", summary)
+    for k, rows in test_res["audits"].items():
+        if rows:
+            _atomic_write_csv(pd.DataFrame(rows), rep_dir / f"ec_cross_se_test_{k}_audit.csv")
+    if test_res["locked_test_eval"]:
+        _atomic_write_csv(pd.DataFrame(test_res["locked_test_eval"]), rep_dir / "ec_cross_se_test_locked_eval.csv")
+
+    _write_run_state(out_dir, "eval_completed", total_epochs, 0, total_epochs, global_opt_step, 3, eval_ckpt.name, best_state)
+    print("\n✅ TEST VIERGE EC-CrossSE :", json.dumps(test_res["clinical"], indent=2))
+    return summary
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    p = argparse.ArgumentParser(description="Entraîne et évalue EC-CrossSE (CC <-> MLO, sans LesionCrop).")
+    p.add_argument("params_json", type=str, help="Chemin vers ec_cross_se_params.json")
+    args = p.parse_args(argv)
+    cfg = json.loads(Path(args.params_json).read_text(encoding="utf-8"))
+    run_ec_cross_se_training(cfg)
+
+
+if __name__ == "__main__":
+    main()

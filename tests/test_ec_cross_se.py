@@ -1,0 +1,348 @@
+"""Suite de 8 tests unitaires CPU pour l'architecture EC-CrossSE (`CC <-> MLO`, sans `LesionCrop`)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+import torch.nn as nn
+
+from src.data.build_4view_manifest import build_split_exams_4view, collect_ipsilateral_pairs
+from src.multiview_4v.ec_cross_se import (
+    ECCrossSEFPNBridge,
+    EpipolarContrastiveCrossSE,
+    compute_anatomical_pnl_maps,
+    flip_anatomy_maps_horizontal,
+)
+from src.multiview_4v.train_ec_cross_se import (
+    EpochResumableSampler,
+    _atomic_torch_save,
+    build_dual_16bit_view_and_anatomy,
+    compute_step_lr_multiplier,
+    resolve_stage_for_epoch,
+)
+from src.multiview_4v.vitdet_v3_backbone import DINOv2TimmMultiLevel
+
+
+def _make_breast_phantom(h: int = 240, w: int = 180, with_pectoral: bool = False, bad_pectoral: bool = False) -> np.ndarray:
+    """Construit un fantôme mammaire uint16 (paroi à gauche, mamelon à droite)."""
+    arr = np.zeros((h, w), dtype=np.uint16)
+    yy, xx = np.mgrid[0:h, 0:w]
+    cy = h * 0.5
+    # Demi-ellipse mammaire gauche -> droite
+    ellipse = ((xx / (0.82 * w)) ** 2 + ((yy - cy) / (0.44 * h)) ** 2) <= 1.0
+    arr[ellipse] = 2000
+    if with_pectoral:
+        if not bad_pectoral:
+            # Triangle pectoral réaliste : x_top = 0.32 W, y_wall = 0.42 H (angle ~30°, aire ~12 %)
+            x_top = 0.32 * w
+            y_wall = 0.42 * h
+        else:
+            # Triangle aberrant géant : x_top = 0.85 W, y_wall = 0.90 H (hors bornes strictes !)
+            x_top = 0.85 * w
+            y_wall = 0.90 * h
+        pect = ellipse & (xx <= x_top * (1.0 - yy / y_wall))
+        arr[pect] = 5200
+    return arr
+
+
+def test_pnl_anatomy_pectoral_mask_and_skin_erosion():
+    ph_cc = _make_breast_phantom(with_pectoral=False)
+    a_cc = compute_anatomical_pnl_maps(ph_cc, canonical_view="CC", skin_erosion_frac=0.04)
+    assert a_cc["chest_side"] == "left"
+    assert a_cc["pectoral_detected"] is False
+    # L'érosion cutanée doit réduire kv_eroded_mask par rapport à parenchyma_mask
+    assert a_cc["kv_eroded_mask"].sum() < a_cc["parenchyma_mask"].sum()
+
+    # Fantôme MLO avec pectoral réaliste
+    ph_mlo = _make_breast_phantom(with_pectoral=True, bad_pectoral=False)
+    a_mlo = compute_anatomical_pnl_maps(ph_mlo, canonical_view="MLO", skin_erosion_frac=0.03)
+    assert a_mlo["chest_side"] == "left"
+    assert a_mlo["pectoral_detected"] is True
+    assert 0.0 < a_mlo["pectoral_area_frac"] <= 0.18
+    # GARDE-FOU CLINIQUE : le pixel en plein pectoral (y=25, x=15) RESTE 1 dans parenchyma_mask (query)
+    # mais est 0 dans kv_eroded_mask (clé/valeur & S_out) !
+    assert a_mlo["parenchyma_mask"][25, 15] == 1.0
+    assert a_mlo["kv_eroded_mask"][25, 15] == 0.0
+
+    # Fantôme MLO avec pectoral hors bornes -> repli vertical propre
+    ph_bad = _make_breast_phantom(with_pectoral=True, bad_pectoral=True)
+    a_bad = compute_anatomical_pnl_maps(ph_bad, canonical_view="MLO", skin_erosion_frac=0.03)
+    assert a_bad["pectoral_detected"] is False
+    assert a_bad["pectoral_area_frac"] == 0.0
+
+
+def test_ec_cross_se_exact_identity_at_step0():
+    ph = _make_breast_phantom(160, 128)
+    anat = compute_anatomical_pnl_maps(ph, "CC")
+    bridge = ECCrossSEFPNBridge(channels=256, num_heads=4, head_dim=64, alpha_init=1.0)
+    assert float(bridge.bridge_p4.alpha.item()) == 1.0
+    assert float(bridge.bridge_p5.alpha.item()) == 1.0
+    assert float(bridge.alpha_p3.item()) == 1.0
+
+    torch.manual_seed(0)
+    ft = {
+        "p2": torch.randn(1, 256, 32, 24),
+        "p3": torch.randn(1, 256, 16, 12),
+        "p4": torch.randn(1, 256, 8, 6),
+        "p5": torch.randn(1, 256, 4, 3),
+        "p6": torch.randn(1, 256, 2, 2),
+    }
+    fc = {k: torch.randn_like(v) for k, v in ft.items()}
+
+    for dt in (torch.float32, torch.bfloat16):
+        br = bridge.to(dtype=dt)
+        ft_d = {k: v.to(dtype=dt) for k, v in ft.items()}
+        fc_d = {k: v.to(dtype=dt) for k, v in fc.items()}
+        ft_d["p6"] = torch.nn.functional.max_pool2d(ft_d["p5"], kernel_size=1, stride=2, padding=0)
+        out, _ = br.forward_single_direction(ft_d, fc_d, anat, anat)
+        for lvl in ("p2", "p3", "p4", "p5", "p6"):
+            assert torch.allclose(out[lvl], ft_d[lvl], atol=0.0, rtol=0.0), f"Identity violated on {lvl} ({dt})"
+
+
+def test_ec_cross_se_gradient_flow_step0_and_step1():
+    ph = _make_breast_phantom(240, 180, with_pectoral=True)
+    anat_t = compute_anatomical_pnl_maps(ph, "CC")
+    anat_c = compute_anatomical_pnl_maps(ph, "MLO")
+
+    mod = EpipolarContrastiveCrossSE(
+        channels=256, num_heads=4, head_dim=64, alpha_init=1.0,
+        use_out_of_band_contrast=True, use_grad_checkpoint=True, max_kv_tokens=32,
+    )
+    mod.train()
+
+    ft = torch.randn(1, 256, 16, 12, requires_grad=True)
+    fc = torch.randn(1, 256, 16, 12, requires_grad=True)
+
+    # Step 0 : zero_conv reçoit immédiatement un gradient plein (alpha_init = 1.0)
+    out0, _, _ = mod(ft, fc, anat_t, anat_c)
+    loss0 = (out0 * torch.randn_like(out0)).sum()
+    loss0.backward()
+    assert mod.zero_conv.weight.grad is not None and mod.zero_conv.weight.grad.abs().sum().item() > 0.0
+
+    # Step 1 : après un petit pas sur zero_conv, TOUS les paramètres (q/k/v, sigma, gamma, SE) reçoivent un grad fini
+    with torch.no_grad():
+        mod.zero_conv.weight.add_(0.05 * torch.randn_like(mod.zero_conv.weight))
+    mod.zero_grad(set_to_none=True)
+    out1, _, _ = mod(ft.detach().requires_grad_(True), fc.detach().requires_grad_(True), anat_t, anat_c)
+    loss1 = out1.pow(2).sum()
+    loss1.backward()
+
+    for pname in ("q_proj.weight", "k_proj.weight", "v_proj.weight", "log_sigma_d", "log_sigma_r", "log_tau", "raw_gamma", "se_fc1.weight", "se_fc2.weight"):
+        p = dict(mod.named_parameters())[pname]
+        assert p.grad is not None, f"Missing grad on {pname}"
+        assert torch.isfinite(p.grad).all(), f"Non-finite grad on {pname}"
+        assert p.grad.abs().sum().item() > 0.0, f"Zero grad on {pname}"
+
+
+def test_in_band_vs_out_of_band_rejects_uniform_dense_background():
+    ph = _make_breast_phantom(200, 160)
+    anat = compute_anatomical_pnl_maps(ph, "CC")
+    mod = EpipolarContrastiveCrossSE(channels=256, num_heads=4, head_dim=64, use_grad_checkpoint=False)
+    mod.eval()
+
+    # Aligne q_proj et k_proj sur l'identité pour mesurer purement la propriété géométrique contrastive
+    with torch.no_grad():
+        mod.q_proj.weight.copy_(torch.eye(256))
+        mod.k_proj.weight.copy_(torch.eye(256))
+
+    # Cas 1 : fond dense uniforme identique partout -> ΔS_epi ≈ 0
+    u_vec = torch.randn(256, 1, 1)
+    ft_unif = u_vec.expand(1, 256, 14, 11).clone()
+    fc_unif = u_vec.expand(1, 256, 14, 11).clone()
+    _, _, info_unif = mod(ft_unif, fc_unif, anat, anat, return_attention=True)
+    ds_unif = float(info_unif["delta_s_map"].abs().max().item())
+    assert ds_unif < 1e-3, f"Expected ΔS≈0 on uniform dense background, got {ds_unif}"
+
+    # Cas 2 : signature lésionnelle orthogonale placée dans la même bande radiale (d_PNL ~ 0.45)
+    d_m = cv2.resize(anat["d_pnl_map"], (11, 14), interpolation=cv2.INTER_LINEAR)
+    band_mask = (d_m >= 0.40) & (d_m <= 0.50) & (cv2.resize(anat["kv_eroded_mask"], (11, 14), interpolation=cv2.INTER_NEAREST) > 0.5)
+    assert band_mask.sum() >= 1
+
+    bg = torch.zeros(256)
+    bg[0::64] = 1.0
+    lesion = torch.zeros(256)
+    lesion[1::64] = 1.0
+
+    ft_les = bg.view(1, 256, 1, 1).expand(1, 256, 14, 11).clone()
+    fc_les = bg.view(1, 256, 1, 1).expand(1, 256, 14, 11).clone()
+    by, bx = np.where(band_mask)
+    ft_les[0, :, by[0], bx[0]] = lesion
+    fc_les[0, :, by[0], bx[0]] = lesion
+
+    _, _, info_les = mod(ft_les, fc_les, anat, anat, return_attention=True)
+    ds_les = float(info_les["delta_s_map"][by[0], bx[0]].item())
+    assert ds_les > 0.4, f"Expected ΔS > 0.4 on matched 3D lesion band, got {ds_les}"
+
+
+def test_mono_view_fallback_and_empty_mask_no_nan():
+    ph = _make_breast_phantom(120, 96)
+    anat = compute_anatomical_pnl_maps(ph, "CC")
+    bridge = ECCrossSEFPNBridge(channels=256, num_heads=4, head_dim=64)
+    ft = {
+        "p3": torch.randn(1, 256, 10, 8),
+        "p4": torch.randn(1, 256, 5, 4),
+        "p5": torch.randn(1, 256, 3, 2),
+        "p6": torch.randn(1, 256, 2, 1),
+    }
+    # Bypass mono-vue exact
+    out_mono, _ = bridge.forward_single_direction(ft, None, anat, None)
+    assert out_mono["p4"] is ft["p4"]
+
+    # Masque vide sur la compagne -> aucun NaN, identité stricte
+    anat_empty = dict(anat, kv_eroded_mask=np.zeros_like(anat["kv_eroded_mask"]))
+    out_empty, _ = bridge.forward_single_direction(ft, ft, anat, anat_empty)
+    assert torch.allclose(out_empty["p4"], ft["p4"])
+    assert torch.isfinite(out_empty["p4"]).all()
+
+
+def test_fliph_invariance_of_ec_cross_se():
+    ph = _make_breast_phantom(180, 140)
+    anat_t = compute_anatomical_pnl_maps(ph, "CC")
+    anat_c = compute_anatomical_pnl_maps(ph, "MLO")
+    anat_c_flip = flip_anatomy_maps_horizontal(anat_c, orig_width=140.0)
+
+    mod = EpipolarContrastiveCrossSE(channels=256, num_heads=4, head_dim=64, use_grad_checkpoint=False)
+    mod.eval()
+
+    ft = torch.randn(1, 256, 12, 10)
+    fc = torch.randn(1, 256, 12, 10)
+    fc_flip = torch.flip(fc, dims=[-1])
+
+    _, _, info1 = mod(ft, fc, anat_t, anat_c, return_attention=True)
+    _, _, info2 = mod(ft, fc_flip, anat_t, anat_c_flip, return_attention=True)
+
+    assert torch.allclose(info1["s_in_map"], info2["s_in_map"], atol=1e-4)
+    assert torch.allclose(info1["s_out_map"], info2["s_out_map"], atol=1e-4)
+    assert torch.allclose(info1["delta_s_map"], info2["delta_s_map"], atol=1e-4)
+
+
+class _MiniPatchEmbed(nn.Module):
+    def __init__(self, patch_size: int = 14, dim: int = 32):
+        super().__init__()
+        self.patch_size = (patch_size, patch_size)
+        self.dynamic_img_pad = False
+        self.proj = nn.Conv2d(3, dim, patch_size, stride=patch_size)
+
+    def forward(self, x):
+        return self.proj(x).flatten(2).transpose(1, 2)
+
+
+class _MiniAttn(nn.Module):
+    def __init__(self, dim: int = 32):
+        super().__init__()
+        self.qkv = nn.Linear(dim, dim * 3)
+        self.proj = nn.Linear(dim, dim)
+
+    def forward(self, x):
+        return self.proj(self.qkv(x)[:, :, : x.shape[-1]])
+
+
+class _MiniMLP(nn.Module):
+    def __init__(self, dim: int = 32):
+        super().__init__()
+        self.fc1 = nn.Linear(dim, dim * 2)
+        self.fc2 = nn.Linear(dim * 2, dim)
+
+    def forward(self, x):
+        return self.fc2(torch.relu(self.fc1(x)))
+
+
+class _MiniBlock(nn.Module):
+    def __init__(self, dim: int = 32):
+        super().__init__()
+        self.attn = _MiniAttn(dim)
+        self.mlp = _MiniMLP(dim)
+
+    def forward(self, x):
+        return x + self.attn(x) + self.mlp(x)
+
+
+class _MiniViT(nn.Module):
+    def __init__(self, depth: int = 24, dim: int = 32):
+        super().__init__()
+        self.embed_dim = dim
+        self.num_prefix_tokens = 1
+        self.patch_embed = _MiniPatchEmbed(14, dim)
+        self.pos_embed = nn.Parameter(torch.zeros(1, 1, dim))
+        self.blocks = nn.ModuleList([_MiniBlock(dim) for _ in range(depth)])
+        self.norm = nn.LayerNorm(dim)
+
+    def _pos_embed(self, tok):
+        cls = torch.zeros(tok.shape[0], 1, tok.shape[2], device=tok.device, dtype=tok.dtype)
+        return torch.cat([cls, tok], dim=1) + self.pos_embed
+
+
+def test_progressive_lora_freeze_stages():
+    vit_net = DINOv2TimmMultiLevel(
+        use_lora=True, lora_start_block=5, lora_rank=4, lora_alpha=8.0,
+        use_mlp_lora=True, mlp_lora_start_block=16, mlp_lora_rank=2, mlp_lora_alpha=4.0,
+        train_pos_embed=False, fuse_layers=(5, 11, 17, 23), use_grad_checkpoint=False,
+        vit_model_override=_MiniViT(depth=24, dim=32),
+    )
+
+    # Palier 1 : 100 % DINOv2 gelé
+    vit_net.set_progressive_freeze_stage(None)
+    assert all(not p.requires_grad for p in vit_net.model.parameters())
+
+    # Palier 2 : LoRA 16..23 uniquement
+    vit_net.set_progressive_freeze_stage(16)
+    assert not vit_net.model.pos_embed.requires_grad
+    assert all(not p.requires_grad for p in vit_net.model.blocks[15].parameters())
+    assert vit_net.model.blocks[16].attn.qkv.lora_A.requires_grad
+    assert vit_net.model.blocks[16].mlp.fc1.lora_A.requires_grad
+    assert not vit_net.model.blocks[16].attn.qkv.base.weight.requires_grad
+
+    # Palier 3 : LoRA 5..23 actifs, 0..4 et pos_embed toujours gelés
+    vit_net.set_progressive_freeze_stage(5)
+    assert not vit_net.model.pos_embed.requires_grad
+    assert all(not p.requires_grad for p in vit_net.model.blocks[4].parameters())
+    assert vit_net.model.blocks[5].attn.qkv.lora_A.requires_grad
+    assert vit_net.model.blocks[23].mlp.fc2.lora_B.requires_grad
+
+
+def test_collect_ipsilateral_pairs_1to1_invariant_and_resume_roundtrip(tmp_path: Path):
+    coco_p = tmp_path / "split.json"
+    coco_doc = {
+        "categories": [{"id": 1, "name": "Mass"}],
+        "images": [
+            {"id": 1, "file_name": "P1_A1_L_CC_x.png", "width": 100, "height": 140, "empi_anon": "P1", "acc_anon": "A1", "side": "L", "view": "CC"},
+            {"id": 2, "file_name": "P1_A1_L_MLO_x.png", "width": 100, "height": 140, "empi_anon": "P1", "acc_anon": "A1", "side": "L", "view": "MLO"},
+            {"id": 3, "file_name": "P2_A2_R_CC_x.png", "width": 100, "height": 140, "empi_anon": "P2", "acc_anon": "A2", "side": "R", "view": "CC"},
+        ],
+        "annotations": [
+            {"id": 10, "image_id": 1, "category_id": 1, "bbox": [20, 30, 25, 25], "area": 625, "iscrowd": 0},
+        ],
+    }
+    coco_p.write_text(json.dumps(coco_doc), encoding="utf-8")
+    built = build_split_exams_4view(coco_p, "train", companion_index={})
+    ex_p = tmp_path / "exams_4view_train.json"
+    ex_p.write_text(json.dumps(built), encoding="utf-8")
+
+    pairs = collect_ipsilateral_pairs(ex_p)
+    assert len(pairs) == 2
+    modes = {p["pair_mode"] for p in pairs}
+    assert modes == {"dual_supervised", "mono_fallback"}
+    assert sum(p["n_supervised"] for p in pairs) == 3
+
+    # Vérifie build_dual_16bit_view_and_anatomy sans LesionCrop + schedule 3 paliers + LR multiplier
+    ph = _make_breast_phantom(200, 150)
+    t6, anat, ohw, rhw = build_dual_16bit_view_and_anatomy(ph, "MLO", min_size=160, max_size=260, do_flip=False)
+    assert t6.shape == (6, rhw[0], rhw[1])
+    assert ohw == (200, 150)
+    assert resolve_stage_for_epoch(0.5, (2.0, 4.0, 8.0)) == 1
+    assert resolve_stage_for_epoch(2.0, (2.0, 4.0, 8.0)) == 2
+    assert resolve_stage_for_epoch(6.0, (2.0, 4.0, 8.0)) == 3
+    assert compute_step_lr_multiplier(0, 100, 10) < 0.2
+    assert abs(compute_step_lr_multiplier(10, 100, 10) - 1.0) < 1e-6
+
+    # Reprise déterministe sampler + écriture atomique checkpoint
+    s_full = list(EpochResumableSampler(20, seed=7, epoch=2, start_index=0))
+    s_tail = list(EpochResumableSampler(20, seed=7, epoch=2, start_index=8))
+    assert s_full[8:] == s_tail
+    ck_p = tmp_path / "ckpt.pth"
+    _atomic_torch_save({"step": 42}, ck_p)
+    assert torch.load(str(ck_p), weights_only=False)["step"] == 42

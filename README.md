@@ -1,38 +1,39 @@
-# Embed_TransReg — Architecture Multi-Vues 4-Vues (`L_CC`, `R_CC`, `L_MLO`, `R_MLO`)
+# Embed_TransReg — Architecture Ipsilatérale `EC-CrossSE` (`CC ↔ MLO`)
 
-Dépôt dédié à l'extension **4-vues 16-bit** du détecteur mammographique `08f` (**DINOv2 ViT-L/14 + LoRA + SPM + Cascade R-CNN**). L'ancienne architecture bi-vue Faster R-CNN TransReg (`NB 01–03`, `src/modeling`, `src/engine`, `configs/`) a été retirée afin de repartir d'une base propre.
+Dépôt dédié à l'architecture multi-vues ipsilatérale **`EC-CrossSE`** (*Epipolar Contrastive Cross-SE*) sur **`1class_focal` (`NB 08b`)**, sans altération d'image, sans contraste bilatéral `L ↔ R`, et sans `LesionCrop`.
 
-## Architecture Actuelle (`multiview_4v`)
+## Architecture Canonique
 
-1. **Manifeste 4-vues 16-bit** ([04_build_4view_manifest_16bit.ipynb](notebooks/04_build_4view_manifest_16bit.ipynb)) :
-   - Regroupe les splits COCO par examen `(empi_anon, acc_anon)` sur les 4 slots **`(L_CC, R_CC, L_MLO, R_MLO)`**.
-   - Récupère et décode en PNG 16-bit les vues compagnes manquantes en respectant strictement la séparation `Val/Test` screening (`supervise=False` : contexte visuel uniquement, zéro fuite dans le dénominateur FROC/AP).
+```text
+Image CC  (800×1333, intacte) ──┐                                              ┌──► [ Détecteur partagé : RPN + Cascade ] ──► Détections CC
+                                ├──► [ Encodeur/FPN partagé : 08f v3 ] ────────┤      (poids partagés 08f v3)
+                                │              p2..p6 (CC & MLO)               │    [ Pont EC-CrossSE (CC ↔ MLO) ]
+Image MLO (800×1333, intacte) ──┘                                              └──► [ Détecteur partagé : RPN + Cascade ] ──► Détections MLO
+```
 
-2. **Brique 4A — Re-scoreur Anatomique `4-vues`** ([05_extract_and_train_4a.ipynb](notebooks/05_extract_and_train_4a.ipynb)) :
-   - Extrait en une passe (`bf16`) les détections top-K, logits Cascade, embeddings RoI et grilles contralatérales `3×3` (`L ↔ R`) depuis un détecteur `08f` gelé.
-   - Entraîne `AnatomicalMultiViewRescorer` (résiduel sur `logit_mono`) combinant géométrie mammaire normalisée (`8-d`), contraste bilatéral `L ↔ R` (`6-d`) et appariement par bande radiale ipsilatérale `CC ↔ MLO` (`8-d`).
+* **Encodeur/FPN partagé** ([vitdet_v3_backbone.py](src/multiview_4v/vitdet_v3_backbone.py)) : `DINOv2 ViT-L/14 (NB 04) + LoRA hybride + SPM v3 + Unpack-then-Align MultiScaleFPN`, avec dégel progressif en 3 paliers (`LP → LoRA 16..23 → LoRA 5..23`).
+* **Pont `EC-CrossSE`** ([ec_cross_se.py](src/multiview_4v/ec_cross_se.py)) :
+  * Géométrie `(d_PNL, r_nipple)` avec exclusion sécurisée du muscle pectoral `MLO` (`[12°, 55°]`, `≤ 18 %`, **uniquement sur `kv_eroded_mask` et `L_PNL`**, jamais sur les *queries* cibles) + érosion cutanée `3 %`.
+  * Attention annulaire multi-têtes (`H=4`, `σ_d/σ_r` appris) sous `gradient_checkpointing` + soupape `max_kv_tokens = 2048`.
+  * Contraste *In-Band vs Out-of-Band* (`v_contrast = v_in - γ v_out`, `ΔS_epi = S_in - S_out`) + Hadamard Cross-SE stable + `ZeroConv` (`alpha_init = 1.0`, `lr_bridge = 3e-4`).
+* **Entraînement crash-safe** ([train_ec_cross_se.py](src/multiview_4v/train_ec_cross_se.py)) : sans `LesionCrop`, accumulation exacte à **`16` vues supervisées/step**, `EMA 0.995`, sélection `0.65 × FROC + 0.35 × AP50`, seuils verrouillés `CLAIM`.
 
-3. **Brique 4B — Adaptateur Bilatéral Pré-RPN** ([06_train_eval_bilateral_4b.ipynb](notebooks/06_train_eval_bilateral_4b.ipynb)) :
-   - Backbone `08f` strictement gelé (`torch.no_grad()`).
-   - Aligne les cartes FPN contralatérales (`p3, p4, p5`) via `grid_sample` affine et injecte un contraste local `3×3` dilaté (`LocalToleranceBilateralDiff`, `ZeroConv` + gate active `alpha_init=0.15`) avant le RPN et `CascadeROIHeads`, avec reprise crash-safe complète.
-
-## Structure du Projet
+## Structure du Dépôt
 
 ```text
 Embed_TransReg/
 ├── src/
 │   ├── data/          # companion_index.py, decode_missing_companions.py, build_4view_manifest.py
 │   ├── evaluation/    # clinical_froc.py (parité stricte 08d/08f)
-│   └── multiview_4v/  # extract_4view_features.py, train_rescorer_4a.py,
-│                      # bilateral_fpn_adapter.py, train_bilateral_4b.py
+│   └── multiview_4v/  # vitdet_v3_backbone.py, ec_cross_se.py, train_ec_cross_se.py
 ├── notebooks/
-│   ├── 04_build_4view_manifest_16bit.ipynb
-│   ├── 05_extract_and_train_4a.ipynb
-│   └── 06_train_eval_bilateral_4b.ipynb
+│   ├── 04_build_4view_manifest_16bit.ipynb      # Manifeste 1class_focal CC <-> MLO (< 10 s CPU)
+│   ├── 05_train_eval_ec_cross_se.ipynb          # Train/Eval/Ablation EC-CrossSE (crash-safe)
+│   └── 06_visualize_ec_cross_se_attention.ipynb # Galerie continue 6 paires/bloc RAM O(1)
 └── tests/             # Suite pytest (CPU)
 ```
 
-## Exécution des Tests Unitaires
+## Tests Unitaires
 
 ```bash
 pytest -v
