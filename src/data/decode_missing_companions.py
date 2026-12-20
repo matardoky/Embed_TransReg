@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 from tqdm.auto import tqdm
 
-from src.data.build_multiview_json import canonical_view
+from src.data.companion_index import canonical_view
 
 _JOURNAL_COLUMNS: List[str] = [
     "anon_dicom_path",

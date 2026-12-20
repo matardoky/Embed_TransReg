@@ -1,35 +1,35 @@
-# Embed_TransReg — Détection Multi-Vues 16-bit (`CC ↔ MLO`) par Cross-Attention
+# Embed_TransReg — Architecture Multi-Vues 4-Vues (`L_CC`, `R_CC`, `L_MLO`, `R_MLO`)
 
-Dépôt autonome implémentant l'architecture **TransReg Multi-View** (inspirée de *Nguyen et al., arXiv:2311.05192*, [`levi3001/multiview-mamo`](https://github.com/levi3001/multiview-mamo)) adaptée nativement à notre pipeline **EMBED 16-bit Multi-Fenêtrage (`float32` BGR `[0, 255]`)** sur **Detectron2 Faster R-CNN `ResNet-101-FPN`**.
+Dépôt dédié à l'extension **4-vues 16-bit** du détecteur mammographique `08f` (**DINOv2 ViT-L/14 + LoRA + SPM + Cascade R-CNN**). L'ancienne architecture bi-vue Faster R-CNN TransReg (`NB 01–03`, `src/modeling`, `src/engine`, `configs/`) a été retirée afin de repartir d'une base propre.
 
-## Principes Clés & Différences vs `08d` (Mono-Vue)
+## Architecture Actuelle (`multiview_4v`)
 
-1. **Backbone Siamois 100 % Warm-Start depuis le Champion `08d`** (`model_best.pth`, **Test FROC `58.69 %`**, **AP@50 `28.88 %`**) :
-   - Les branches CC et MLO partagent strictement les mêmes poids (`backbone`, `proposal_generator`, `box_pooler`, `box_head`, `box_predictor`).
-   - Encodage positionnel sinusoïdal `PositionEmbeddingSine(512, scale=1000.0)` (`1024-d`) sur `(cx/W * 1000, cy/H * 1000)` (spectre identique à `levi3001/multiview-mamo/detection/position_encoding.py`, invariant au multi-échelle).
-   - `CrossviewTransformer` bidirectionnel (`d_model=1024, nhead=8, num_layers=1, dim_feedforward=2048`) avec `LayerNorm` d'entrée avant `+ pos` (`decoder_norm1/2`), mémoire `K/V` issue de `512` propositions RPN pures (zéro fuite de boîtes GT injectées en Train) et **porte résiduelle additive LayerScale `γ`** (`F + γ · u_decoded`, `γ_init = 1e-3`) préservant intact l'espace `08d` (`Phase 1` `box_predictor` gelé + warmup linéaire sur paires bi-vues → rechargement `model_best_phase1.pth` → `Phase 2` end-to-end sur 100 % des paires + mono-vues à `lr_backbone = 1e-5`, `weight_decay = 1e-3`).
+1. **Manifeste 4-vues 16-bit** ([04_build_4view_manifest_16bit.ipynb](notebooks/04_build_4view_manifest_16bit.ipynb)) :
+   - Regroupe les splits COCO par examen `(empi_anon, acc_anon)` sur les 4 slots **`(L_CC, R_CC, L_MLO, R_MLO)`**.
+   - Récupère et décode en PNG 16-bit les vues compagnes manquantes en respectant strictement la séparation `Val/Test` screening (`supervise=False` : contexte visuel uniquement, zéro fuite dans le dénominateur FROC/AP).
 
-2. **Appariement Ipsilatéral `(acc_anon, side)` & Récupération Complète des Compagnons 16-bit** :
-   - À partir des splits stricts du notebook `08a` (`instances_detection_1class_{train,val,test}.json`), les paires `(CC, MLO)` ipsilatérales déjà présentes sont assemblées directement.
-   - Lorsqu'une vue compagne manque dans le JSON `08a`, le notebook [01_build_multiview_pairs_json.ipynb](notebooks/01_build_multiview_pairs_json.ipynb) sélectionne son DICOM manquant (`Val`/`Test` exclusivement depuis `EMBED_screening_clean.parquet`, jamais `Diagnostic` ; `Train` avec `Diagnostic` 2D FFDM `spot_mag=0` hors patientes `Val`/`Test`), le décode en **PNG 16-bit strictement identique à `08a`** + archive `ZIP_STORED`, et le rattache comme **contexte visuel uniquement (`supervise=False`)** : aucune perte RPN/ROI ni faux négatif n'est injecté, et il est **strictement exclu** du dénominateur FROC/AP lors de l'évaluation.
-   - Les examens véritablement mono-vue (~2–5 %) basculent proprement via `has_both_views=False` (zéro NaN, zéro suppression d'image en `Val`/`Test` : comparaison `1:1` exacte avec `08d`/`08c`/`08e`).
+2. **Brique 4A — Re-scoreur Anatomique `4-vues`** ([05_extract_and_train_4a.ipynb](notebooks/05_extract_and_train_4a.ipynb)) :
+   - Extrait en une passe (`bf16`) les détections top-K, logits Cascade, embeddings RoI et grilles contralatérales `3×3` (`L ↔ R`) depuis un détecteur `08f` gelé.
+   - Entraîne `AnatomicalMultiViewRescorer` (résiduel sur `logit_mono`) combinant géométrie mammaire normalisée (`8-d`), contraste bilatéral `L ↔ R` (`6-d`) et appariement par bande radiale ipsilatérale `CC ↔ MLO` (`8-d`).
 
-3. **Augmentations & Protocole d'Évaluation Strict** :
-   - Préservation totale des choix `08a`/`08d` : entrée 16-bit continue `[CLAHE16, Dense-FG, Global]`, augmentation photométrique post-resize `float32`, **`FlipH` synchronisé au niveau de la paire `(CC, MLO)`** (préserve l'axe anatomique paroi thoracique → mamelon), **jamais de flip vertical**, aucune fuite patiente `Train / Val / Test`.
-   - Évaluation clinique identique à `08d` (`compute_ap_and_froc`, `Test @ τ_Val`, audits stratifiés Densité `A/B vs C/D` et `C` isolé, `CC vs MLO`, Sous-types, Constructeur).
+3. **Brique 4B — Adaptateur Bilatéral Pré-RPN** ([06_train_eval_bilateral_4b.ipynb](notebooks/06_train_eval_bilateral_4b.ipynb)) :
+   - Backbone `08f` strictement gelé (`torch.no_grad()`).
+   - Aligne les cartes FPN contralatérales (`p3, p4, p5`) via `grid_sample` affine et injecte un contraste local `3×3` dilaté (`LocalToleranceBilateralDiff`, `ZeroConv` + gate active `alpha_init=0.15`) avant le RPN et `CascadeROIHeads`, avec reprise crash-safe complète.
 
 ## Structure du Projet
 
 ```text
 Embed_TransReg/
-├── configs/transreg_r101_16bit.yaml
 ├── src/
-│   ├── data/        # Appariement JSON, mapper 16-bit paire, DataLoader
-│   ├── modeling/    # PositionEmbeddingSine, CrossviewTransformer, TransRegROIHeads, RCNN Siamois
-│   ├── evaluation/  # Évaluateur clinique FROC & audits stratifiés (parité 08d)
-│   └── engine/      # Entraînement 2 phases crash-safe & évaluation + export article
-├── notebooks/       # 3 notebooks Colab (01 appariement, 02 train/eval, 03 attention CC<->MLO)
-└── tests/           # Suite de tests unitaires pytest (CPU)
+│   ├── data/          # companion_index.py, decode_missing_companions.py, build_4view_manifest.py
+│   ├── evaluation/    # clinical_froc.py (parité stricte 08d/08f)
+│   └── multiview_4v/  # extract_4view_features.py, train_rescorer_4a.py,
+│                      # bilateral_fpn_adapter.py, train_bilateral_4b.py
+├── notebooks/
+│   ├── 04_build_4view_manifest_16bit.ipynb
+│   ├── 05_extract_and_train_4a.ipynb
+│   └── 06_train_eval_bilateral_4b.ipynb
+└── tests/             # Suite pytest (CPU)
 ```
 
 ## Exécution des Tests Unitaires

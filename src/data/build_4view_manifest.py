@@ -13,7 +13,7 @@ REPO_DIR = "/content/drive/MyDrive/Embed_TransReg"
 if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
 
-from src.data.build_multiview_json import (
+from src.data.companion_index import (
     _find_recovered_companion,
     _format_view_entry,
     _rank_view_candidate,

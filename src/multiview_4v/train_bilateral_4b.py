@@ -10,33 +10,42 @@ Points clés :
 3. Entraînement 2 phases économique sur L4 24 Go (~5-7 Go VRAM, ~12-15 min/époque) :
    - Phase 1 (warm-up, défaut 1 époque) : seul `bilateral_adapter` (~2.4 M params) est entraîné ;
    - Phase 2 (fine-tuning, défaut 5 époques) : `bilateral_adapter` (`lr_adapter=1.5e-4`) + `RPN` & `CascadeROIHeads`
-     (`lr_heads=4e-5`), avec `bf16` AMP, gradient accumulation (batch effectif 16) et EMA (`0.995`) sur les
-     paramètres entraînables uniquement.
-4. Checkpointing léger (~200 Mo : seuls `bilateral_adapter`, `proposal_generator` et `roi_heads` sont sauvegardés)
-   + reprise automatique crash-safe (`last_4b_checkpoint.pth`).
+     (`lr_heads=4e-5`), avec `bf16`/`fp16` AMP (+ GradScaler), gradient accumulation (batch effectif 16) et EMA (`0.995`)
+     sur les paramètres entraînables uniquement.
+4. Reprise crash-safe totale (Colab / Google Drive) :
+   - Checkpoints atomiques légers (~200 Mo : `bilateral_adapter`, `proposal_generator`, `roi_heads`, `optimizer`,
+     `scaler`, `EMA`, `epoch`, `samples_seen_in_epoch`, `global_opt_step`, `best_state`, `history`, `RNG`) écrits
+     par `.tmp -> flush -> fsync -> os.replace` toutes les `checkpoint_period` steps (~5-7 min), à chaque éval Val,
+     en fin d'époque et sur réception de `SIGTERM`.
+   - Reprise intra-époque déterministe exacte via `EpochResumableSampler` (aucun échantillon rejoué ni sauté).
+   - Conservation roulante (`ckpt_max_to_keep=2`) avec fallback automatique anti-corruption si le dernier checkpoint
+     Drive est tronqué/endommagé.
+   - Machine d'état explicite `run_state.json` (`training -> train_completed -> eval_completed -> export_completed`)
+     et compatibilité rétroactive avec l'ancien `last_4b_checkpoint.pth`.
 5. Évaluation finale blind `Test Vierge` (seuils verrouillés CLAIM `tau_Val` + audits Densité / Sous-types / Constructeur)
-   et export optionnel direct des caches `.pt` pour chaîner immédiatement la **Brique 4A** par-dessus la **Brique 4B**.
+   et export idempotent optionnel des caches `.pt` pour chaîner immédiatement la **Brique 4A** sur la **Brique 4B**.
 """
 
 from __future__ import annotations
 
 import argparse
-import copy
+import glob
 import json
 import math
 import os
 import random
-import sys
+import re
+import signal
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 import pandas as pd
 import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 from tqdm.auto import tqdm
 
 from src.multiview_4v.bilateral_fpn_adapter import Bilateral08fDetector
@@ -58,6 +67,191 @@ from src.multiview_4v.extract_4view_features import (
 from src.multiview_4v.train_rescorer_4a import evaluate_predictions_full, seed_everything
 
 
+# ==============================================================================
+# 1. UTILITAIRES ATOMIQUES & GESTIONNAIRE CRASH-SAFE (COLAB / DRIVE)
+# ==============================================================================
+def _atomic_write_text(path: Path, content: str) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(f"{path}.tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(str(tmp), str(path))
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    _atomic_write_text(path, json.dumps(payload, indent=2))
+
+
+def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(f"{path}.tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        df.to_csv(f, index=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(str(tmp), str(path))
+
+
+def _atomic_torch_save(obj: Any, path: Path) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(f"{path}.tmp.{os.getpid()}")
+    with open(tmp, "wb") as f:
+        torch.save(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(str(tmp), str(path))
+
+
+def _capture_rng_state() -> Dict[str, Any]:
+    return {
+        "torch_cpu": torch.get_rng_state(),
+        "torch_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        "numpy": np.random.get_state(),
+        "python": random.getstate(),
+    }
+
+
+def _restore_rng_state(rng_doc: Optional[Dict[str, Any]]) -> None:
+    if not isinstance(rng_doc, dict):
+        return
+    try:
+        if rng_doc.get("torch_cpu") is not None:
+            torch.set_rng_state(rng_doc["torch_cpu"])
+        if torch.cuda.is_available() and rng_doc.get("torch_cuda") is not None:
+            cuda_states = rng_doc["torch_cuda"]
+            if len(cuda_states) == torch.cuda.device_count():
+                torch.cuda.set_rng_state_all(cuda_states)
+        if rng_doc.get("numpy") is not None:
+            np.random.set_state(rng_doc["numpy"])
+        if rng_doc.get("python") is not None:
+            random.setstate(rng_doc["python"])
+    except Exception as exc:
+        print(f"⚠️ Restauration RNG partielle ({exc}) — poursuite normale.")
+
+
+def _write_4b_run_state(
+    out_dir: Path,
+    status: str,
+    epoch: int,
+    samples_seen_in_epoch: int,
+    total_epochs: int,
+    global_opt_step: int,
+    total_opt_steps: int,
+    last_ckpt: str,
+    best_val_froc: float,
+    best_val_epoch: Optional[float] = None,
+    best_gates: Optional[Dict[str, float]] = None,
+) -> None:
+    state_doc = {
+        "schema": "bilateral_4b_run_state_v2",
+        "status": str(status),
+        "epoch": int(epoch),
+        "samples_seen_in_epoch": int(samples_seen_in_epoch),
+        "total_epochs": int(total_epochs),
+        "global_opt_step": int(global_opt_step),
+        "total_opt_steps": int(total_opt_steps),
+        "last_checkpoint": str(last_ckpt),
+        "best_state": {
+            "froc_mean": float(best_val_froc),
+            "epoch": best_val_epoch,
+            "gates": best_gates or {},
+        },
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _atomic_write_json(Path(out_dir) / "run_state.json", state_doc)
+
+
+def _prune_old_4b_checkpoints(out_dir: Path, max_to_keep: int, protected_names: Sequence[str] = ()) -> None:
+    keep_n = max(1, int(max_to_keep))
+    protected = set(protected_names or ())
+    step_files: List[Tuple[int, Path, str]] = []
+    for fp_str in glob.glob(str(Path(out_dir) / "ckpt_4b_step_*.pth")):
+        fp = Path(fp_str)
+        bn = fp.name
+        m = re.fullmatch(r"ckpt_4b_step_(\d+)\.pth", bn)
+        if m:
+            step_files.append((int(m.group(1)), fp, bn))
+    step_files.sort(key=lambda x: x[0], reverse=True)
+    for _, fp, bn in step_files[keep_n:]:
+        if bn in protected:
+            continue
+        try:
+            fp.unlink()
+        except OSError:
+            pass
+
+
+def _collect_4b_resume_candidates(out_dir: Path, run_state: Dict[str, Any]) -> List[Path]:
+    out_dir = Path(out_dir)
+    ordered: List[Path] = []
+
+    lc_path = out_dir / "last_checkpoint"
+    if lc_path.is_file():
+        try:
+            rel = lc_path.read_text(encoding="utf-8").strip()
+            if rel:
+                ordered.append(out_dir / os.path.basename(rel))
+        except OSError:
+            pass
+
+    if run_state.get("last_checkpoint"):
+        ordered.append(out_dir / os.path.basename(str(run_state["last_checkpoint"])))
+
+    step_files: List[Tuple[int, Path]] = []
+    for fp_str in glob.glob(str(out_dir / "ckpt_4b_step_*.pth")):
+        fp = Path(fp_str)
+        m = re.fullmatch(r"ckpt_4b_step_(\d+)\.pth", fp.name)
+        if m:
+            step_files.append((int(m.group(1)), fp))
+    step_files.sort(key=lambda x: x[0], reverse=True)
+    for _, fp in step_files:
+        ordered.append(fp)
+
+    # Compatibilité rétroactive avec l'ancien checkpoint unique de fin d'époque
+    legacy_ckpt = out_dir / "last_4b_checkpoint.pth"
+    if legacy_ckpt.is_file():
+        ordered.append(legacy_ckpt)
+
+    dedup: List[Path] = []
+    seen: set[str] = set()
+    for fp in ordered:
+        ap = str(fp.resolve()) if fp.exists() else str(fp)
+        if ap not in seen and fp.is_file():
+            seen.add(ap)
+            dedup.append(fp)
+    return dedup
+
+
+class EpochResumableSampler(Sampler[int]):
+    """Sampler déterministe par époque permettant une reprise intra-époque exacte sans doublon ni saut."""
+
+    def __init__(self, n_samples: int, seed: int, epoch: int, start_index: int = 0):
+        self.n_samples = int(n_samples)
+        self.seed = int(seed)
+        self.epoch = int(epoch)
+        self.start_index = max(0, min(int(start_index), self.n_samples))
+
+    def _epoch_permutation(self) -> List[int]:
+        g = torch.Generator()
+        g.manual_seed(self.seed + 10007 * self.epoch)
+        return torch.randperm(self.n_samples, generator=g).tolist()
+
+    def __iter__(self) -> Iterator[int]:
+        perm = self._epoch_permutation()
+        return iter(perm[self.start_index :])
+
+    def __len__(self) -> int:
+        return max(0, self.n_samples - self.start_index)
+
+
+# ==============================================================================
+# 2. DONNÉES BILATÉRALES & EMA / CHECKPOINTING LÉGER
+# ==============================================================================
 def _resize_params(orig_h: int, orig_w: int, min_size: int, max_size: int) -> Tuple[int, int, float, float]:
     scale = float(min_size) / float(max(min(orig_h, orig_w), 1))
     if max(orig_h, orig_w) * scale > max_size:
@@ -214,7 +408,6 @@ class BilateralMammogramDataset(Dataset):
             inst.gt_classes = torch.zeros((len(gt_b),), dtype=torch.long)
             target_inp["instances"] = inst
 
-        # Vue contralatérale : canonisée sur le MÊME côté de paroi thoracique que target_inp
         contra_inp: Optional[Dict[str, Any]] = None
         raw_c = self._load_raw(rec["contra_file_name"])
         if raw_c is not None:
@@ -255,6 +448,7 @@ class TrainableSubsetEMA:
 
     def __init__(self, model: Bilateral08fDetector, decay: float = 0.995):
         self.decay = float(decay)
+        self.updates = 0
         self.shadow: Dict[str, torch.Tensor] = {}
         self.backup: Dict[str, torch.Tensor] = {}
         self.tracked_prefixes = ("bilateral_adapter.", "base_model.proposal_generator.", "base_model.roi_heads.")
@@ -264,6 +458,7 @@ class TrainableSubsetEMA:
 
     @torch.no_grad()
     def update(self, model: Bilateral08fDetector) -> None:
+        self.updates += 1
         d = self.decay
         for name, p in model.named_parameters():
             if name in self.shadow:
@@ -283,14 +478,15 @@ class TrainableSubsetEMA:
         self.backup = {}
 
     def state_dict(self) -> Dict[str, Any]:
-        return {"decay": self.decay, "shadow": self.shadow}
+        return {"decay": self.decay, "updates": self.updates, "shadow": self.shadow}
 
     def load_state_dict(self, state: Dict[str, Any]) -> None:
         self.decay = float(state.get("decay", self.decay))
+        self.updates = int(state.get("updates", 0))
         self.shadow = {k: v.float().cpu().clone() for k, v in state.get("shadow", {}).items()}
 
 
-def extract_trainable_state_dict(model: Bilateral08fDetector) -> Dict[str, torch.Tensor]:
+def extract_trainable_state_dict(model: Bilateral08fDetector) -> Dict[str, Any]:
     """Extrait uniquement les poids Brique 4B + RPN + Cascade (~200 Mo au lieu de 1.9 Go)."""
     return {
         "bilateral_adapter": {k: v.detach().cpu() for k, v in model.bilateral_adapter.state_dict().items()},
@@ -305,6 +501,227 @@ def load_trainable_state_dict(model: Bilateral08fDetector, ckpt_state: Dict[str,
     model.base_model.roi_heads.load_state_dict(ckpt_state["roi_heads"], strict=True)
 
 
+def save_4b_resume_checkpoint(
+    out_dir: Path,
+    ckpt_name: str,
+    epoch: int,
+    samples_seen_in_epoch: int,
+    total_epochs: int,
+    global_opt_step: int,
+    total_opt_steps: int,
+    model: Bilateral08fDetector,
+    optimizer: torch.optim.Optimizer,
+    scaler: Optional[torch.amp.GradScaler],
+    ema: TrainableSubsetEMA,
+    best_val_froc: float,
+    best_val_eval: Optional[Dict[str, Any]],
+    best_val_epoch: Optional[float],
+    best_gates: Optional[Dict[str, float]],
+    history: List[Dict[str, Any]],
+    status: str = "training",
+    max_to_keep: int = 2,
+    prune: bool = True,
+) -> Path:
+    """Sauvegarde atomique complète de l'état 4B (~200 Mo) + pointeur last_checkpoint + run_state.json."""
+    out_dir = Path(out_dir)
+    ckpt_path = out_dir / ckpt_name
+    payload = {
+        "schema": "bilateral_4b_ckpt_v2",
+        "epoch": int(epoch),
+        "samples_seen_in_epoch": int(samples_seen_in_epoch),
+        "global_opt_step": int(global_opt_step),
+        "model": extract_trainable_state_dict(model),
+        "optimizer": optimizer.state_dict(),
+        "scaler": scaler.state_dict() if scaler is not None else None,
+        "ema": ema.state_dict(),
+        "best_val_froc": float(best_val_froc),
+        "best_val_eval": best_val_eval,
+        "best_val_epoch": best_val_epoch,
+        "best_gates": best_gates or {},
+        "history": list(history),
+        "rng_state": _capture_rng_state(),
+    }
+    _atomic_torch_save(payload, ckpt_path)
+    _atomic_write_text(out_dir / "last_checkpoint", ckpt_name)
+    _write_4b_run_state(
+        out_dir=out_dir,
+        status=status,
+        epoch=epoch,
+        samples_seen_in_epoch=samples_seen_in_epoch,
+        total_epochs=total_epochs,
+        global_opt_step=global_opt_step,
+        total_opt_steps=total_opt_steps,
+        last_ckpt=ckpt_name,
+        best_val_froc=best_val_froc,
+        best_val_epoch=best_val_epoch,
+        best_gates=best_gates,
+    )
+    if prune:
+        _prune_old_4b_checkpoints(out_dir, max_to_keep=max_to_keep, protected_names=(ckpt_name,))
+    return ckpt_path
+
+
+def restore_4b_crash_safe_state(
+    out_dir: Path,
+    model: Bilateral08fDetector,
+    optimizer: torch.optim.Optimizer,
+    scaler: Optional[torch.amp.GradScaler],
+    ema: TrainableSubsetEMA,
+    total_epochs: int,
+    n_train_samples: int,
+    val_history_path: Path,
+) -> Dict[str, Any]:
+    """Restaure exactement l'état Brique 4B (intra-époque ou post-fin), avec fallback automatique anti-corruption."""
+    out_dir = Path(out_dir)
+    state_path = out_dir / "run_state.json"
+    run_state: Dict[str, Any] = {}
+    if state_path.is_file():
+        try:
+            run_state = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"⚠️ run_state.json illisible ({exc}) — reconstruction depuis les checkpoints.")
+
+    disk_history: List[Dict[str, Any]] = []
+    if Path(val_history_path).is_file():
+        try:
+            disk_history = json.loads(Path(val_history_path).read_text(encoding="utf-8"))
+        except Exception:
+            disk_history = []
+
+    lc_name = ""
+    lc_path = out_dir / "last_checkpoint"
+    if lc_path.is_file():
+        try:
+            lc_name = os.path.basename(lc_path.read_text(encoding="utf-8").strip())
+        except OSError:
+            lc_name = ""
+
+    final_ckpt = out_dir / "model_4b_final.pth"
+    best_ckpt = out_dir / "model_4b_best.pth"
+    already_completed = (
+        (run_state.get("status") in ("train_completed", "eval_completed", "export_completed") and (final_ckpt.is_file() or best_ckpt.is_file()))
+        or (lc_name == "model_4b_final.pth" and final_ckpt.is_file())
+    )
+
+    if already_completed:
+        best_val_froc = float((run_state.get("best_state") or {}).get("froc_mean", -1.0))
+        best_val_epoch = (run_state.get("best_state") or {}).get("epoch")
+        best_gates = dict((run_state.get("best_state") or {}).get("gates") or {})
+        best_val_eval: Optional[Dict[str, Any]] = None
+        global_opt_step = int(run_state.get("global_opt_step", 0))
+        history = list(disk_history)
+
+        for meta_ck in (final_ckpt, best_ckpt):
+            if not meta_ck.is_file():
+                continue
+            try:
+                ck = torch.load(str(meta_ck), map_location="cpu", weights_only=False)
+                if ck.get("best_val_eval") is not None and best_val_eval is None:
+                    best_val_eval = ck["best_val_eval"]
+                if ck.get("best_val_froc") is not None and float(ck["best_val_froc"]) > best_val_froc:
+                    best_val_froc = float(ck["best_val_froc"])
+                if ck.get("best_val_epoch") is not None and best_val_epoch is None:
+                    best_val_epoch = ck["best_val_epoch"]
+                if ck.get("gates") and not best_gates:
+                    best_gates = dict(ck["gates"])
+                if ck.get("history") and not history:
+                    history = list(ck["history"])
+                if ck.get("global_opt_step") is not None and global_opt_step == 0:
+                    global_opt_step = int(ck["global_opt_step"])
+            except Exception:
+                pass
+
+        return {
+            "start_epoch": int(total_epochs),
+            "start_samples_in_epoch": 0,
+            "global_opt_step": global_opt_step,
+            "best_val_froc": best_val_froc,
+            "best_val_eval": best_val_eval,
+            "best_val_epoch": best_val_epoch,
+            "best_gates": best_gates,
+            "history": history,
+            "train_already_done": True,
+            "status": str(run_state.get("status", "train_completed")),
+            "resumed_from": lc_name or ("model_4b_final.pth" if final_ckpt.is_file() else "model_4b_best.pth"),
+        }
+
+    candidates = _collect_4b_resume_candidates(out_dir, run_state)
+    for cand in candidates:
+        try:
+            ck = torch.load(str(cand), map_location="cpu", weights_only=False)
+            if not isinstance(ck, dict) or not isinstance(ck.get("model"), dict):
+                raise RuntimeError("Dictionnaire 'model' absent du checkpoint")
+            for req_k in ("bilateral_adapter", "proposal_generator", "roi_heads"):
+                if req_k not in ck["model"]:
+                    raise RuntimeError(f"Sous-module '{req_k}' absent du checkpoint")
+
+            load_trainable_state_dict(model, ck["model"])
+            if ck.get("optimizer") is not None:
+                optimizer.load_state_dict(ck["optimizer"])
+            if scaler is not None and ck.get("scaler") is not None:
+                scaler.load_state_dict(ck["scaler"])
+            if ck.get("ema") is not None:
+                ema.load_state_dict(ck["ema"])
+
+            start_epoch = int(ck.get("epoch", 0))
+            start_samples = int(ck.get("samples_seen_in_epoch", 0))
+            if n_train_samples > 0 and start_samples >= n_train_samples:
+                start_epoch += 1
+                start_samples = 0
+
+            global_opt_step = int(ck.get("global_opt_step", 0))
+            best_val_froc = float(ck.get("best_val_froc", -1.0))
+            best_val_eval = ck.get("best_val_eval")
+            best_val_epoch = ck.get("best_val_epoch")
+            best_gates = dict(ck.get("best_gates") or {})
+            history = list(ck.get("history", []))
+            if not history and disk_history:
+                history = [r for r in disk_history if int(r.get("global_opt_step", 0)) <= global_opt_step]
+
+            if ck.get("rng_state") is not None:
+                _restore_rng_state(ck["rng_state"])
+
+            train_done = start_epoch >= int(total_epochs)
+            print(
+                f"♻️ Reprise crash-safe exacte Brique 4B depuis {cand.name} : "
+                f"ep={start_epoch}/{total_epochs} (sample {start_samples}/{n_train_samples}) | "
+                f"step={global_opt_step} | EMA_updates={ema.updates} | "
+                f"best Val FROC={best_val_froc*100:.2f}%"
+            )
+            return {
+                "start_epoch": start_epoch,
+                "start_samples_in_epoch": start_samples,
+                "global_opt_step": global_opt_step,
+                "best_val_froc": best_val_froc,
+                "best_val_eval": best_val_eval,
+                "best_val_epoch": best_val_epoch,
+                "best_gates": best_gates,
+                "history": history,
+                "train_already_done": train_done,
+                "status": "train_completed" if train_done else "training",
+                "resumed_from": cand.name,
+            }
+        except Exception as exc:
+            print(f"⚠️ Checkpoint 4B corrompu/incomplet ignoré ({cand.name} : {exc}) -> tentative sur le précédent…")
+
+    return {
+        "start_epoch": 0,
+        "start_samples_in_epoch": 0,
+        "global_opt_step": 0,
+        "best_val_froc": -1.0,
+        "best_val_eval": None,
+        "best_val_epoch": None,
+        "best_gates": {},
+        "history": [],
+        "train_already_done": False,
+        "status": "fresh",
+        "resumed_from": "",
+    }
+
+
+# ==============================================================================
+# 3. ÉVALUATION & EXPORT CHAÎNÉ 4B -> 4A
+# ==============================================================================
 @torch.inference_mode()
 def evaluate_bilateral_split(
     model: Bilateral08fDetector,
@@ -567,21 +984,21 @@ def export_4a_features_from_4b(
         "n_supervised_views": int(n_sup_views),
         "exams": cached_exams,
     }
-    output_pt_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = output_pt_path.with_suffix(".pt.tmp")
-    torch.save(payload, str(tmp))
-    os.replace(str(tmp), str(output_pt_path))
+    _atomic_torch_save(payload, Path(output_pt_path))
     return {k: v for k, v in payload.items() if k != "exams"}
 
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Entraîne & évalue la Brique 4B (BilateralFPNAdapter) sur 08f.")
+# ==============================================================================
+# 4. CLI & PIPELINE PRINCIPAL IDEMPOTENT (TRAIN -> EVAL -> EXPORT 4A)
+# ==============================================================================
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Entraîne & évalue la Brique 4B (BilateralFPNAdapter) sur 08f (crash-safe).")
     p.add_argument("--run-dir", type=Path, required=True, help="Dossier du run 08f source (v2 ou v1).")
     p.add_argument("--work-mod-dir", type=Path, default=Path("/content/vitdet16_embed"))
     p.add_argument("--manifest-4v", type=Path, required=True, help="Chemin vers manifest_4view.json.")
     p.add_argument("--out-dir", type=Path, required=True, help="Dossier de sortie pour checkpoints & rapports 4B.")
     p.add_argument("--extra-img-dirs", nargs="*", default=[], help="Dossiers SSD prioritaires (/content/...).")
-    p.add_argument("--ckpt-name", type=str, default="model_best.pth")
+    p.add_argument("--ckpt-name", type=str, default="model_best.pth", help="Checkpoint 08f source.")
     p.add_argument("--warmup-epochs", type=int, default=1, help="Phase 1 : adaptateur bilatéral seul.")
     p.add_argument("--joint-epochs", type=int, default=5, help="Phase 2 : adaptateur + RPN + Cascade.")
     p.add_argument("--micro-batch-size", type=int, default=2)
@@ -599,17 +1016,29 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-train-samples", type=int, default=None, help="Limite optionnelle pour smoke-test.")
     p.add_argument("--max-eval-samples", type=int, default=None, help="Limite optionnelle pour smoke-test.")
     p.add_argument("--export-4a-dir", type=Path, default=None, help="Si fourni, exporte les features 4A depuis le best 4B.")
-    return p.parse_args()
+    # Options crash-safe & idempotence
+    p.add_argument("--mode", choices=("auto", "train_only", "eval_only"), default="auto", help="Mode d'exécution.")
+    p.add_argument("--eval-ckpt", type=str, default="model_4b_best.pth", help="Checkpoint 4B évalué en Phase B.")
+    p.add_argument("--force-re-eval", action="store_true", help="Force l'évaluation Test Vierge et l'export 4A.")
+    p.add_argument("--checkpoint-period", type=int, default=50, help="Sauvegarde atomique toutes les N steps optimiseur (~5-7 min).")
+    p.add_argument("--ckpt-max-to-keep", type=int, default=2, help="Nombre de checkpoints roulants conservés (fallback anti-corruption).")
+    p.add_argument("--cleanup-inter-ckpts", action="store_true", help="Supprime ckpt_4b_step_*.pth une fois model_4b_final.pth validé.")
+    return p.parse_args(argv)
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    args = parse_args(argv)
     seed_everything(args.seed)
 
-    out_dir = args.out_dir
+    out_dir = Path(args.out_dir)
     rep_dir = out_dir / "rapports"
     out_dir.mkdir(parents=True, exist_ok=True)
     rep_dir.mkdir(parents=True, exist_ok=True)
+
+    summary_path = rep_dir / "nb08f_4b_test_summary.json"
+    preds_path = rep_dir / "nb08f_4b_test_predictions.json"
+    val_hist_path = rep_dir / "val_history_4b.json"
+    best_ckpt_path = out_dir / "model_4b_best.pth"
 
     manifest = json.loads(args.manifest_4v.read_text(encoding="utf-8"))
     search_dirs = [Path(d) for d in args.extra_img_dirs] + [
@@ -669,15 +1098,6 @@ def main() -> None:
         test_recs, search_dirs, is_train=False, min_sizes=(min_sz_te,), max_size=max_sz_te, flip_prob=0.0
     )
 
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=args.micro_batch_size,
-        shuffle=True,
-        num_workers=args.num_workers,
-        collate_fn=bilateral_collate_fn,
-        worker_init_fn=_worker_init_fn if args.num_workers > 0 else None,
-        drop_last=False,
-    )
     val_loader = DataLoader(
         val_ds,
         batch_size=1,
@@ -693,7 +1113,7 @@ def main() -> None:
         collate_fn=bilateral_collate_fn,
     )
 
-    # 3. Optimiseur différentiel (adapter > heads) & reprise crash-safe
+    # 3. Optimiseur différentiel (adapter > heads), GradScaler, EMA & reprise crash-safe
     param_groups = [
         {"params": list(model.bilateral_adapter.parameters()), "lr": args.lr_adapter, "base_lr": args.lr_adapter, "name": "adapter"},
         {
@@ -704,55 +1124,39 @@ def main() -> None:
         },
     ]
     optimizer = torch.optim.AdamW(param_groups, weight_decay=args.weight_decay)
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_enabled and device.type == "cuda" and amp_dtype == torch.float16))
     ema = TrainableSubsetEMA(model, decay=args.ema_decay)
 
     total_epochs = int(args.warmup_epochs) + int(args.joint_epochs)
-    steps_per_epoch = max(1, math.ceil(len(train_loader) / max(args.grad_accum_steps, 1)))
+    micro_batches_per_epoch = max(1, math.ceil(len(train_ds) / max(args.micro_batch_size, 1)))
+    steps_per_epoch = max(1, math.ceil(micro_batches_per_epoch / max(args.grad_accum_steps, 1)))
     total_opt_steps = max(1, total_epochs * steps_per_epoch)
     warmup_opt_steps = max(1, int(args.warmup_epochs) * steps_per_epoch)
     eval_every_steps = max(1, int(round(args.eval_every_epochs * steps_per_epoch)))
+    ckpt_period = max(1, int(args.checkpoint_period))
 
-    start_epoch = 0
-    global_opt_step = 0
-    best_val_froc = -1.0
-    best_val_eval: Optional[Dict[str, Any]] = None
-    history: List[Dict[str, Any]] = []
-    last_ckpt_path = out_dir / "last_4b_checkpoint.pth"
-    best_ckpt_path = out_dir / "model_4b_best.pth"
-
-    if last_ckpt_path.is_file():
-        ck = torch.load(str(last_ckpt_path), map_location="cpu", weights_only=False)
-        load_trainable_state_dict(model, ck["model"])
-        optimizer.load_state_dict(ck["optimizer"])
-        ema.load_state_dict(ck["ema"])
-        start_epoch = int(ck.get("epoch", 0))
-        global_opt_step = int(ck.get("global_opt_step", 0))
-        best_val_froc = float(ck.get("best_val_froc", -1.0))
-        best_val_eval = ck.get("best_val_eval")
-        history = list(ck.get("history", []))
-        print(f"♻️ Reprise crash-safe Brique 4B depuis époque {start_epoch} (best Val FROC={best_val_froc*100:.2f}%)")
-
-    # 4. Vérification parité Époque 0 (ZeroConv=0 -> identité 100% avec 08f mono-vue)
-    if start_epoch == 0 and not args.skip_epoch0_check:
-        ep0_eval, _ = evaluate_bilateral_split(model, val_recs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
-        best_val_froc = float(ep0_eval["clinical"]["froc_mean"])
-        best_val_eval = ep0_eval
-        torch.save(
-            {"model": extract_trainable_state_dict(model), "epoch": 0.0, "val_clinical": ep0_eval["clinical"], "gates": model.bilateral_adapter.gate_summary()},
-            str(best_ckpt_path),
-        )
-        print(
-            f"📌 [Époque 0 — Parité 08f Val] FROC={best_val_froc*100:.2f}% "
-            f"(0.5/1/2FP={ep0_eval['clinical']['sens_0.5fp']*100:.1f}/"
-            f"{ep0_eval['clinical']['sens_1.0fp']*100:.1f}/"
-            f"{ep0_eval['clinical']['sens_2.0fp']*100:.1f}%) | "
-            f"Can@1FP={ep0_eval['clinical']['cancer_sens_1.0fp']*100:.2f}% | "
-            f"AP50={ep0_eval['clinical']['ap50']*100:.2f}%"
-        )
+    restored = restore_4b_crash_safe_state(
+        out_dir=out_dir,
+        model=model,
+        optimizer=optimizer,
+        scaler=scaler,
+        ema=ema,
+        total_epochs=total_epochs,
+        n_train_samples=len(train_ds),
+        val_history_path=val_hist_path,
+    )
+    start_epoch = int(restored["start_epoch"])
+    start_samples_in_epoch = int(restored["start_samples_in_epoch"])
+    global_opt_step = int(restored["global_opt_step"])
+    best_val_froc = float(restored["best_val_froc"])
+    best_val_eval: Optional[Dict[str, Any]] = restored["best_val_eval"]
+    best_val_epoch: Optional[float] = restored["best_val_epoch"]
+    best_gates: Dict[str, float] = dict(restored["best_gates"])
+    history: List[Dict[str, Any]] = list(restored["history"])
+    train_already_done = bool(restored["train_already_done"])
 
     def _set_lr(step_idx: int, in_phase1: bool) -> None:
         if in_phase1:
-            # Warmup linéaire doux sur l'adaptateur, heads figées
             frac = min(1.0, float(step_idx + 1) / max(float(warmup_opt_steps) * 0.25, 1.0))
             for pg in optimizer.param_groups:
                 pg["lr"] = pg["base_lr"] * (0.05 + 0.95 * frac) if pg["name"] == "adapter" else 0.0
@@ -763,177 +1167,360 @@ def main() -> None:
             for pg in optimizer.param_groups:
                 pg["lr"] = pg["base_lr"] * cos_mult
 
-    # 5. Boucle d'entraînement 2 phases (Detectron2 EventStorage requis par CascadeROIHeads/RPN)
-    from detectron2.utils.events import EventStorage
+    # ==========================================================================
+    # PHASE A — ENTRAÎNEMENT 2 PHASES CRASH-SAFE (REPRISE INTRA-ÉPOQUE EXACTE)
+    # ==========================================================================
+    if args.mode in ("auto", "train_only"):
+        if train_already_done:
+            print(f"✅ Entraînement Brique 4B déjà terminé ({total_epochs}/{total_epochs} ép.) — phase train sautée.")
+        else:
+            _stop_requested = {"flag": False}
 
-    with EventStorage(global_opt_step) as storage:
-        for ep in range(start_epoch, total_epochs):
-            in_phase1 = ep < int(args.warmup_epochs)
-            model.set_heads_trainable(not in_phase1)
-            model.train()
-            optimizer.zero_grad(set_to_none=True)
+            def _handle_sigterm(signum, frame):
+                _stop_requested["flag"] = True
+                print(f"\n⚠️ Signal {signum} reçu — sauvegarde atomique d'urgence prévue à la fin du step en cours…")
 
-            t0_ep = time.time()
-            running_losses: List[float] = []
-            micro_count = 0
+            try:
+                signal.signal(signal.SIGTERM, _handle_sigterm)
+            except Exception:
+                pass
 
-            pbar = tqdm(train_loader, desc=f"4B {'P1-Warmup' if in_phase1 else 'P2-Joint'} ep {ep+1}/{total_epochs}")
-            for bi, (target_batch, contra_batch) in enumerate(pbar):
-                t_gpu = [{**x, "image": x["image"].to(device)} for x in target_batch]
-                c_gpu = [{**x, "image": x["image"].to(device)} if x is not None else None for x in contra_batch]
+            # Vérification parité Époque 0 uniquement sur un vrai démarrage vierge
+            if start_epoch == 0 and start_samples_in_epoch == 0 and global_opt_step == 0 and not args.skip_epoch0_check:
+                ep0_eval, _ = evaluate_bilateral_split(model, val_recs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
+                best_val_froc = float(ep0_eval["clinical"]["froc_mean"])
+                best_val_eval = ep0_eval
+                best_val_epoch = 0.0
+                best_gates = model.bilateral_adapter.gate_summary()
+                _atomic_torch_save(
+                    {
+                        "model": extract_trainable_state_dict(model),
+                        "epoch": 0.0,
+                        "val_clinical": ep0_eval["clinical"],
+                        "best_val_eval": ep0_eval,
+                        "gates": best_gates,
+                    },
+                    best_ckpt_path,
+                )
+                print(
+                    f"📌 [Époque 0 — Parité 08f Val] FROC={best_val_froc*100:.2f}% "
+                    f"(0.5/1/2FP={ep0_eval['clinical']['sens_0.5fp']*100:.1f}/"
+                    f"{ep0_eval['clinical']['sens_1.0fp']*100:.1f}/"
+                    f"{ep0_eval['clinical']['sens_2.0fp']*100:.1f}%) | "
+                    f"Can@1FP={ep0_eval['clinical']['cancer_sens_1.0fp']*100:.2f}% | "
+                    f"AP50={ep0_eval['clinical']['ap50']*100:.2f}%"
+                )
 
-                with torch.amp.autocast("cuda", enabled=amp_enabled and device.type == "cuda", dtype=amp_dtype):
-                    loss_dict = model(t_gpu, c_gpu)
-                    loss_total = sum(loss_dict.values())
+            from detectron2.utils.events import EventStorage
 
-                if not torch.isfinite(loss_total):
-                    optimizer.zero_grad(set_to_none=True)
-                    micro_count = 0
-                    continue
-
-                (loss_total / float(args.grad_accum_steps)).backward()
-                running_losses.append(float(loss_total.item()))
-                micro_count += 1
-
-                is_last = (bi + 1) == len(train_loader)
-                if micro_count >= args.grad_accum_steps or is_last:
-                    _set_lr(global_opt_step, in_phase1=in_phase1)
-                    trainable_params = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
-                    if trainable_params:
-                        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
-                    optimizer.step()
-                    optimizer.zero_grad(set_to_none=True)
-                    ema.update(model)
-                    global_opt_step += 1
-                    storage.step()
-                    micro_count = 0
-
-                    if global_opt_step % 10 == 0:
-                        mem_mb = torch.cuda.max_memory_allocated() / (1024**2) if torch.cuda.is_available() else 0.0
-                        pbar.set_postfix(
-                            loss=f"{np.mean(running_losses[-20:]):.3f}",
-                            lr=f"{optimizer.param_groups[0]['lr']:.1e}",
-                            mem=f"{mem_mb:.0f}M",
-                        )
-
-                    # Évaluation périodique (toutes les 0.5 époques) sur poids EMA
-                    if (global_opt_step % eval_every_steps == 0) or is_last:
-                        ep_float = round(ep + (bi + 1) / max(len(train_loader), 1), 2)
-                        ema.apply_to(model)
-                        val_eval, _ = evaluate_bilateral_split(
-                            model, val_recs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype
-                        )
-                        gates = model.bilateral_adapter.gate_summary()
-                        v_froc = float(val_eval["clinical"]["froc_mean"])
-                        improved = v_froc > best_val_froc
-                        if improved:
-                            best_val_froc = v_froc
-                            best_val_eval = val_eval
-                            torch.save(
-                                {
-                                    "model": extract_trainable_state_dict(model),
-                                    "epoch": ep_float,
-                                    "val_clinical": val_eval["clinical"],
-                                    "gates": gates,
-                                },
-                                str(best_ckpt_path),
-                            )
-                        ema.restore(model)
-                        model.train()
-
-                        row = {
-                            "epoch": ep_float,
-                            "phase": "P1" if in_phase1 else "P2",
-                            "train_loss": round(float(np.mean(running_losses[-50:])), 4),
-                            **val_eval["clinical"],
-                            **gates,
-                        }
-                        history.append(row)
-                        (rep_dir / "val_history_4b.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
-                        tag = "💾 BEST" if improved else "       "
-                        print(
-                            f"{tag} [4B/{row['phase']} EMA Val @ ep {ep_float:.2f}] FROC={v_froc*100:.2f}% "
-                            f"({val_eval['clinical']['sens_0.5fp']*100:.1f}/"
-                            f"{val_eval['clinical']['sens_1.0fp']*100:.1f}/"
-                            f"{val_eval['clinical']['sens_2.0fp']*100:.1f}%) | "
-                            f"Can@1FP={val_eval['clinical']['cancer_sens_1.0fp']*100:.2f}% | "
-                            f"AP50={val_eval['clinical']['ap50']*100:.2f}% | "
-                            f"gates(p3/p4/p5)={gates['alpha_p3']:.3f}/{gates['alpha_p4']:.3f}/{gates['alpha_p5']:.3f}"
-                        )
-
-            # Sauvegarde crash-safe en fin d'époque
-            torch.save(
-                {
-                    "epoch": ep + 1,
-                    "global_opt_step": global_opt_step,
-                    "model": extract_trainable_state_dict(model),
-                    "optimizer": optimizer.state_dict(),
-                    "ema": ema.state_dict(),
-                    "best_val_froc": best_val_froc,
-                    "best_val_eval": best_val_eval,
-                    "history": history,
-                },
-                str(last_ckpt_path),
+            print(
+                f"🚀 Entraînement Brique 4B : ep {start_epoch}/{total_epochs} "
+                f"(sample {start_samples_in_epoch}/{len(train_ds)}, step {global_opt_step}/{total_opt_steps}) | "
+                f"ckpt atomique chaque {ckpt_period} steps (keep={args.ckpt_max_to_keep})"
             )
-            print(f"⏱️ Fin époque {ep+1}/{total_epochs} en {(time.time() - t0_ep)/60:.1f} min")
 
-    # 6. Évaluation finale unique sur le Test Vierge (avec meilleur checkpoint EMA Val)
-    best_ck = torch.load(str(best_ckpt_path), map_location="cpu", weights_only=False)
+            with EventStorage(global_opt_step) as storage:
+                for ep in range(start_epoch, total_epochs):
+                    in_phase1 = ep < int(args.warmup_epochs)
+                    model.set_heads_trainable(not in_phase1)
+                    model.train()
+                    optimizer.zero_grad(set_to_none=True)
+
+                    ep_start_sample = start_samples_in_epoch if ep == start_epoch else 0
+                    sampler = EpochResumableSampler(
+                        n_samples=len(train_ds),
+                        seed=args.seed,
+                        epoch=ep,
+                        start_index=ep_start_sample,
+                    )
+                    train_loader = DataLoader(
+                        train_ds,
+                        batch_size=args.micro_batch_size,
+                        sampler=sampler,
+                        num_workers=args.num_workers,
+                        collate_fn=bilateral_collate_fn,
+                        worker_init_fn=_worker_init_fn if args.num_workers > 0 else None,
+                        drop_last=False,
+                    )
+
+                    t0_ep = time.time()
+                    running_losses: List[float] = []
+                    micro_count = 0
+                    samples_seen_in_epoch = ep_start_sample
+                    last_saved_step = global_opt_step
+
+                    pbar = tqdm(
+                        train_loader,
+                        desc=f"4B {'P1-Warmup' if in_phase1 else 'P2-Joint'} ep {ep+1}/{total_epochs}",
+                    )
+                    for bi, (target_batch, contra_batch) in enumerate(pbar):
+                        t_gpu = [{**x, "image": x["image"].to(device)} for x in target_batch]
+                        c_gpu = [{**x, "image": x["image"].to(device)} if x is not None else None for x in contra_batch]
+                        samples_seen_in_epoch += len(target_batch)
+
+                        with torch.amp.autocast("cuda", enabled=amp_enabled and device.type == "cuda", dtype=amp_dtype):
+                            loss_dict = model(t_gpu, c_gpu)
+                            loss_total = sum(loss_dict.values())
+
+                        if not torch.isfinite(loss_total):
+                            optimizer.zero_grad(set_to_none=True)
+                            micro_count = 0
+                            continue
+
+                        scaler.scale(loss_total / float(args.grad_accum_steps)).backward()
+                        running_losses.append(float(loss_total.item()))
+                        micro_count += 1
+
+                        is_last = (bi + 1) == len(train_loader)
+                        if micro_count >= args.grad_accum_steps or is_last:
+                            _set_lr(global_opt_step, in_phase1=in_phase1)
+                            scaler.unscale_(optimizer)
+                            trainable_params = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
+                            if trainable_params:
+                                torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+                            scaler.step(optimizer)
+                            scaler.update()
+                            optimizer.zero_grad(set_to_none=True)
+                            ema.update(model)
+                            global_opt_step += 1
+                            storage.step()
+                            micro_count = 0
+
+                            if global_opt_step % 10 == 0:
+                                mem_mb = torch.cuda.max_memory_allocated() / (1024**2) if torch.cuda.is_available() else 0.0
+                                pbar.set_postfix(
+                                    loss=f"{np.mean(running_losses[-20:]):.3f}",
+                                    lr=f"{optimizer.param_groups[0]['lr']:.1e}",
+                                    mem=f"{mem_mb:.0f}M",
+                                )
+
+                            did_eval = False
+                            if (global_opt_step % eval_every_steps == 0) or is_last:
+                                did_eval = True
+                                ep_float = round(ep + samples_seen_in_epoch / max(len(train_ds), 1), 2)
+                                ema.apply_to(model)
+                                val_eval, _ = evaluate_bilateral_split(
+                                    model, val_recs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype
+                                )
+                                gates = model.bilateral_adapter.gate_summary()
+                                v_froc = float(val_eval["clinical"]["froc_mean"])
+                                improved = v_froc > best_val_froc
+                                if improved:
+                                    best_val_froc = v_froc
+                                    best_val_eval = val_eval
+                                    best_val_epoch = ep_float
+                                    best_gates = dict(gates)
+                                    _atomic_torch_save(
+                                        {
+                                            "model": extract_trainable_state_dict(model),
+                                            "epoch": ep_float,
+                                            "global_opt_step": global_opt_step,
+                                            "val_clinical": val_eval["clinical"],
+                                            "best_val_eval": val_eval,
+                                            "gates": gates,
+                                        },
+                                        best_ckpt_path,
+                                    )
+                                ema.restore(model)
+                                model.train()
+
+                                row = {
+                                    "epoch": ep_float,
+                                    "global_opt_step": int(global_opt_step),
+                                    "phase": "P1" if in_phase1 else "P2",
+                                    "train_loss": round(float(np.mean(running_losses[-50:])), 4),
+                                    **val_eval["clinical"],
+                                    **gates,
+                                }
+                                history.append(row)
+                                _atomic_write_json(val_hist_path, history)
+                                tag = "💾 BEST" if improved else "       "
+                                print(
+                                    f"{tag} [4B/{row['phase']} EMA Val @ ep {ep_float:.2f}] FROC={v_froc*100:.2f}% "
+                                    f"({val_eval['clinical']['sens_0.5fp']*100:.1f}/"
+                                    f"{val_eval['clinical']['sens_1.0fp']*100:.1f}/"
+                                    f"{val_eval['clinical']['sens_2.0fp']*100:.1f}%) | "
+                                    f"Can@1FP={val_eval['clinical']['cancer_sens_1.0fp']*100:.2f}% | "
+                                    f"AP50={val_eval['clinical']['ap50']*100:.2f}% | "
+                                    f"gates(p3/p4/p5)={gates['alpha_p3']:.3f}/{gates['alpha_p4']:.3f}/{gates['alpha_p5']:.3f}"
+                                )
+
+                            # Sauvegarde atomique roulante : toutes les checkpoint_period steps, après chaque éval, fin d'époque ou SIGTERM
+                            should_save = (
+                                (global_opt_step % ckpt_period == 0)
+                                or did_eval
+                                or is_last
+                                or _stop_requested["flag"]
+                            )
+                            if should_save and global_opt_step != last_saved_step:
+                                next_ep = (ep + 1) if is_last else ep
+                                next_samp = 0 if is_last else samples_seen_in_epoch
+                                cname = f"ckpt_4b_step_{global_opt_step:06d}.pth"
+                                save_4b_resume_checkpoint(
+                                    out_dir=out_dir,
+                                    ckpt_name=cname,
+                                    epoch=next_ep,
+                                    samples_seen_in_epoch=next_samp,
+                                    total_epochs=total_epochs,
+                                    global_opt_step=global_opt_step,
+                                    total_opt_steps=total_opt_steps,
+                                    model=model,
+                                    optimizer=optimizer,
+                                    scaler=scaler,
+                                    ema=ema,
+                                    best_val_froc=best_val_froc,
+                                    best_val_eval=best_val_eval,
+                                    best_val_epoch=best_val_epoch,
+                                    best_gates=best_gates,
+                                    history=history,
+                                    status="training",
+                                    max_to_keep=args.ckpt_max_to_keep,
+                                    prune=True,
+                                )
+                                last_saved_step = global_opt_step
+                                print(
+                                    f"🧷 Checkpoint atomique 4B sauvegardé : {cname} "
+                                    f"(reprise exacte ep={next_ep}/{total_epochs}, sample={next_samp}/{len(train_ds)}, step={global_opt_step})"
+                                )
+                                if _stop_requested["flag"]:
+                                    print(f"🛑 Arrêt propre après sauvegarde d'urgence @ step {global_opt_step}.")
+                                    return
+
+                    print(f"⏱️ Fin époque {ep+1}/{total_epochs} en {(time.time() - t0_ep)/60:.1f} min")
+
+            # Sauvegarde finale atomique + verrouillage status="train_completed"
+            save_4b_resume_checkpoint(
+                out_dir=out_dir,
+                ckpt_name="model_4b_final.pth",
+                epoch=total_epochs,
+                samples_seen_in_epoch=0,
+                total_epochs=total_epochs,
+                global_opt_step=global_opt_step,
+                total_opt_steps=total_opt_steps,
+                model=model,
+                optimizer=optimizer,
+                scaler=scaler,
+                ema=ema,
+                best_val_froc=best_val_froc,
+                best_val_eval=best_val_eval,
+                best_val_epoch=best_val_epoch,
+                best_gates=best_gates,
+                history=history,
+                status="train_completed",
+                max_to_keep=args.ckpt_max_to_keep,
+                prune=False,
+            )
+            if args.cleanup_inter_ckpts:
+                for fp_str in glob.glob(str(out_dir / "ckpt_4b_step_*.pth")):
+                    try:
+                        Path(fp_str).unlink()
+                    except OSError:
+                        pass
+            print(f"✅ Entraînement Brique 4B terminé ({total_epochs}/{total_epochs} ép.) — model_4b_final.pth & run_state.json sauvegardés.")
+
+    if args.mode == "train_only":
+        return
+
+    # ==========================================================================
+    # PHASE B — ÉVALUATION BLIND TEST VIERGE (IDEMPOTENTE)
+    # ==========================================================================
+    eval_ckpt_path = out_dir / args.eval_ckpt
+    if not eval_ckpt_path.is_file():
+        eval_ckpt_path = best_ckpt_path
+    if not eval_ckpt_path.is_file():
+        eval_ckpt_path = out_dir / "model_4b_final.pth"
+    assert eval_ckpt_path.is_file(), f"❌ Aucun checkpoint 4B trouvé pour évaluation dans {out_dir}"
+
+    best_ck = torch.load(str(eval_ckpt_path), map_location="cpu", weights_only=False)
     load_trainable_state_dict(model, best_ck["model"])
-    print(f"\n🏁 Évaluation blind Test Vierge avec model_4b_best.pth (Val ep={best_ck.get('epoch')}, gates={best_ck.get('gates')})")
+    if best_val_eval is None and best_ck.get("best_val_eval") is not None:
+        best_val_eval = best_ck["best_val_eval"]
 
-    locked_val_thr = best_val_eval["operating_thresholds"] if best_val_eval else None
-    test_eval, test_preds_by_id = evaluate_bilateral_split(
-        model,
-        test_recs,
-        test_loader,
-        amp_enabled=amp_enabled,
-        amp_dtype=amp_dtype,
-        locked_val_thresholds=locked_val_thr,
-    )
-    print(
-        f"🏆 [Brique 4B Test Vierge] FROC={test_eval['clinical']['froc_mean']*100:.2f}% "
-        f"(0.5/1/2FP={test_eval['clinical']['sens_0.5fp']*100:.1f}/"
-        f"{test_eval['clinical']['sens_1.0fp']*100:.1f}/"
-        f"{test_eval['clinical']['sens_2.0fp']*100:.1f}%) | "
-        f"CanFROC={test_eval['clinical']['cancer_froc_mean']*100:.2f}% | "
-        f"Can@1FP={test_eval['clinical']['cancer_sens_1.0fp']*100:.2f}% | "
-        f"AP50={test_eval['clinical']['ap50']*100:.2f}% | AP25={test_eval['clinical']['ap25']*100:.2f}%"
-    )
+    need_test_eval = args.force_re_eval or (args.mode == "eval_only") or (not (summary_path.is_file() and preds_path.is_file()))
+    if need_test_eval:
+        print(
+            f"\n🏁 Évaluation blind Test Vierge avec {eval_ckpt_path.name} "
+            f"(Val ep={best_ck.get('epoch')}, gates={best_ck.get('gates', best_gates)})"
+        )
+        if best_val_eval is None or "operating_thresholds" not in best_val_eval:
+            print("📐 Recalcul des seuils verrouillés CLAIM (tau_Val) sur Val…")
+            best_val_eval, _ = evaluate_bilateral_split(model, val_recs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
+            best_val_froc = float(best_val_eval["clinical"]["froc_mean"])
 
-    summary = {
-        "source_08f_run_dir": str(args.run_dir),
-        "best_val_epoch": best_ck.get("epoch"),
-        "gates_learned": best_ck.get("gates"),
-        "val_best_clinical": best_val_eval["clinical"] if best_val_eval else None,
-        "test_clinical": test_eval["clinical"],
-        "locked_test_eval": test_eval["locked_test_eval"],
-    }
-    (rep_dir / "nb08f_4b_test_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    for audit_name, rows in test_eval["audits"].items():
-        if rows:
-            pd.DataFrame(rows).to_csv(rep_dir / f"nb08f_4b_test_{audit_name}_audit.csv", index=False)
-    if test_eval["locked_test_eval"]:
-        pd.DataFrame(test_eval["locked_test_eval"]).to_csv(rep_dir / "nb08f_4b_test_locked_val_eval.csv", index=False)
-    (rep_dir / "nb08f_4b_test_predictions.json").write_text(
-        json.dumps(
+        locked_val_thr = best_val_eval["operating_thresholds"]
+        test_eval, test_preds_by_id = evaluate_bilateral_split(
+            model,
+            test_recs,
+            test_loader,
+            amp_enabled=amp_enabled,
+            amp_dtype=amp_dtype,
+            locked_val_thresholds=locked_val_thr,
+        )
+        print(
+            f"🏆 [Brique 4B Test Vierge] FROC={test_eval['clinical']['froc_mean']*100:.2f}% "
+            f"(0.5/1/2FP={test_eval['clinical']['sens_0.5fp']*100:.1f}/"
+            f"{test_eval['clinical']['sens_1.0fp']*100:.1f}/"
+            f"{test_eval['clinical']['sens_2.0fp']*100:.1f}%) | "
+            f"CanFROC={test_eval['clinical']['cancer_froc_mean']*100:.2f}% | "
+            f"Can@1FP={test_eval['clinical']['cancer_sens_1.0fp']*100:.2f}% | "
+            f"AP50={test_eval['clinical']['ap50']*100:.2f}% | AP25={test_eval['clinical']['ap25']*100:.2f}%"
+        )
+
+        gates_final = best_ck.get("gates") or model.bilateral_adapter.gate_summary()
+        summary = {
+            "source_08f_run_dir": str(args.run_dir),
+            "eval_ckpt": eval_ckpt_path.name,
+            "best_val_epoch": best_ck.get("epoch", best_val_epoch),
+            "gates_learned": gates_final,
+            "val_best_clinical": best_val_eval["clinical"] if best_val_eval else None,
+            "test_clinical": test_eval["clinical"],
+            "locked_test_eval": test_eval["locked_test_eval"],
+        }
+        _atomic_write_json(summary_path, summary)
+        for audit_name, rows in test_eval["audits"].items():
+            if rows:
+                _atomic_write_csv(pd.DataFrame(rows), rep_dir / f"nb08f_4b_test_{audit_name}_audit.csv")
+        if test_eval["locked_test_eval"]:
+            _atomic_write_csv(pd.DataFrame(test_eval["locked_test_eval"]), rep_dir / "nb08f_4b_test_locked_val_eval.csv")
+        _atomic_write_json(
+            preds_path,
             {
                 str(im_id): {
                     "boxes": np.round(p["boxes"], 2).tolist(),
                     "scores": np.round(p["scores"], 5).tolist(),
                 }
                 for im_id, p in test_preds_by_id.items()
-            }
-        ),
-        encoding="utf-8",
-    )
+            },
+        )
+        _write_4b_run_state(
+            out_dir=out_dir,
+            status="eval_completed",
+            epoch=total_epochs,
+            samples_seen_in_epoch=0,
+            total_epochs=total_epochs,
+            global_opt_step=global_opt_step,
+            total_opt_steps=total_opt_steps,
+            last_ckpt=eval_ckpt_path.name,
+            best_val_froc=best_val_froc,
+            best_val_epoch=best_ck.get("epoch", best_val_epoch),
+            best_gates=gates_final,
+        )
+    else:
+        existing_sum = json.loads(summary_path.read_text(encoding="utf-8"))
+        print("✅ Évaluation Test Vierge 4B déjà présente (utiliser --force-re-eval ou --mode eval_only pour recalculer).")
+        print("📌 Test Vierge 4B existant :", json.dumps(existing_sum.get("test_clinical", {}), indent=2))
 
-    # 7. Export optionnel immédiat des features pour chaîner la Brique 4A sur la Brique 4B
+    # ==========================================================================
+    # PHASE C — EXPORT OPTIONNEL IDEMPOTENT 4B -> 4A (SAUTE LES SPLITS DÉJÀ PRÊTS)
+    # ==========================================================================
     if args.export_4a_dir is not None:
         print(f"\n🔗 Chaînage 4B -> 4A : export des caches .pt vers {args.export_4a_dir}")
         for sp in ("val", "test", "train"):
             sp_json = Path(manifest["splits"][sp]["json_path"])
-            out_pt = args.export_4a_dir / f"features_4view_{sp}.pt"
+            out_pt = Path(args.export_4a_dir) / f"features_4view_{sp}.pt"
+            if out_pt.is_file() and out_pt.stat().st_size > 0 and not args.force_re_eval:
+                print(f"  ♻️ [{sp}] déjà extrait -> {out_pt} ({out_pt.stat().st_size / 1e6:.1f} Mo)")
+                continue
             s_out = export_4a_features_from_4b(
                 model=model,
                 exams_json_path=sp_json,
@@ -947,6 +1534,20 @@ def main() -> None:
                 amp_dtype=amp_dtype,
             )
             print(f"  ✅ [{sp}] -> {out_pt} | {json.dumps(s_out)}")
+
+        _write_4b_run_state(
+            out_dir=out_dir,
+            status="export_completed",
+            epoch=total_epochs,
+            samples_seen_in_epoch=0,
+            total_epochs=total_epochs,
+            global_opt_step=global_opt_step,
+            total_opt_steps=total_opt_steps,
+            last_ckpt=eval_ckpt_path.name,
+            best_val_froc=best_val_froc,
+            best_val_epoch=best_ck.get("epoch", best_val_epoch),
+            best_gates=best_ck.get("gates", best_gates),
+        )
 
 
 if __name__ == "__main__":

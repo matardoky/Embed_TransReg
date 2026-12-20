@@ -10,7 +10,8 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from src.data.build_multiview_json import build_all_multiview_splits
+from src.data.build_4view_manifest import build_split_exams_4view
+from src.data.companion_index import index_companion_images
 from src.data.decode_missing_companions import (
     decode_companion_batch,
     deterministic_png_name,
@@ -220,15 +221,15 @@ def test_decode_companion_batch_and_end_to_end_v2plus_pairing(tmp_path: Path):
     assert rep2["reused_from_journal"] == 3
     assert calls["n"] == 3
 
-    # End-to-end integration with build_all_multiview_splits reaches 100% paired rate & preserves exact supervised image counts
-    manifest = build_all_multiview_splits(
-        split_jsons={"train": tr_json, "val": va_json, "test": te_json},
-        output_dir=out_dir,
-        companion_dirs=[comp_dir],
-        companion_index_paths=[j_pq],
-    )
-    for sp in ("train", "val", "test"):
-        assert manifest["splits"][sp]["n_original_images"] == 1
-        assert manifest["splits"][sp]["n_recovered_companion"] == 1
-        assert manifest["splits"][sp]["n_mono_view_fallback"] == 0
-        assert manifest["splits"][sp]["paired_rate_pct"] == 100.0
+    # End-to-end integration with build_split_exams_4view reaches 100% ipsilateral pairing & preserves exact supervised image counts
+    comp_idx = index_companion_images(companion_dirs=[comp_dir], companion_index_paths=[j_pq])
+    for sp, sp_json in (("train", tr_json), ("val", va_json), ("test", te_json)):
+        res = build_split_exams_4view(
+            coco_json_path=sp_json,
+            split_name=sp,
+            companion_index=comp_idx,
+            companion_dirs=[comp_dir],
+        )
+        assert res["stats"]["n_original_images"] == 1
+        assert res["stats"]["n_slots_recovered"] >= 1
+        assert res["stats"]["n_with_ipsilateral_pair"] == 1

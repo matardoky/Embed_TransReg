@@ -1,1 +1,1 @@
-"""Multi-view pairing, 16-bit mapper, and paired DataLoader utilities."""
+"""4-view exam manifest builder, companion 16-bit DICOM recovery, and PNG indexing utilities."""
