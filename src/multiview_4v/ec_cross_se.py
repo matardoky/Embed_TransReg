@@ -350,6 +350,7 @@ class EpipolarContrastiveCrossSE(nn.Module):
         self.log_sigma_d = nn.Parameter(torch.log(torch.tensor(init_sd, dtype=torch.float32)))
         self.log_sigma_r = nn.Parameter(torch.log(torch.tensor(init_sr, dtype=torch.float32)))
         self.log_tau = nn.Parameter(torch.full((num_heads,), math.log(10.0), dtype=torch.float32))
+        self.log_tau_out = nn.Parameter(torch.full((num_heads,), math.log(4.0), dtype=torch.float32))
 
         # gamma_l dans [0, 1.2], initialisé à 0.70 (forcé à 0 en ablation PMVNet-style)
         gamma_init_c = max(0.01, min(0.99, float(gamma_init)))
@@ -427,10 +428,19 @@ class EpipolarContrastiveCrossSE(nn.Module):
 
         gamma = self.effective_gamma()
         if self.use_out_of_band_contrast:
-            m_out_raw = 1.0 - torch.exp(-d_geo.clamp(max=40.0))  # (H, N, M)
-            m_out = m_out_raw / (m_out_raw.sum(dim=-1, keepdim=True) + 1e-6)
-            s_out = (m_out * cos_sim).sum(dim=-1).transpose(0, 1)  # (N, H)
-            v_out = torch.bmm(m_out, v_h).permute(1, 0, 2).reshape(n_q, self.channels)  # (N, C)
+            # Garde-bande stricte >= 2 sigma (D_geo >= 2.0) + température hors-bande modérée apprise
+            # (tau_out init 4.0) : rejette le parenchyme dense hétérogène C/D sans fuite intra-bande
+            # sur les lésions multi-pixels ni écrasement des cancers multifocaux.
+            tau_out = self.log_tau_out.float().clamp(0.0, math.log(12.0)).exp().view(h, 1, 1)
+            d_guard = d_geo.detach()
+            strict_out = d_guard >= 2.0
+            has_strict = strict_out.any(dim=-1, keepdim=True)
+            d_med = d_guard.median(dim=-1, keepdim=True).values
+            out_valid = torch.where(has_strict, strict_out, d_guard >= d_med)
+            out_logits = (tau_out * cos_sim).masked_fill(~out_valid, -1e4)
+            w_out = F.softmax(out_logits, dim=-1)  # (H, N, M)
+            s_out = (w_out * cos_sim).sum(dim=-1).transpose(0, 1)  # (N, H)
+            v_out = torch.bmm(w_out, v_h).permute(1, 0, 2).reshape(n_q, self.channels)  # (N, C)
         else:
             s_out = torch.zeros_like(s_in)
             v_out = torch.zeros_like(v_in)
@@ -582,6 +592,8 @@ class ECCrossSEFPNBridge(nn.Module):
             "alpha_p5": round(float(self.bridge_p5.alpha.item()), 4),
             "gamma_p4": round(float(self.bridge_p4.effective_gamma().item()), 4),
             "gamma_p5": round(float(self.bridge_p5.effective_gamma().item()), 4),
+            "tau_out_p4": round(float(self.bridge_p4.log_tau_out.detach().clamp(0.0, math.log(12.0)).exp().mean().item()), 3),
+            "tau_out_p5": round(float(self.bridge_p5.log_tau_out.detach().clamp(0.0, math.log(12.0)).exp().mean().item()), 3),
             "sigma_d_p4": [round(float(v), 4) for v in self.bridge_p4.log_sigma_d.detach().exp().tolist()],
             "sigma_r_p4": [round(float(v), 4) for v in self.bridge_p4.log_sigma_r.detach().exp().tolist()],
             "sigma_d_p5": [round(float(v), 4) for v in self.bridge_p5.log_sigma_d.detach().exp().tolist()],

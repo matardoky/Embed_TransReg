@@ -204,9 +204,10 @@ def _compute_resize_hw(orig_h: int, orig_w: int, min_size: int, max_size: int) -
 
 
 def _apply_mild_photometric_16bit(arr6: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Jitter photométrique 16-bit doux (cohérent 08f v3) appliqué après resize sur les 6 canaux [0, 255]."""
+    """Jitter photométrique 16-bit doux (cohérent 08f v3) appliqué après resize avec masquage strict de l'air."""
     out = arr6.astype(np.float32, copy=True)
-    # Luminosité / contraste multiplicatif doux + gamma léger
+    # Masque tissulaire identique à 08f v3 (seuil 0.025 * 255 = 6.375 sur le canal linéaire global)
+    tissue_mask = (out[0:1] > np.float32(6.375)).astype(np.float32)
     gain = float(rng.uniform(0.92, 1.08))
     bias = float(rng.uniform(-6.0, 6.0))
     gamma = float(rng.uniform(0.92, 1.08))
@@ -215,6 +216,7 @@ def _apply_mild_photometric_16bit(arr6: np.ndarray, rng: np.random.Generator) ->
     if rng.random() < 0.5:
         sigma = float(rng.uniform(0.0, 1.8)) / 255.0
         norm = np.clip(norm + rng.normal(0.0, sigma, size=norm.shape).astype(np.float32), 0.0, 1.0)
+    norm *= tissue_mask
     return norm * np.float32(255.0)
 
 
@@ -280,7 +282,7 @@ class IpsilateralPairDataset16Bit(Dataset):
         min_sizes: Sequence[int] = (640, 672, 704, 736, 768, 800),
         max_size: int = 1333,
         flip_prob: float = 0.5,
-        photometric_prob: float = 0.35,
+        photometric_prob: float = 0.0,
         skin_erosion_frac: float = 0.03,
         seed: int = 42,
     ):
@@ -394,7 +396,7 @@ def _is_no_decay_param(name: str) -> bool:
     lname = name.lower()
     if lname.endswith(".bias") or ".norm" in lname or "ln" in lname or "gn" in lname or "pre_norm" in lname:
         return True
-    for tok in ("gamma", "alpha", "log_sigma", "log_tau", "td_gate", "spm.g2", "spm.g3", "spm.g4", "pos_embed", "zero_conv"):
+    for tok in ("gamma", "alpha", "log_sigma", "log_tau", "td_gate", "spm.g2", "spm.g3", "spm.g4", "pos_embed"):
         if tok in lname:
             return True
     return False
@@ -860,7 +862,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                 min_sizes=tuple(int(s) for s in cfg_dict.get("min_size_train", (640, 672, 704, 736, 768, 800))),
                 max_size=int(cfg_dict.get("max_size_train", 1333)),
                 flip_prob=0.5 if cfg_dict.get("use_horizontal_flip", True) else 0.0,
-                photometric_prob=float(cfg_dict.get("photometric_aug_prob", 0.35)),
+                photometric_prob=float(cfg_dict.get("photometric_aug_prob", 0.0)),
                 skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
                 seed=seed + ep,
             )

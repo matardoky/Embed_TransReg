@@ -20,6 +20,7 @@ from src.multiview_4v.ec_cross_se import (
 from src.multiview_4v.train_ec_cross_se import (
     EpochResumableSampler,
     _atomic_torch_save,
+    _is_no_decay_param,
     build_dual_16bit_view_and_anatomy,
     compute_step_lr_multiplier,
     resolve_stage_for_epoch,
@@ -131,7 +132,7 @@ def test_ec_cross_se_gradient_flow_step0_and_step1():
     loss1 = out1.pow(2).sum()
     loss1.backward()
 
-    for pname in ("q_proj.weight", "k_proj.weight", "v_proj.weight", "log_sigma_d", "log_sigma_r", "log_tau", "raw_gamma", "se_fc1.weight", "se_fc2.weight"):
+    for pname in ("q_proj.weight", "k_proj.weight", "v_proj.weight", "log_sigma_d", "log_sigma_r", "log_tau", "log_tau_out", "raw_gamma", "se_fc1.weight", "se_fc2.weight"):
         p = dict(mod.named_parameters())[pname]
         assert p.grad is not None, f"Missing grad on {pname}"
         assert torch.isfinite(p.grad).all(), f"Non-finite grad on {pname}"
@@ -157,25 +158,58 @@ def test_in_band_vs_out_of_band_rejects_uniform_dense_background():
     ds_unif = float(info_unif["delta_s_map"].abs().max().item())
     assert ds_unif < 1e-3, f"Expected ΔS≈0 on uniform dense background, got {ds_unif}"
 
-    # Cas 2 : signature lésionnelle orthogonale placée dans la même bande radiale (d_PNL ~ 0.45)
+    # Cas 2 : fond dense hétérogène BI-RADS C/D (50 % amas denses / 50 % graisse alternés partout)
+    # Avec la garde-bande D_geo >= 2.0 + tau_out=4.0, le biais max-vs-moyenne disparaît (|ΔS| reste faible).
+    fat = torch.zeros(256)
+    fat[0::64] = 1.0
+    dense = torch.zeros(256)
+    dense[2::64] = 1.0
+    yy_g, xx_g = np.mgrid[0:14, 0:11]
+    checker = ((yy_g + xx_g) % 2) == 0
+    ft_cd = fat.view(1, 256, 1, 1).expand(1, 256, 14, 11).clone()
+    fc_cd = fat.view(1, 256, 1, 1).expand(1, 256, 14, 11).clone()
+    ft_cd[0, :, checker] = dense.view(256, 1)
+    fc_cd[0, :, checker] = dense.view(256, 1)
+    _, _, info_cd = mod(ft_cd, fc_cd, anat, anat, return_attention=True)
+    pm_14 = cv2.resize(anat["parenchyma_mask"], (11, 14), interpolation=cv2.INTER_NEAREST) > 0.5
+    ds_cd_mean = float(info_cd["delta_s_map"][pm_14 & checker].abs().mean().item())
+    assert ds_cd_mean < 0.12, f"Expected near-zero ΔS on heterogeneous C/D parenchyma, got {ds_cd_mean}"
+
+    # Cas 3 : lésion focale multi-pixels (bloc 3x3 tokens) dans la même bande radiale (d_PNL ~ 0.45)
+    # Vérifie que la garde-bande D_geo >= 2.0 empêche toute fuite de w_out sur les voisins de la lésion.
     d_m = cv2.resize(anat["d_pnl_map"], (11, 14), interpolation=cv2.INTER_LINEAR)
-    band_mask = (d_m >= 0.40) & (d_m <= 0.50) & (cv2.resize(anat["kv_eroded_mask"], (11, 14), interpolation=cv2.INTER_NEAREST) > 0.5)
+    kv_14 = cv2.resize(anat["kv_eroded_mask"], (11, 14), interpolation=cv2.INTER_NEAREST) > 0.5
+    band_mask = (d_m >= 0.40) & (d_m <= 0.50) & kv_14
     assert band_mask.sum() >= 1
 
-    bg = torch.zeros(256)
-    bg[0::64] = 1.0
+    bg = fat.clone()
     lesion = torch.zeros(256)
     lesion[1::64] = 1.0
 
     ft_les = bg.view(1, 256, 1, 1).expand(1, 256, 14, 11).clone()
     fc_les = bg.view(1, 256, 1, 1).expand(1, 256, 14, 11).clone()
     by, bx = np.where(band_mask)
-    ft_les[0, :, by[0], bx[0]] = lesion
-    fc_les[0, :, by[0], bx[0]] = lesion
+    cy, cx = int(by[len(by) // 2]), int(bx[len(bx) // 2])
+    y0, y1 = max(0, cy - 1), min(14, cy + 2)
+    x0, x1 = max(0, cx - 1), min(11, cx + 2)
+    ft_les[0, :, y0:y1, x0:x1] = lesion.view(256, 1, 1)
+    fc_les[0, :, y0:y1, x0:x1] = lesion.view(256, 1, 1)
 
     _, _, info_les = mod(ft_les, fc_les, anat, anat, return_attention=True)
-    ds_les = float(info_les["delta_s_map"][by[0], bx[0]].item())
-    assert ds_les > 0.4, f"Expected ΔS > 0.4 on matched 3D lesion band, got {ds_les}"
+    ds_les = float(info_les["delta_s_map"][cy, cx].item())
+    assert ds_les > 0.60, f"Expected ΔS > 0.60 on multi-pixel matched 3D lesion, got {ds_les}"
+
+    # Cas 4 : cancer multifocal (1 foyer isolé supplémentaire loin hors bande, d_PNL >= 0.80)
+    far_mask = (d_m >= 0.80) & kv_14
+    if far_mask.sum() >= 1:
+        fy, fx = np.where(far_mask)
+        fc_mf = fc_les.clone()
+        fc_mf[0, :, int(fy[0]), int(fx[0])] = lesion
+        _, _, info_mf = mod(ft_les, fc_mf, anat, anat, return_attention=True)
+        ds_mf = float(info_mf["delta_s_map"][cy, cx].item())
+        assert ds_mf > 0.35 and ds_mf > 3.0 * ds_cd_mean, (
+            f"Expected ΔS preserved on multifocal cancer (>0.35 and >3x C/D), got ds_mf={ds_mf}, ds_cd={ds_cd_mean}"
+        )
 
 
 def test_mono_view_fallback_and_empty_mask_no_nan():
@@ -328,11 +362,20 @@ def test_collect_ipsilateral_pairs_1to1_invariant_and_resume_roundtrip(tmp_path:
     assert modes == {"dual_supervised", "mono_fallback"}
     assert sum(p["n_supervised"] for p in pairs) == 3
 
-    # Vérifie build_dual_16bit_view_and_anatomy sans LesionCrop + schedule 3 paliers + LR multiplier
+    # Vérifie build_dual_16bit_view_and_anatomy sans LesionCrop + fond d'air strict à 0 + no_decay
     ph = _make_breast_phantom(200, 150)
     t6, anat, ohw, rhw = build_dual_16bit_view_and_anatomy(ph, "MLO", min_size=160, max_size=260, do_flip=False)
     assert t6.shape == (6, rhw[0], rhw[1])
     assert ohw == (200, 150)
+    t6_aug, _, _, _ = build_dual_16bit_view_and_anatomy(
+        ph, "MLO", min_size=160, max_size=260, do_flip=False,
+        photometric_prob=1.0, rng=np.random.default_rng(123),
+    )
+    # Le coin inférieur droit (air pur) reste strictement à 0.0 même si photo-aug est activée
+    assert float(t6_aug[:, -1, -1].abs().max().item()) == 0.0
+    assert _is_no_decay_param("ec_bridge.bridge_p4.zero_conv.weight") is False
+    assert _is_no_decay_param("ec_bridge.bridge_p4.zero_conv.bias") is True
+    assert _is_no_decay_param("ec_bridge.bridge_p4.log_tau_out") is True
     assert resolve_stage_for_epoch(0.5, (2.0, 4.0, 8.0)) == 1
     assert resolve_stage_for_epoch(2.0, (2.0, 4.0, 8.0)) == 2
     assert resolve_stage_for_epoch(6.0, (2.0, 4.0, 8.0)) == 3
