@@ -760,6 +760,42 @@ def _load_trainable_state_dict(model: SiameseECCrossSEDetector, sd: Dict[str, to
 # ==============================================================================
 # 5. BOUCLE D'ENTRAÎNEMENT CRASH-SAFE & CLI
 # ==============================================================================
+def _resolve_amp_dtype(requested: str = "bf16") -> torch.dtype:
+    """N'active bf16 que sur GPU Ampere+ (sm_80+) ; bascule proprement en fp16 sur Tesla T4 (sm_75)."""
+    req = str(requested or "bf16").lower()
+    if req == "bf16" and torch.cuda.is_available():
+        maj, _min = torch.cuda.get_device_capability(0)
+        if maj >= 8:
+            return torch.bfloat16
+        print(f"ℹ️ GPU sm_{maj}{_min} sans bf16 matériel natif — bascule automatique vers AMP fp16 + GradScaler.")
+        return torch.float16
+    return torch.bfloat16 if req == "bf16" and torch.cuda.is_available() else torch.float16
+
+
+class _NoOpEventStorage:
+    def __init__(self, start_iter: int = 0):
+        self.iter = int(start_iter)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def step(self) -> None:
+        self.iter += 1
+
+
+def _make_event_storage(start_iter: int = 0):
+    """Fournit un EventStorage Detectron2 actif (requis par RPN/CascadeROIHeads en train)."""
+    try:
+        from detectron2.utils.events import EventStorage
+
+        return EventStorage(int(start_iter))
+    except ImportError:
+        return _NoOpEventStorage(int(start_iter))
+
+
 def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     seed = int(cfg_dict.get("seed", 42))
     seed_everything(seed)
@@ -774,7 +810,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     total_epochs = int(math.ceil(sum(stage_epochs)))
     target_views_per_step = int(cfg_dict.get("target_supervised_views_per_step", 16))
     amp_enabled = bool(cfg_dict.get("amp_enabled", True)) and torch.cuda.is_available()
-    amp_dtype = torch.bfloat16 if str(cfg_dict.get("amp_dtype", "bf16")).lower() == "bf16" else torch.float16
+    amp_dtype = _resolve_amp_dtype(str(cfg_dict.get("amp_dtype", "bf16")))
     use_scaler = amp_enabled and amp_dtype == torch.float16
     eval_every_epochs = float(cfg_dict.get("eval_every_epochs", 0.5))
     ckpt_period = int(cfg_dict.get("checkpoint_period", 50))
@@ -928,126 +964,134 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         eval_every_steps = max(1, int(round(est_steps_per_ep * eval_every_epochs)))
         cur_stage = 0
 
-        for ep in range(start_epoch, total_epochs):
-            p_start = start_pair_idx if ep == start_epoch else 0
-            sampler = EpochResumableSampler(len(train_pairs), seed=seed, epoch=ep, start_index=p_start)
-            tr_ds = IpsilateralPairDataset16Bit(
-                train_pairs, search_dirs, is_train=True,
-                min_sizes=tuple(int(s) for s in cfg_dict.get("min_size_train", (640, 672, 704, 736, 768, 800))),
-                max_size=int(cfg_dict.get("max_size_train", 1333)),
-                flip_prob=0.5 if cfg_dict.get("use_horizontal_flip", True) else 0.0,
-                photometric_prob=float(cfg_dict.get("photometric_aug_prob", 0.0)),
-                skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
-                seed=seed + ep,
-            )
-            tr_loader = DataLoader(
-                tr_ds, batch_size=1, sampler=sampler, num_workers=num_workers,
-                collate_fn=pair_collate_fn, worker_init_fn=_worker_init_fn,
-            )
+        with _make_event_storage(global_opt_step) as _d2_storage:
+            for ep in range(start_epoch, total_epochs):
+                p_start = start_pair_idx if ep == start_epoch else 0
+                sampler = EpochResumableSampler(len(train_pairs), seed=seed, epoch=ep, start_index=p_start)
+                tr_ds = IpsilateralPairDataset16Bit(
+                    train_pairs, search_dirs, is_train=True,
+                    min_sizes=tuple(int(s) for s in cfg_dict.get("min_size_train", (640, 672, 704, 736, 768, 800))),
+                    max_size=int(cfg_dict.get("max_size_train", 1333)),
+                    flip_prob=0.5 if cfg_dict.get("use_horizontal_flip", True) else 0.0,
+                    photometric_prob=float(cfg_dict.get("photometric_aug_prob", 0.0)),
+                    skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
+                    seed=seed + ep,
+                )
+                tr_loader = DataLoader(
+                    tr_ds, batch_size=1, sampler=sampler, num_workers=num_workers,
+                    collate_fn=pair_collate_fn, worker_init_fn=_worker_init_fn,
+                )
 
-            optimizer.zero_grad(set_to_none=True)
-            acc_views = 0
-            running_loss = 0.0
-            pairs_seen = p_start
+                optimizer.zero_grad(set_to_none=True)
+                acc_views = 0
+                has_backward_in_step = False
+                running_loss = 0.0
+                pairs_seen = p_start
 
-            pbar = tqdm(tr_loader, desc=f"EC-CrossSE Ep {ep+1}/{total_epochs}", leave=True)
-            for batch in pbar:
-                ep_float = ep + (pairs_seen / max(1, len(train_pairs)))
-                tgt_stage = resolve_stage_for_epoch(ep_float, stage_epochs)
-                if tgt_stage != cur_stage:
-                    counts = model.configure_training_stage(init_mode, tgt_stage)
-                    cur_stage = tgt_stage
-                    print(f"🔓 Passage Palier {cur_stage}/3 @ ep={ep_float:.2f} | params entraînables={counts['trainable']:,}/{counts['total']:,}")
+                pbar = tqdm(tr_loader, desc=f"EC-CrossSE Ep {ep+1}/{total_epochs}", leave=True)
+                for batch in pbar:
+                    ep_float = ep + (pairs_seen / max(1, len(train_pairs)))
+                    tgt_stage = resolve_stage_for_epoch(ep_float, stage_epochs)
+                    if tgt_stage != cur_stage:
+                        counts = model.configure_training_stage(init_mode, tgt_stage)
+                        cur_stage = tgt_stage
+                        print(f"🔓 Passage Palier {cur_stage}/3 @ ep={ep_float:.2f} | params entraînables={counts['trainable']:,}/{counts['total']:,}")
 
-                model.train()
-                with torch.amp.autocast("cuda", enabled=amp_enabled, dtype=amp_dtype):
-                    loss_dict, n_sup = model.forward_pair(batch["view_a"], batch["view_b"], return_attention=False)
-                    loss_sum = sum(v for v in loss_dict.values())
-                    # Normalisation exacte par 16 vues supervisées -> poids rigoureusement identique paires doubles/simples
-                    loss_scaled = loss_sum / float(target_views_per_step)
+                    model.train()
+                    with torch.amp.autocast("cuda", enabled=amp_enabled, dtype=amp_dtype):
+                        loss_dict, n_sup = model.forward_pair(batch["view_a"], batch["view_b"], return_attention=False)
+                        loss_sum = sum(v for v in loss_dict.values())
+                        # Normalisation exacte par 16 vues supervisées -> poids rigoureusement identique paires doubles/simples
+                        loss_scaled = loss_sum / float(target_views_per_step)
 
-                if scaler is not None:
-                    scaler.scale(loss_scaled).backward()
-                else:
-                    loss_scaled.backward()
+                    if torch.is_tensor(loss_scaled) and loss_scaled.requires_grad:
+                        if scaler is not None:
+                            scaler.scale(loss_scaled).backward()
+                        else:
+                            loss_scaled.backward()
+                        has_backward_in_step = True
 
-                running_loss += float(loss_sum.detach().item())
-                acc_views += int(n_sup)
-                pairs_seen += 1
+                    running_loss += float(loss_sum.detach().item()) if torch.is_tensor(loss_sum) else float(loss_sum)
+                    acc_views += int(n_sup)
+                    pairs_seen += 1
 
-                if acc_views >= target_views_per_step or pairs_seen >= len(train_pairs):
-                    # Si dernier reliquat < target_views_per_step, renormalise exactement les gradients
-                    if acc_views > 0 and acc_views != target_views_per_step:
-                        scale_fix = float(target_views_per_step) / float(acc_views)
-                        for p in model.parameters():
-                            if p.grad is not None:
-                                p.grad.mul_(scale_fix)
+                    if acc_views >= target_views_per_step or pairs_seen >= len(train_pairs):
+                        if has_backward_in_step:
+                            # Si dernier reliquat < target_views_per_step, renormalise exactement les gradients
+                            if acc_views > 0 and acc_views != target_views_per_step:
+                                scale_fix = float(target_views_per_step) / float(acc_views)
+                                for p in model.parameters():
+                                    if p.grad is not None:
+                                        p.grad.mul_(scale_fix)
 
-                    mult = compute_step_lr_multiplier(global_opt_step, total_opt_steps, warmup_steps)
-                    for pg in optimizer.param_groups:
-                        pg["lr"] = float(pg["initial_lr"]) * mult
+                            mult = compute_step_lr_multiplier(global_opt_step, total_opt_steps, warmup_steps)
+                            for pg in optimizer.param_groups:
+                                pg["lr"] = float(pg["initial_lr"]) * mult
 
-                    if scaler is not None:
-                        scaler.unscale_(optimizer)
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg_dict.get("clip_grad_norm", 1.0)))
-                        scaler.step(optimizer)
-                        scaler.update()
-                    else:
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg_dict.get("clip_grad_norm", 1.0)))
-                        optimizer.step()
+                            if scaler is not None:
+                                scaler.unscale_(optimizer)
+                                torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg_dict.get("clip_grad_norm", 1.0)))
+                                scaler.step(optimizer)
+                                scaler.update()
+                            else:
+                                torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg_dict.get("clip_grad_norm", 1.0)))
+                                optimizer.step()
 
-                    optimizer.zero_grad(set_to_none=True)
-                    ema.update(model)
-                    global_opt_step += 1
+                            optimizer.zero_grad(set_to_none=True)
+                            ema.update(model)
 
-                    pbar.set_postfix({"st": cur_stage, "step": global_opt_step, "loss": f"{running_loss/max(acc_views,1):.3f}", "α4": f"{model.ec_bridge.bridge_p4.alpha.item():.2f}"})
-                    acc_views = 0
-                    running_loss = 0.0
+                        global_opt_step += 1
+                        _d2_storage.step()
 
-                    if global_opt_step % eval_every_steps == 0 or pairs_seen >= len(train_pairs):
-                        ep_tag = round(ep + pairs_seen / max(1, len(train_pairs)), 2)
-                        ema.apply_to(model)
-                        ev_val, _ = evaluate_model_on_pairs(model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
-                        ema.restore(model)
-                        cl = ev_val["clinical"]
-                        gates = model.ec_bridge.gate_summary()
-                        rec = {"epoch": ep_tag, "stage": cur_stage, "global_opt_step": global_opt_step, **cl, "gates": gates}
-                        val_history.append(rec)
-                        _atomic_write_json(rep_dir / "ec_cross_se_val_history.json", val_history)
-                        print(
-                            f"📊 [Val @ ep {ep_tag:.2f} | Palier {cur_stage}] FROC={100*cl['froc_mean']:.2f}% "
-                            f"| AP50={100*cl['ap50']:.2f}% | Select={100*cl['select_score']:.2f}% "
-                            f"| Can@1FP={100*cl['cancer_sens_1.0fp']:.1f}% | γ4={gates['gamma_p4']:.2f}"
-                        )
-                        if cl["select_score"] > best_score:
-                            best_score = float(cl["select_score"])
-                            best_state = {**cl, "epoch": ep_tag, "stage": cur_stage, "gates": gates}
+                        pbar.set_postfix({"st": cur_stage, "step": global_opt_step, "loss": f"{running_loss/max(acc_views,1):.3f}", "α4": f"{model.ec_bridge.bridge_p4.alpha.item():.2f}"})
+                        acc_views = 0
+                        has_backward_in_step = False
+                        running_loss = 0.0
+
+                        if global_opt_step % eval_every_steps == 0 or pairs_seen >= len(train_pairs):
+                            ep_tag = round(ep + pairs_seen / max(1, len(train_pairs)), 2)
                             ema.apply_to(model)
-                            _atomic_torch_save({"model": _extract_trainable_state_dict(model), "best_state": best_state}, out_dir / "model_best.pth")
+                            ev_val, _ = evaluate_model_on_pairs(model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
                             ema.restore(model)
-                            print(f"🏆 Nouveau meilleur model_best.pth sauvegardé (Select={100*best_score:.2f}%)")
-
-                        if early_stopper.step(cl["select_score"], ep_tag, cur_stage):
+                            cl = ev_val["clinical"]
+                            gates = model.ec_bridge.gate_summary()
+                            rec = {"epoch": ep_tag, "stage": cur_stage, "global_opt_step": global_opt_step, **cl, "gates": gates}
+                            val_history.append(rec)
+                            _atomic_write_json(rep_dir / "ec_cross_se_val_history.json", val_history)
                             print(
-                                f"⏹️ Early Stopping Stage-Aware déclenché @ ep {ep_tag:.2f} "
-                                f"({early_stopper.bad_evals}/{early_stopper.patience_evals} évals sans gain >= +{100*early_stopper.min_delta:.2f} pt "
-                                f"| best Select={100*best_score:.2f}%)"
+                                f"📊 [Val @ ep {ep_tag:.2f} | Palier {cur_stage}] FROC={100*cl['froc_mean']:.2f}% "
+                                f"| AP50={100*cl['ap50']:.2f}% | Select={100*cl['select_score']:.2f}% "
+                                f"| Can@1FP={100*cl['cancer_sens_1.0fp']:.1f}% | γ4={gates['gamma_p4']:.2f}"
                             )
-                            break
-                        elif early_stopper.enabled and cur_stage >= 3 and ep_tag >= early_stopper.min_epoch and early_stopper.bad_evals > 0:
-                            print(f"   ⏳ Patience Early Stopping : {early_stopper.bad_evals}/{early_stopper.patience_evals} évals sans gain significatif")
+                            if cl["select_score"] > best_score:
+                                best_score = float(cl["select_score"])
+                                best_state = {**cl, "epoch": ep_tag, "stage": cur_stage, "gates": gates}
+                                ema.apply_to(model)
+                                _atomic_torch_save({"model": _extract_trainable_state_dict(model), "best_state": best_state}, out_dir / "model_best.pth")
+                                ema.restore(model)
+                                print(f"🏆 Nouveau meilleur model_best.pth sauvegardé (Select={100*best_score:.2f}%)")
 
-                    if stop_flag["requested"]:
-                        _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
-                        print("🛑 SIGTERM reçu — checkpoint atomique sauvegardé proprement.")
-                        raise SystemExit(0)
+                            if early_stopper.step(cl["select_score"], ep_tag, cur_stage):
+                                print(
+                                    f"⏹️ Early Stopping Stage-Aware déclenché @ ep {ep_tag:.2f} "
+                                    f"({early_stopper.bad_evals}/{early_stopper.patience_evals} évals sans gain >= +{100*early_stopper.min_delta:.2f} pt "
+                                    f"| best Select={100*best_score:.2f}%)"
+                                )
+                                break
+                            elif early_stopper.enabled and cur_stage >= 3 and ep_tag >= early_stopper.min_epoch and early_stopper.bad_evals > 0:
+                                print(f"   ⏳ Patience Early Stopping : {early_stopper.bad_evals}/{early_stopper.patience_evals} évals sans gain significatif")
 
-                    if global_opt_step % ckpt_period == 0:
-                        _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
+                        if stop_flag["requested"]:
+                            _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
+                            print("🛑 SIGTERM reçu — checkpoint atomique sauvegardé proprement.")
+                            raise SystemExit(0)
 
-            if early_stopper.triggered:
-                break
-            _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep + 1, 0, cur_stage, status="training")
+                        if global_opt_step % ckpt_period == 0:
+                            _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
+
+                if early_stopper.triggered:
+                    break
+                _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep + 1, 0, cur_stage, status="training")
 
         ema.apply_to(model)
         _atomic_torch_save({"model": _extract_trainable_state_dict(model), "best_state": best_state}, out_dir / "model_final.pth")

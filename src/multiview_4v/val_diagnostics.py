@@ -732,7 +732,9 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     rep_dir = out_dir / "rapports"
     rep_dir.mkdir(parents=True, exist_ok=True)
     amp_enabled = bool(cfg_dict.get("amp_enabled", True)) and torch.cuda.is_available()
-    amp_dtype = torch.bfloat16 if str(cfg_dict.get("amp_dtype", "bf16")).lower() == "bf16" else torch.float16
+    from src.multiview_4v.train_ec_cross_se import _resolve_amp_dtype
+
+    amp_dtype = _resolve_amp_dtype(str(cfg_dict.get("amp_dtype", "bf16")))
 
     model, val_pairs, _, val_loader, _, search_dirs = _build_eval_model_and_loaders(cfg_dict)
 
@@ -893,7 +895,9 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     rep_dir = out_dir / "rapports"
     rep_dir.mkdir(parents=True, exist_ok=True)
     amp_enabled = bool(cfg_dict.get("amp_enabled", True)) and torch.cuda.is_available()
-    amp_dtype = torch.bfloat16 if str(cfg_dict.get("amp_dtype", "bf16")).lower() == "bf16" else torch.float16
+    from src.multiview_4v.train_ec_cross_se import _resolve_amp_dtype
+
+    amp_dtype = _resolve_amp_dtype(str(cfg_dict.get("amp_dtype", "bf16")))
 
     locked_p = rep_dir / "ec_cross_se_val_locked_config.json"
     if not locked_p.is_file():

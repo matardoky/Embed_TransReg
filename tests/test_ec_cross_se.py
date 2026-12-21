@@ -541,3 +541,24 @@ def test_stage_aware_early_stopper_and_checkpoint_roundtrip():
     assert es2.step(0.459, epoch=9.0, stage_idx=3) is False
     assert es2.step(0.458, epoch=9.5, stage_idx=3) is True
     assert es2.triggered is True and es2.stopped_epoch == 9.5
+
+
+def test_runtime_guards_backbone_event_storage_and_amp_dtype():
+    from src.multiview_4v.train_ec_cross_se import _make_event_storage, _resolve_amp_dtype
+    from src.multiview_4v.vitdet_v3_backbone import DINOv2MultiScaleFPN
+
+    # Sur CPU ou fp16 explicite, doit retourner float16
+    assert _resolve_amp_dtype("fp16") == torch.float16
+    if not torch.cuda.is_available():
+        assert _resolve_amp_dtype("bf16") == torch.float16
+
+    # Context manager EventStorage (ou fallback) fonctionne et incrémente iter
+    with _make_event_storage(5) as st:
+        st.step()
+
+    # DINOv2MultiScaleFPN hérite bien de detectron2.modeling.Backbone (si installé) ou nn.Module
+    try:
+        from detectron2.modeling import Backbone as D2Backbone
+        assert issubclass(DINOv2MultiScaleFPN, D2Backbone)
+    except ImportError:
+        assert issubclass(DINOv2MultiScaleFPN, torch.nn.Module)

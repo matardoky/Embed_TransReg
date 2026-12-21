@@ -430,7 +430,13 @@ class DINOv2TimmMultiLevel(nn.Module):
         return grids_14, (h_in, w_in, hp, wp, p)
 
 
-class DINOv2MultiScaleFPN(nn.Module):
+try:
+    from detectron2.modeling import Backbone as _Detectron2Backbone
+except ImportError:
+    _Detectron2Backbone = nn.Module
+
+
+class DINOv2MultiScaleFPN(_Detectron2Backbone):
     """Pyramide v3 Unpack-then-Align (`p2..p6`) compatible Detectron2 Backbone & PyTorch pur."""
 
     def __init__(self, vit_net: DINOv2TimmMultiLevel, out_channels: int = 256, use_spm: bool = True):
