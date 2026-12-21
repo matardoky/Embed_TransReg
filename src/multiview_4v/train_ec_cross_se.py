@@ -423,17 +423,21 @@ def _block_index_from_name(name: str) -> Optional[int]:
 
 
 def build_ec_cross_se_optimizer(model: SiameseECCrossSEDetector, cfg_dict: Dict[str, Any]) -> torch.optim.AdamW:
-    """Construit AdamW avec LR dédiés (`ec_bridge`, `head`, `backbone` LoRA + LLRD) et `no_decay` complet."""
+    """Construit AdamW avec LR dédiés (`ec_bridge`, `bridge_scalars` ×10, `head`, `backbone` LoRA + LLRD) et `no_decay` complet."""
     lr_bridge = float(cfg_dict.get("lr_bridge", 3.0e-4))
+    lr_bridge_scalars = float(cfg_dict.get("lr_bridge_scalars", lr_bridge * 10.0))
     lr_head = float(cfg_dict.get("lr_head", 1.5e-4))
     lr_bb = float(cfg_dict.get("lr_backbone", 1.0e-4))
     llrd = float(cfg_dict.get("layer_decay", 0.90))
     wd = float(cfg_dict.get("weight_decay", 0.05))
     depth = int(getattr(model.base_detector.backbone.vit_net, "depth", 24))
+    scalar_tokens = ("raw_gamma", "log_sigma_d", "log_sigma_r", "log_tau")
 
     groups: Dict[Tuple[str, float, float], List[nn.Parameter]] = {}
     for name, p in model.named_parameters():
-        if name.startswith("ec_bridge."):
+        if name.startswith("ec_bridge.") and any(tok in name for tok in scalar_tokens):
+            lr_g, role = lr_bridge_scalars, "bridge_scalars"
+        elif name.startswith("ec_bridge."):
             lr_g, role = lr_bridge, "bridge"
         elif "backbone.vit_net.model.blocks." in name:
             bidx = _block_index_from_name(name)
@@ -443,7 +447,7 @@ def build_ec_cross_se_optimizer(model: SiameseECCrossSEDetector, cfg_dict: Dict[
             lr_g, role = lr_bb, "backbone"
         else:
             lr_g, role = lr_head, "head"
-        wd_g = 0.0 if _is_no_decay_param(name) else wd
+        wd_g = 0.0 if (_is_no_decay_param(name) or role == "bridge_scalars") else wd
         groups.setdefault((role, round(lr_g, 10), wd_g), []).append(p)
 
     param_groups = [
@@ -451,6 +455,19 @@ def build_ec_cross_se_optimizer(model: SiameseECCrossSEDetector, cfg_dict: Dict[
         for (role, lr_g, wd_g), ps in groups.items()
     ]
     return torch.optim.AdamW(param_groups, betas=(0.9, 0.999), eps=1e-8)
+
+
+def _compute_epoch_eval_milestones(n_pairs: int, eval_every_epochs: float) -> List[int]:
+    """Calcule les jalons exacts d'évaluation Val dans une époque (zéro doublon `ep 1.00 + 1.04`)."""
+    n_pairs = max(1, int(n_pairs))
+    ev = float(eval_every_epochs)
+    if ev <= 1.0:
+        k = max(1, int(round(1.0 / max(1e-6, ev))))
+        pts = sorted({max(1, min(n_pairs, int(round(n_pairs * i / k)))) for i in range(1, k + 1)})
+        if pts[-1] != n_pairs:
+            pts.append(n_pairs)
+        return pts
+    return [n_pairs]
 
 
 def resolve_stage_for_epoch(epoch_float: float, stage_epochs: Sequence[float]) -> int:
@@ -875,6 +892,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         use_out_of_band_contrast=bool(cfg_dict.get("use_out_of_band_contrast", True)),
         use_grad_checkpoint=bool(cfg_dict.get("use_grad_checkpoint", True)),
         max_kv_tokens=int(cfg_dict.get("max_kv_tokens", 2048)),
+        bridge_dropout=float(cfg_dict.get("bridge_dropout", 0.10)),
     ).to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
 
     optimizer = build_ec_cross_se_optimizer(model, cfg_dict)
@@ -979,7 +997,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         _prune_old_checkpoints(out_dir, keep_ckpts, protected=(name,))
 
     if run_mode != "eval_only" and not train_done:
-        eval_every_steps = max(1, int(round(est_steps_per_ep * eval_every_epochs)))
+        eval_milestones_base = _compute_epoch_eval_milestones(len(train_pairs), eval_every_epochs)
         cur_stage = 0
         loss_window: deque = deque(maxlen=20)
 
@@ -1009,6 +1027,14 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                 ep_train_time = 0.0
                 ep_pairs_processed = 0
                 t_step_start = time.perf_counter()
+                if eval_every_epochs <= 1.0:
+                    eval_milestones = eval_milestones_base
+                else:
+                    every_n = max(1, int(round(eval_every_epochs)))
+                    eval_milestones = [len(train_pairs)] if ((ep + 1) % every_n == 0 or (ep + 1) == total_epochs) else []
+                next_eval_idx = 0
+                while next_eval_idx < len(eval_milestones) and eval_milestones[next_eval_idx] <= p_start:
+                    next_eval_idx += 1
 
                 print(
                     f"🚀 Début Époque {ep+1}/{total_epochs} (pair {p_start}/{len(train_pairs)} | log tous les {log_every_steps} steps)",
@@ -1098,7 +1124,9 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                         has_backward_in_step = False
                         running_loss = 0.0
 
-                        if global_opt_step % eval_every_steps == 0 or pairs_seen >= len(train_pairs):
+                        if next_eval_idx < len(eval_milestones) and pairs_seen >= eval_milestones[next_eval_idx]:
+                            while next_eval_idx < len(eval_milestones) and pairs_seen >= eval_milestones[next_eval_idx]:
+                                next_eval_idx += 1
                             ep_tag = round(ep + pairs_seen / max(1, len(train_pairs)), 2)
                             ema.apply_to(model)
                             ev_val, _ = evaluate_model_on_pairs(
@@ -1114,7 +1142,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             print(
                                 f"📊 [Val @ ep {ep_tag:.2f} | Phase {cur_stage}/2] FROC={100*cl['froc_mean']:.2f}% "
                                 f"| AP50={100*cl['ap50']:.2f}% | Select={100*cl['select_score']:.2f}% "
-                                f"| Can@1FP={100*cl['cancer_sens_1.0fp']:.1f}% | γ4={gates['gamma_p4']:.2f}",
+                                f"| Can@1FP={100*cl['cancer_sens_1.0fp']:.1f}% | γ4={gates['gamma_p4']:.3f} | w4={gates['w_norm_p4']:.3f}",
                                 flush=True,
                             )
                             if cl["select_score"] > best_score:

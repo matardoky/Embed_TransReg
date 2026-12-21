@@ -327,6 +327,7 @@ class EpipolarContrastiveCrossSE(nn.Module):
         use_out_of_band_contrast: bool = True,
         use_grad_checkpoint: bool = True,
         max_kv_tokens: int = 2048,
+        bridge_dropout: float = 0.10,
     ):
         super().__init__()
         assert channels == num_heads * head_dim, f"Expected channels={num_heads * head_dim}, got {channels}"
@@ -352,7 +353,7 @@ class EpipolarContrastiveCrossSE(nn.Module):
         self.log_tau = nn.Parameter(torch.full((num_heads,), math.log(10.0), dtype=torch.float32))
         self.log_tau_out = nn.Parameter(torch.full((num_heads,), math.log(4.0), dtype=torch.float32))
 
-        # gamma_l dans [0, 1.2], initialisé à 0.70 (forcé à 0 en ablation PMVNet-style)
+        # gamma_l dans (0, 1) via sigmoid, initialisé à 0.70 (forcé à 0 en ablation PMVNet-style)
         gamma_init_c = max(0.01, min(0.99, float(gamma_init)))
         self.raw_gamma = nn.Parameter(torch.tensor(math.log(gamma_init_c / (1.0 - gamma_init_c)), dtype=torch.float32))
 
@@ -364,23 +365,19 @@ class EpipolarContrastiveCrossSE(nn.Module):
         nn.init.normal_(self.se_fc2.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.se_fc2.bias)
 
-        # Fusion spatiale bidirectionnelle : [g * v_contrast || g * f_t || S_in, S_out, ΔS_epi]
-        gn_groups = 32 if channels % 32 == 0 else 16
-        in_fuse_ch = channels * 2 + 3 * num_heads
-        self.fusion = nn.Sequential(
-            nn.Conv2d(in_fuse_ch, channels, kernel_size=1, bias=False),
-            nn.GroupNorm(gn_groups, channels),
-            nn.GELU(),
-            nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False),
-            nn.GroupNorm(gn_groups, channels),
-            nn.GELU(),
-        )
+        # Fusion spatiale 100 % cross-view (zéro raccourci mono-vue f_t) :
+        # LayerNorm appliquée UNIQUEMENT sur les tokens parenchyme AVANT scatter (zéro pollution par l'air).
+        in_fuse_ch = channels + 3 * num_heads
+        self.tok_norm = nn.LayerNorm(in_fuse_ch)
+        self.fuse_conv1 = nn.Conv2d(in_fuse_ch, channels, kernel_size=1, bias=False)
+        self.fuse_drop = nn.Dropout(float(bridge_dropout))
+        self.fuse_conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
 
-        # Standard ControlNet : ZeroConv (W=0, b=0) + alpha_init = 1.0 (zéro double amortissement)
+        # Standard ControlNet : ZeroConv (W=0, b=0) + alpha buffer fixe à 1.0 (zéro redondance avec W)
         self.zero_conv = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
         nn.init.zeros_(self.zero_conv.weight)
         nn.init.zeros_(self.zero_conv.bias)
-        self.alpha = nn.Parameter(torch.tensor(float(alpha_init), dtype=torch.float32))
+        self.register_buffer("alpha", torch.tensor(float(alpha_init), dtype=torch.float32))
 
     def effective_gamma(self) -> torch.Tensor:
         if not self.use_out_of_band_contrast:
@@ -424,7 +421,8 @@ class EpipolarContrastiveCrossSE(nn.Module):
         # In-band softmax
         w_in = F.softmax(tau * cos_sim - d_geo, dim=-1)  # (H, N, M)
         s_in = (w_in * cos_sim).sum(dim=-1).transpose(0, 1)  # (N, H)
-        v_in = torch.bmm(w_in, v_h).permute(1, 0, 2).reshape(n_q, self.channels)  # (N, C)
+        v_in_h = torch.bmm(w_in, v_h)  # (H, N, Dh)
+        v_in = v_in_h.permute(1, 0, 2).reshape(n_q, self.channels)  # (N, C)
 
         gamma = self.effective_gamma()
         if self.use_out_of_band_contrast:
@@ -440,19 +438,26 @@ class EpipolarContrastiveCrossSE(nn.Module):
             out_logits = (tau_out * cos_sim).masked_fill(~out_valid, -1e4)
             w_out = F.softmax(out_logits, dim=-1)  # (H, N, M)
             s_out = (w_out * cos_sim).sum(dim=-1).transpose(0, 1)  # (N, H)
-            v_out = torch.bmm(w_out, v_h).permute(1, 0, 2).reshape(n_q, self.channels)  # (N, C)
+            v_out_h = torch.bmm(w_out, v_h)  # (H, N, Dh)
+            v_out = v_out_h.permute(1, 0, 2).reshape(n_q, self.channels)  # (N, C)
         else:
             s_out = torch.zeros_like(s_in)
+            v_out_h = torch.zeros_like(v_in_h)
             v_out = torch.zeros_like(v_in)
 
+        # Contraste scalaire pur (s_in - s_out = 0 exactement sur fond dense uniforme)
+        # et contraste feature pondéré par gamma (v_in - gamma * v_out).
         delta_s = s_in - s_out  # (N, H)
         v_contrast = v_in - gamma * v_out  # (N, C)
 
-        # Hadamard Cross-SE sur vecteurs L2-normalisés (sans LayerNorm)
-        q_flat = q_hat.permute(1, 0, 2).reshape(n_q, self.channels)
-        v_in_hat = v_in / (torch.norm(v_in, dim=-1, keepdim=True) + 1e-4)
-        v_out_hat = v_out / (torch.norm(v_out, dim=-1, keepdim=True) + 1e-4) if self.use_out_of_band_contrast else v_out
-        c_diff = q_flat * (v_in_hat - gamma * v_out_hat)
+        # Hadamard Cross-SE normalisé PAR TÊTE et rescalé par sqrt(Dh) -> amplitude O(1) cohérente avec delta_s
+        v_in_hat_h = v_in_h / (torch.norm(v_in_h, dim=-1, keepdim=True) + 1e-4)
+        v_out_hat_h = (
+            v_out_h / (torch.norm(v_out_h, dim=-1, keepdim=True) + 1e-4)
+            if self.use_out_of_band_contrast
+            else v_out_h
+        )
+        c_diff = (q_hat * (v_in_hat_h - gamma * v_out_hat_h) * math.sqrt(float(dh))).permute(1, 0, 2).reshape(n_q, self.channels)
 
         se_dt = self.se_fc1.weight.dtype
         se_in = torch.cat([c_diff, delta_s], dim=-1).to(se_dt)
@@ -516,17 +521,18 @@ class EpipolarContrastiveCrossSE(nn.Module):
                 q_tok, k_tok, v_tok, d_q, r_q, d_k, r_k
             )
 
-        # Scatter sur la grille spatiale cible : [g * v_contrast || g * f_t || S_in, S_out, ΔS_epi]
-        q_mod = gate * q_tok.float()
+        # Scatter sur la grille spatiale cible : 100 % cross-view [g * v_contrast || S_in, S_out, ΔS_epi]
+        # LayerNorm appliquée uniquement sur les tokens parenchyme (zéro pollution par les zéros de l'air).
         v_mod = gate * v_contrast
-        tok_cat = torch.cat([v_mod, q_mod, s_in, s_out, delta_s], dim=-1)  # (N, 2C + 3H)
+        tok_cat = self.tok_norm(torch.cat([v_mod, s_in, s_out, delta_s], dim=-1).to(dtype=self.tok_norm.weight.dtype)).float()  # (N, C + 3H)
 
         grid_cat = torch.zeros((1, tok_cat.shape[1], ht, wt), device=device, dtype=torch.float32)
         grid_cat[0, :, qy, qx] = tok_cat.transpose(0, 1)
 
-        h_feat = self.fusion(grid_cat.to(dtype=dtype))
         mask_f = q_mask.to(dtype=dtype)[None, None]
-        delta = (self.alpha.to(dtype=dtype) * self.zero_conv(h_feat)) * mask_f
+        h1 = self.fuse_drop(F.gelu(self.fuse_conv1(grid_cat.to(dtype=dtype)))) * mask_f
+        h2 = F.gelu(self.fuse_conv2(h1)) * mask_f
+        delta = (self.alpha.to(dtype=dtype) * self.zero_conv(h2)) * mask_f
         f_out = f_t + delta
 
         attn_info = None
@@ -564,6 +570,7 @@ class ECCrossSEFPNBridge(nn.Module):
         use_out_of_band_contrast: bool = True,
         use_grad_checkpoint: bool = True,
         max_kv_tokens: int = 2048,
+        bridge_dropout: float = 0.10,
     ):
         super().__init__()
         self.bridge_p4 = EpipolarContrastiveCrossSE(
@@ -572,6 +579,7 @@ class ECCrossSEFPNBridge(nn.Module):
             use_out_of_band_contrast=use_out_of_band_contrast,
             use_grad_checkpoint=use_grad_checkpoint,
             max_kv_tokens=max_kv_tokens,
+            bridge_dropout=bridge_dropout,
         )
         self.bridge_p5 = EpipolarContrastiveCrossSE(
             channels=channels, num_heads=num_heads, head_dim=head_dim,
@@ -579,11 +587,14 @@ class ECCrossSEFPNBridge(nn.Module):
             use_out_of_band_contrast=use_out_of_band_contrast,
             use_grad_checkpoint=use_grad_checkpoint,
             max_kv_tokens=max_kv_tokens,
+            bridge_dropout=bridge_dropout,
         )
+        # Init normale légère (std=0.02) : delta_p4 est déjà 0 à step 0 via bridge_p4.zero_conv
+        # -> évite le blocage double-zéro (0 × 0) sur p4 -> p3 tout en préservant l'identité exacte.
         self.p4_to_p3 = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
-        nn.init.zeros_(self.p4_to_p3.weight)
+        nn.init.normal_(self.p4_to_p3.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.p4_to_p3.bias)
-        self.alpha_p3 = nn.Parameter(torch.tensor(float(alpha_init), dtype=torch.float32))
+        self.register_buffer("alpha_p3", torch.tensor(float(alpha_init), dtype=torch.float32))
         self.eval_alpha_scale: float = 1.0
 
     def gate_summary(self) -> Dict[str, Any]:
@@ -666,6 +677,7 @@ class SiameseECCrossSEDetector(nn.Module):
         use_out_of_band_contrast: bool = True,
         use_grad_checkpoint: bool = True,
         max_kv_tokens: int = 2048,
+        bridge_dropout: float = 0.10,
     ):
         super().__init__()
         self.base_detector = base_detector
@@ -678,6 +690,7 @@ class SiameseECCrossSEDetector(nn.Module):
             use_out_of_band_contrast=use_out_of_band_contrast,
             use_grad_checkpoint=use_grad_checkpoint,
             max_kv_tokens=max_kv_tokens,
+            bridge_dropout=bridge_dropout,
         )
         self.current_stage_idx = 1
 

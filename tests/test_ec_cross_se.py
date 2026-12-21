@@ -581,3 +581,52 @@ def test_periodic_logger_helpers_and_no_tqdm():
     for py_p in sorted(root.glob("*.py")):
         src = py_p.read_text(encoding="utf-8")
         assert "warm_08f" not in src, f"warm_08f ne doit plus apparaître dans {py_p.name}"
+
+
+def test_ec_cross_se_v2_fixes_gradients_and_eval_milestones():
+    from src.multiview_4v.train_ec_cross_se import _compute_epoch_eval_milestones
+
+    # 1. Jalons Val sans doublon (ex. 2044 paires @ 0.5 ép. -> exactement [1022, 2044])
+    assert _compute_epoch_eval_milestones(2044, 0.5) == [1022, 2044]
+    assert _compute_epoch_eval_milestones(2044, 1.0) == [2044]
+    assert _compute_epoch_eval_milestones(10, 0.5) == [5, 10]
+
+    # 2. p4_to_p3 non nul (pas de blocage 0x0), mais identité exacte préservée via zero_conv
+    ph = _make_breast_phantom(160, 128)
+    anat = compute_anatomical_pnl_maps(ph, "CC")
+    torch.manual_seed(0)
+    br = ECCrossSEFPNBridge(channels=256, num_heads=4, head_dim=64, gamma_init=0.70, alpha_init=1.0, bridge_dropout=0.10)
+    assert br.p4_to_p3.weight.detach().norm().item() > 0.0
+    assert br.bridge_p4.zero_conv.weight.detach().abs().sum().item() == 0.0
+    # alpha est un buffer fixe (non trainable)
+    assert "bridge_p4.alpha" not in dict(br.named_parameters())
+    assert "alpha_p3" not in dict(br.named_parameters())
+    # Pure cross-view fusion (pas de copie de f_t dans tok_norm)
+    assert br.bridge_p4.tok_norm.normalized_shape == (256 + 3 * 4,)
+
+    ft = {"p3": torch.randn(1, 256, 20, 16), "p4": torch.randn(1, 256, 10, 8), "p5": torch.randn(1, 256, 5, 4), "p6": torch.randn(1, 256, 3, 2)}
+    fc = {k: torch.randn_like(v) for k, v in ft.items()}
+    tgt = {k: torch.randn_like(v) for k, v in ft.items()}
+    out0, _ = br.forward_single_direction(ft, fc, anat, anat)
+    for k in ("p3", "p4", "p5"):
+        assert torch.allclose(out0[k], ft[k], atol=1e-7)
+
+    # 3. Flux de gradients sain sur raw_gamma avec lr_bridge_scalars = 3e-3
+    scalar_toks = ("raw_gamma", "log_sigma_d", "log_sigma_r", "log_tau")
+    p_sc = [p for n, p in br.named_parameters() if any(t in n for t in scalar_toks)]
+    p_rest = [p for n, p in br.named_parameters() if not any(t in n for t in scalar_toks)]
+    opt = torch.optim.AdamW([
+        {"params": p_rest, "lr": 3e-4, "weight_decay": 0.0},
+        {"params": p_sc, "lr": 3e-3, "weight_decay": 0.0},
+    ])
+    g4_init = float(br.bridge_p4.effective_gamma().item())
+    for _ in range(20):
+        opt.zero_grad()
+        out, _ = br.forward_single_direction(ft, fc, anat, anat)
+        loss = sum((out[k] - tgt[k]).pow(2).mean() for k in ("p3", "p4", "p5"))
+        loss.backward()
+        opt.step()
+    g4_after = float(br.bridge_p4.effective_gamma().item())
+    assert abs(g4_after - g4_init) > 0.0005, f"gamma_p4 devrait bouger significativement : {g4_init:.4f} -> {g4_after:.4f}"
+    assert br.bridge_p4.raw_gamma.grad is not None and torch.isfinite(br.bridge_p4.raw_gamma.grad).all()
+    assert br.p4_to_p3.weight.grad is not None and br.p4_to_p3.weight.grad.norm().item() > 0.0
