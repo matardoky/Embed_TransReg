@@ -325,11 +325,10 @@ class DINOv2TimmMultiLevel(nn.Module):
         )
 
     def set_progressive_freeze_stage(self, min_lora_block: Optional[int]) -> None:
-        """Contrôle le dégel progressif LoRA en 3 paliers sans jamais dégeler pos_embed ni les poids de base.
+        """Contrôle le dégel LP-FT en 2 phases (miroir exact de `08f v3`) sans dégeler pos_embed ni les poids de base.
 
-        - min_lora_block = None : Palier 1 (LP) -> 100 % de DINOv2 sous torch.no_grad() (grad_from = depth)
-        - min_lora_block = 16   : Palier 2      -> LoRA blocs 16..23 actifs, blocs 0..15 sous torch.no_grad()
-        - min_lora_block = 5    : Palier 3      -> LoRA blocs 5..23 actifs, blocs 0..4 sous torch.no_grad()
+        - min_lora_block = None : Phase 1 (LP) -> 100 % de DINOv2 sous torch.no_grad() (grad_from = depth)
+        - min_lora_block = 5    : Phase 2 (FT) -> LoRA attn 5..23 + MLP 16..23 actifs, blocs 0..4 sous torch.no_grad()
         """
         if min_lora_block is None:
             self.lp_frozen = True
@@ -669,18 +668,9 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
 
 
 def build_08f_v3_base_detector(params_cfg: Dict[str, Any]) -> Tuple[nn.Module, Any]:
-    """Instancie le détecteur `08f v3` complet (et charge optionnellement un checkpoint `warm_08f_v3`)."""
+    """Instancie le détecteur `08f v3` complet initialisé depuis `DINOv2 NB 04`."""
     from detectron2.modeling import build_model
 
     cfg = build_vitdet_v3_cfg(params_cfg)
     model = build_model(cfg)
-    warm_ckpt = str(params_cfg.get("warm_08f_v3_ckpt") or "").strip()
-    if warm_ckpt and os.path.isfile(warm_ckpt):
-        ck = torch.load(warm_ckpt, map_location="cpu", weights_only=False)
-        sd = ck["model"] if (isinstance(ck, dict) and "model" in ck) else ck
-        res = model.load_state_dict(sd, strict=False)
-        print(
-            f"♻️ Warm-start détecteur 08f v3 chargé : {warm_ckpt} "
-            f"(missing={len(res.missing_keys)}, unexpected={len(res.unexpected_keys)})"
-        )
     return model, cfg

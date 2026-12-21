@@ -597,7 +597,7 @@ def build_architect_verdict(causal: Dict[str, Any], gates: Dict[str, Any]) -> Di
 
     if max(wn4, wn5) < 0.05 or res_p4 < 0.02:
         status = "ITERATE_ARCHITECTURE"
-        notes.append(f"⚠️ Pont encore très timide (w_norm={max(wn4, wn5):.3f}, ||ΔF||/||F_T||={100*res_p4:.1f}%) -> envisagez LR_BRIDGE=6e-4 ou Palier 1 plus long.")
+        notes.append(f"⚠️ Pont encore très timide (w_norm={max(wn4, wn5):.3f}, ||ΔF||/||F_T||={100*res_p4:.1f}%) -> envisagez LR_BRIDGE=6e-4 ou Phase 1 (LP) plus longue.")
     elif d_sel_shuf <= 0.001:
         status = "WARN_CHECK_BEFORE_TEST"
         notes.append(f"⚠️ Bridge ON ({100*on['select_score']:.2f}%) ≈ Shuffled ({100*shuf['select_score']:.2f}%) : vérifiez si la géométrie PNL (Étape 3.5) est exploitée ou resserrez σ_d/σ_r.")
@@ -983,7 +983,7 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         "schema": "ec_cross_se_test_summary_v2",
         "exp_tag": cfg_dict.get("exp_tag", out_dir.name),
         "dataset_variant": cfg_dict.get("dataset_variant", "1class_focal"),
-        "init_mode": cfg_dict.get("init_mode", "from_nb04_14ep"),
+        "stage_epochs": cfg_dict.get("stage_epochs", [2.0, 12.0]),
         "use_out_of_band_contrast": bool(cfg_dict.get("use_out_of_band_contrast", True)),
         "eval_ckpt": eval_ckpt.name,
         "locked_alpha_scale": float(locked_cfg.get("locked_alpha_scale", 1.0)),

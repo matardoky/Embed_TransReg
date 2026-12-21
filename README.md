@@ -20,7 +20,7 @@ Image MLO (800×1333, intacte) ──┘                                        
 
 ## Documentation Technique
 
-* **[Guide Technique de Lancement des Notebooks](docs/GUIDE_LANCEMENT_NOTEBOOKS.md)** : tous les modes de lancement (`NB 04`, `NB 05`, `NB 06`), les 7 scénarios Colab (`smoke-test`, `warm_08f_v3`, `from_nb04_14ep`, ablation, reprise crash-safe, `eval_only` 1-clic, `Test Vierge` verrouillé CLAIM), options CLI `--mode`, lecture du diagnostic causal et dépannage.
+* **[Guide Technique de Lancement des Notebooks](docs/GUIDE_LANCEMENT_NOTEBOOKS.md)** : tous les modes de lancement (`NB 04`, `NB 05`, `NB 06`), les 6 scénarios Colab (`smoke-test`, `LP-FT 2+12` depuis `DINOv2 NB 04`, ablation, reprise crash-safe, `eval_only` 1-clic, `Test Vierge` verrouillé CLAIM), options CLI `--mode`, lecture du diagnostic causal et dépannage.
 
 ## Structure du Dépôt
 

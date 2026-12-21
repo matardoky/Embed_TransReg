@@ -679,57 +679,36 @@ class SiameseECCrossSEDetector(nn.Module):
             use_grad_checkpoint=use_grad_checkpoint,
             max_kv_tokens=max_kv_tokens,
         )
-        self.current_init_mode = "from_nb04_14ep"
         self.current_stage_idx = 1
 
     @property
     def device(self) -> torch.device:
         return next(self.ec_bridge.parameters()).device
 
-    def configure_training_stage(self, init_mode: str, stage_idx: int) -> Dict[str, int]:
-        """Configure les gels/dégels en 3 paliers (0..1 -> 1, 2, 3)."""
-        assert init_mode in ("from_nb04_14ep", "warm_08f_v3"), f"init_mode invalide : {init_mode}"
-        assert stage_idx in (1, 2, 3), f"stage_idx invalide : {stage_idx}"
-        self.current_init_mode = init_mode
+    def configure_training_stage(self, stage_idx: int) -> Dict[str, int]:
+        """Configure le protocole LP-FT en 2 phases (miroir exact de `08f v3`).
+
+        - Phase 1 (`stage_idx=1`, LP) : DINOv2 100 % gelé ; `SPM + FPN + EC-CrossSE + RPN + Cascade` actifs.
+        - Phase 2 (`stage_idx=2`, FT) : idem + LoRA `attn` `5..23` et LoRA `mlp` `16..23` actifs.
+        """
+        assert stage_idx in (1, 2), f"stage_idx invalide : {stage_idx} (attendu 1=LP ou 2=FT)"
         self.current_stage_idx = stage_idx
 
         bb = self.base_detector.backbone
         for p in self.ec_bridge.parameters():
             p.requires_grad = True
 
-        if init_mode == "from_nb04_14ep":
-            # Stage 1 (LP): DINOv2 gelé, SPM+FPN+EC-CrossSE+RPN+Cascade actifs
-            # Stage 2: + LoRA 16..23
-            # Stage 3: + LoRA 5..23
-            stage_map = {1: None, 2: 16, 3: 5}
-            for mod in (bb.spm, bb.lat2, bb.lat3, bb.lat4, bb.lat5_pre, bb.lat5_down, bb.ref2, bb.ref3, bb.ref4, bb.ref5, bb.vit_net.level_norms):
-                if mod is not None:
-                    for p in mod.parameters():
-                        p.requires_grad = True
-            for gn in ("td_gate2", "td_gate3", "td_gate4"):
-                if hasattr(bb, gn):
-                    getattr(bb, gn).requires_grad = True
-            for mod in (self.base_detector.proposal_generator, self.base_detector.roi_heads):
+        for mod in (bb.spm, bb.lat2, bb.lat3, bb.lat4, bb.lat5_pre, bb.lat5_down, bb.ref2, bb.ref3, bb.ref4, bb.ref5, bb.vit_net.level_norms):
+            if mod is not None:
                 for p in mod.parameters():
                     p.requires_grad = True
-            bb.set_progressive_freeze_stage(stage_map[stage_idx])
-        else:
-            # warm_08f_v3: Stage 1 = EC-CrossSE seul (détecteur figé mais traversé par les gradients)
-            if stage_idx == 1:
-                for p in self.base_detector.parameters():
-                    p.requires_grad = False
-                bb.set_progressive_freeze_stage(None)
-            elif stage_idx == 2:
-                for p in self.base_detector.parameters():
-                    p.requires_grad = False
-                for mod in (self.base_detector.proposal_generator, self.base_detector.roi_heads):
-                    for p in mod.parameters():
-                        p.requires_grad = True
-                bb.set_progressive_freeze_stage(16)
-            else:
-                for p in self.base_detector.parameters():
-                    p.requires_grad = True
-                bb.set_progressive_freeze_stage(5)
+        for gn in ("td_gate2", "td_gate3", "td_gate4"):
+            if hasattr(bb, gn):
+                getattr(bb, gn).requires_grad = True
+        for mod in (self.base_detector.proposal_generator, self.base_detector.roi_heads):
+            for p in mod.parameters():
+                p.requires_grad = True
+        bb.set_progressive_freeze_stage(None if stage_idx == 1 else 5)
 
         n_train = sum(p.numel() for p in self.parameters() if p.requires_grad)
         n_total = sum(p.numel() for p in self.parameters())

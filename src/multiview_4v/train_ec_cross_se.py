@@ -3,7 +3,7 @@
 Fonctionnalités clés :
 - Dataset de paires ipsilatérales `IpsilateralPairDataset16Bit` (dual 16-bit 6 ch, **zéro `LesionCrop`**,
   `ResizeShortestEdge` standard `(640..800)x1333` Train / `800x1333` Test, `FlipH` synchro avec cartes PNL).
-- Dégel progressif LoRA en 3 paliers (`from_nb04_14ep` : `2 + 4 + 8 = 14` ép. ; `warm_08f_v3` : `1.5 + 2.0 + 2.5 = 6` ép.).
+- Protocole LP-FT en 2 phases (miroir exact de `08f v3`) : `2` ép. `LP` (`DINOv2 NB 04` gelé) → `12` ép. `FT` (`LoRA attn 5..23 + MLP 16..23`, eval toutes les `0.5` ép.).
 - **Accumulation exacte au nombre de vues supervisées (`target_supervised_views_per_step = 16`)** :
   perte de chaque vue supervisée divisée par `16.0` (poids rigoureusement égal entre paires doubles et simples).
 - Optimiseur `AdamW` avec groupes `ec_bridge` (`lr_bridge = 3e-4`), `head` (`1.5e-4`), `backbone` LoRA + LLRD (`0.90`),
@@ -424,10 +424,9 @@ def _block_index_from_name(name: str) -> Optional[int]:
 
 def build_ec_cross_se_optimizer(model: SiameseECCrossSEDetector, cfg_dict: Dict[str, Any]) -> torch.optim.AdamW:
     """Construit AdamW avec LR dédiés (`ec_bridge`, `head`, `backbone` LoRA + LLRD) et `no_decay` complet."""
-    init_mode = str(cfg_dict.get("init_mode", "from_nb04_14ep"))
     lr_bridge = float(cfg_dict.get("lr_bridge", 3.0e-4))
-    lr_head = float(cfg_dict.get("lr_head", 1.5e-4 if init_mode == "from_nb04_14ep" else 3.0e-5))
-    lr_bb = float(cfg_dict.get("lr_backbone", 1.0e-4 if init_mode == "from_nb04_14ep" else 2.5e-5))
+    lr_head = float(cfg_dict.get("lr_head", 1.5e-4))
+    lr_bb = float(cfg_dict.get("lr_backbone", 1.0e-4))
     llrd = float(cfg_dict.get("layer_decay", 0.90))
     wd = float(cfg_dict.get("weight_decay", 0.05))
     depth = int(getattr(model.base_detector.backbone.vit_net, "depth", 24))
@@ -454,13 +453,10 @@ def build_ec_cross_se_optimizer(model: SiameseECCrossSEDetector, cfg_dict: Dict[
     return torch.optim.AdamW(param_groups, betas=(0.9, 0.999), eps=1e-8)
 
 
-def resolve_stage_for_epoch(epoch_float: float, stage_epochs: Tuple[float, float, float]) -> int:
-    e1, e2, _ = [float(x) for x in stage_epochs]
-    if epoch_float < e1 - 1e-9:
-        return 1
-    if epoch_float < (e1 + e2) - 1e-9:
-        return 2
-    return 3
+def resolve_stage_for_epoch(epoch_float: float, stage_epochs: Sequence[float]) -> int:
+    """Phase 1 (LP, DINOv2 gelé) tant que `epoch_float < stage_epochs[0]`, puis Phase 2 (FT LoRA)."""
+    e1 = float(stage_epochs[0])
+    return 1 if epoch_float < e1 - 1e-9 else 2
 
 
 def compute_step_lr_multiplier(step: int, total_steps: int, warmup_steps: int, min_lr_ratio: float = 0.02) -> float:
@@ -473,15 +469,15 @@ def compute_step_lr_multiplier(step: int, total_steps: int, warmup_steps: int, m
 
 
 class StageAwareEarlyStopper:
-    """Early Stopping compatible avec le dégel progressif en 3 paliers (armé uniquement en Palier 3 + grâce)."""
+    """Early Stopping compatible avec le protocole LP-FT en 2 phases (armé uniquement en Phase 2 FT + grâce)."""
 
     def __init__(
         self,
         enabled: bool = True,
         patience_evals: int = 4,
         min_delta: float = 0.002,
-        min_epoch: float = 7.0,
-        required_stage: int = 3,
+        min_epoch: float = 6.0,
+        required_stage: int = 2,
     ):
         self.enabled = bool(enabled)
         self.patience_evals = max(1, int(patience_evals))
@@ -832,8 +828,8 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     rep_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write_json(out_dir / "ec_cross_se_params.json", cfg_dict)
 
-    init_mode = str(cfg_dict.get("init_mode", "from_nb04_14ep"))
-    stage_epochs = tuple(float(x) for x in cfg_dict.get("stage_epochs", (2.0, 4.0, 8.0) if init_mode == "from_nb04_14ep" else (1.5, 2.0, 2.5)))
+    stage_epochs = tuple(float(x) for x in cfg_dict.get("stage_epochs", (2.0, 12.0)))
+    assert len(stage_epochs) == 2, f"stage_epochs doit contenir 2 phases (LP, FT), reçu : {stage_epochs}"
     total_epochs = int(math.ceil(sum(stage_epochs)))
     target_views_per_step = int(cfg_dict.get("target_supervised_views_per_step", 16))
     amp_enabled = bool(cfg_dict.get("amp_enabled", True)) and torch.cuda.is_available()
@@ -901,15 +897,15 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=num_workers, collate_fn=pair_collate_fn)
     test_loader = DataLoader(test_ds, batch_size=1, shuffle=False, num_workers=num_workers, collate_fn=pair_collate_fn)
 
-    # Reprise crash-safe & Early Stopping Stage-Aware
-    es_grace = float(cfg_dict.get("early_stopping_stage3_grace_epochs", 1.0))
-    es_min_ep = float(stage_epochs[0] + stage_epochs[1] + es_grace)
+    # Reprise crash-safe & Early Stopping Stage-Aware (armé uniquement en Phase 2 FT + période de grâce)
+    es_grace = float(cfg_dict.get("early_stopping_ft_grace_epochs", 4.0))
+    es_min_ep = float(stage_epochs[0] + es_grace)
     early_stopper = StageAwareEarlyStopper(
         enabled=bool(cfg_dict.get("early_stopping_enabled", True)),
         patience_evals=int(cfg_dict.get("early_stopping_patience_evals", 4)),
         min_delta=float(cfg_dict.get("early_stopping_min_delta", 0.002)),
         min_epoch=es_min_ep,
-        required_stage=3,
+        required_stage=2,
     )
     start_epoch, start_pair_idx, global_opt_step = 0, 0, 0
     best_score = -1.0
@@ -983,16 +979,6 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         _prune_old_checkpoints(out_dir, keep_ckpts, protected=(name,))
 
     if run_mode != "eval_only" and not train_done:
-        # Contrôle parité ep 0.0 si warm_08f_v3
-        if global_opt_step == 0 and start_epoch == 0 and init_mode == "warm_08f_v3":
-            ev0, _ = evaluate_model_on_pairs(
-                model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
-                log_every_pairs=eval_log_every_pairs, desc="Eval Val ep0",
-            )
-            print(f"📌 [EC-CrossSE Parité Val @ ep 0.0] FROC={100*ev0['clinical']['froc_mean']:.2f}% | AP50={100*ev0['clinical']['ap50']:.2f}% | Select={100*ev0['clinical']['select_score']:.2f}%", flush=True)
-            val_history.append({"epoch": 0.0, "stage": 1, **ev0["clinical"], "gates": model.ec_bridge.gate_summary()})
-            _atomic_write_json(rep_dir / "ec_cross_se_val_history.json", val_history)
-
         eval_every_steps = max(1, int(round(est_steps_per_ep * eval_every_epochs)))
         cur_stage = 0
         loss_window: deque = deque(maxlen=20)
@@ -1032,9 +1018,10 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                     ep_float = ep + (pairs_seen / max(1, len(train_pairs)))
                     tgt_stage = resolve_stage_for_epoch(ep_float, stage_epochs)
                     if tgt_stage != cur_stage:
-                        counts = model.configure_training_stage(init_mode, tgt_stage)
+                        counts = model.configure_training_stage(tgt_stage)
                         cur_stage = tgt_stage
-                        print(f"🔓 Passage Palier {cur_stage}/3 @ ep={ep_float:.2f} | params entraînables={counts['trainable']:,}/{counts['total']:,}", flush=True)
+                        phase_lbl = "LP DINOv2 gelé" if cur_stage == 1 else "FT LoRA 5..23 + MLP 16..23"
+                        print(f"🔓 Passage Phase {cur_stage}/2 ({phase_lbl}) @ ep={ep_float:.2f} | params entraînables={counts['trainable']:,}/{counts['total']:,}", flush=True)
 
                     model.train()
                     with torch.amp.autocast("cuda", enabled=amp_enabled, dtype=amp_dtype):
@@ -1125,7 +1112,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             val_history.append(rec)
                             _atomic_write_json(rep_dir / "ec_cross_se_val_history.json", val_history)
                             print(
-                                f"📊 [Val @ ep {ep_tag:.2f} | Palier {cur_stage}] FROC={100*cl['froc_mean']:.2f}% "
+                                f"📊 [Val @ ep {ep_tag:.2f} | Phase {cur_stage}/2] FROC={100*cl['froc_mean']:.2f}% "
                                 f"| AP50={100*cl['ap50']:.2f}% | Select={100*cl['select_score']:.2f}% "
                                 f"| Can@1FP={100*cl['cancer_sens_1.0fp']:.1f}% | γ4={gates['gamma_p4']:.2f}",
                                 flush=True,
@@ -1146,7 +1133,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                                     flush=True,
                                 )
                                 break
-                            elif early_stopper.enabled and cur_stage >= 3 and ep_tag >= early_stopper.min_epoch and early_stopper.bad_evals > 0:
+                            elif early_stopper.enabled and cur_stage >= early_stopper.required_stage and ep_tag >= early_stopper.min_epoch and early_stopper.bad_evals > 0:
                                 print(f"   ⏳ Patience Early Stopping : {early_stopper.bad_evals}/{early_stopper.patience_evals} évals sans gain significatif", flush=True)
                             t_step_start = time.perf_counter()
 
@@ -1207,7 +1194,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         "schema": "ec_cross_se_test_summary_v1",
         "exp_tag": cfg_dict.get("exp_tag", out_dir.name),
         "dataset_variant": cfg_dict.get("dataset_variant", "1class_focal"),
-        "init_mode": init_mode,
+        "stage_epochs": list(stage_epochs),
         "use_out_of_band_contrast": bool(cfg_dict.get("use_out_of_band_contrast", True)),
         "eval_ckpt": eval_ckpt.name,
         "gates": model.ec_bridge.gate_summary(),

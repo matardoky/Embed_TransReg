@@ -376,9 +376,10 @@ def test_collect_ipsilateral_pairs_1to1_invariant_and_resume_roundtrip(tmp_path:
     assert _is_no_decay_param("ec_bridge.bridge_p4.zero_conv.weight") is False
     assert _is_no_decay_param("ec_bridge.bridge_p4.zero_conv.bias") is True
     assert _is_no_decay_param("ec_bridge.bridge_p4.log_tau_out") is True
-    assert resolve_stage_for_epoch(0.5, (2.0, 4.0, 8.0)) == 1
-    assert resolve_stage_for_epoch(2.0, (2.0, 4.0, 8.0)) == 2
-    assert resolve_stage_for_epoch(6.0, (2.0, 4.0, 8.0)) == 3
+    assert resolve_stage_for_epoch(0.5, (2.0, 12.0)) == 1
+    assert resolve_stage_for_epoch(1.99, (2.0, 12.0)) == 1
+    assert resolve_stage_for_epoch(2.0, (2.0, 12.0)) == 2
+    assert resolve_stage_for_epoch(6.0, (2.0, 12.0)) == 2
     assert compute_step_lr_multiplier(0, 100, 10) < 0.2
     assert abs(compute_step_lr_multiplier(10, 100, 10) - 1.0) < 1e-6
 
@@ -509,38 +510,37 @@ def test_val_causal_diagnostics_alpha_scale_nms_and_density_calibration():
 def test_stage_aware_early_stopper_and_checkpoint_roundtrip():
     from src.multiview_4v.train_ec_cross_se import StageAwareEarlyStopper
 
-    # Stage 1 (2 ép.) + Stage 2 (4 ép.) + grâce 1.0 ép. -> armé seulement à stage=3 et ep >= 7.0
-    es = StageAwareEarlyStopper(enabled=True, patience_evals=3, min_delta=0.002, min_epoch=7.0, required_stage=3)
-
-    # En Palier 1 & 2, même 6 évals plates ne doivent JAMAIS déclencher l'arrêt
-    assert es.step(0.45, epoch=0.5, stage_idx=1) is False
-    for ep in (1.0, 1.5, 2.0, 3.0, 4.0, 5.0):
-        assert es.step(0.44, epoch=ep, stage_idx=2 if ep >= 2.0 else 1) is False
+    # Phase 1 LP (2 ép.) + grâce FT 4.0 ép. -> armé seulement à stage=2 et ep >= 6.0
+    es = StageAwareEarlyStopper(enabled=True, patience_evals=3, min_delta=0.002, min_epoch=6.0, required_stage=2)
+    # En Phase 1 (LP), même plusieurs évals plates ne doivent JAMAIS déclencher l'arrêt
+    for ep in (0.5, 1.0, 1.5):
+        assert es.step(0.45, epoch=ep, stage_idx=1) is False
     assert es.bad_evals == 0
 
-    # Début Palier 3 (période de grâce ep=6.5 < 7.0) : pas encore armé
-    assert es.step(0.44, epoch=6.5, stage_idx=3) is False
+    # Début Phase 2 FT (période de grâce ep < 6.0) : pas encore armé
+    for ep in (2.0, 3.0, 4.0, 5.5):
+        assert es.step(0.44, epoch=ep, stage_idx=2) is False
     assert es.bad_evals == 0
 
-    # Armé dès ep >= 7.0 : 2 évals sans gain -> patience 2/3, puis reprise crash-safe
-    assert es.step(0.451, epoch=7.0, stage_idx=3) is False  # +0.001 < min_delta (0.002)
-    assert es.step(0.450, epoch=7.5, stage_idx=3) is False
+    # Armé dès ep >= 6.0 : 2 évals sans gain -> patience 2/3, puis reprise crash-safe
+    assert es.step(0.451, epoch=6.0, stage_idx=2) is False  # +0.001 < min_delta (0.002)
+    assert es.step(0.450, epoch=6.5, stage_idx=2) is False
     assert es.bad_evals == 2
 
     # Roundtrip state_dict (reprise crash-safe)
-    es2 = StageAwareEarlyStopper(enabled=True, patience_evals=3, min_delta=0.002, min_epoch=7.0, required_stage=3)
+    es2 = StageAwareEarlyStopper(enabled=True, patience_evals=3, min_delta=0.002, min_epoch=6.0, required_stage=2)
     es2.load_state_dict(es.state_dict())
     assert es2.bad_evals == 2
 
     # Gain significatif (+0.01) remet la patience à 0
-    assert es2.step(0.460, epoch=8.0, stage_idx=3) is False
+    assert es2.step(0.460, epoch=7.0, stage_idx=2) is False
     assert es2.bad_evals == 0
 
     # 3 évals consécutives sans gain -> déclenchement propre
-    assert es2.step(0.461, epoch=8.5, stage_idx=3) is False
-    assert es2.step(0.459, epoch=9.0, stage_idx=3) is False
-    assert es2.step(0.458, epoch=9.5, stage_idx=3) is True
-    assert es2.triggered is True and es2.stopped_epoch == 9.5
+    assert es2.step(0.461, epoch=7.5, stage_idx=2) is False
+    assert es2.step(0.459, epoch=8.0, stage_idx=2) is False
+    assert es2.step(0.458, epoch=8.5, stage_idx=2) is True
+    assert es2.triggered is True and es2.stopped_epoch == 8.5
 
 
 def test_runtime_guards_backbone_event_storage_and_amp_dtype():
@@ -578,3 +578,6 @@ def test_periodic_logger_helpers_and_no_tqdm():
     for fname in ("train_ec_cross_se.py", "val_diagnostics.py"):
         src = (root / fname).read_text(encoding="utf-8")
         assert "tqdm" not in src, f"tqdm ne doit plus être utilisé dans {fname}"
+    for py_p in sorted(root.glob("*.py")):
+        src = py_p.read_text(encoding="utf-8")
+        assert "warm_08f" not in src, f"warm_08f ne doit plus apparaître dans {py_p.name}"
