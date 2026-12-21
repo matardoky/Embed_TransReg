@@ -562,3 +562,19 @@ def test_runtime_guards_backbone_event_storage_and_amp_dtype():
         assert issubclass(DINOv2MultiScaleFPN, D2Backbone)
     except ImportError:
         assert issubclass(DINOv2MultiScaleFPN, torch.nn.Module)
+
+
+def test_periodic_logger_helpers_and_no_tqdm():
+    from pathlib import Path
+    from src.multiview_4v.train_ec_cross_se import _format_eta, _gpu_mem_str
+
+    assert _format_eta(0) == "0:00:00"
+    assert _format_eta(-12.4) == "0:00:00"
+    assert _format_eta(65) == "0:01:05"
+    assert _format_eta(3661.2) == "1:01:01"
+    assert isinstance(_gpu_mem_str(), str) and len(_gpu_mem_str()) > 0
+
+    root = Path(__file__).resolve().parents[1] / "src" / "multiview_4v"
+    for fname in ("train_ec_cross_se.py", "val_diagnostics.py"):
+        src = (root / fname).read_text(encoding="utf-8")
+        assert "tqdm" not in src, f"tqdm ne doit plus être utilisé dans {fname}"

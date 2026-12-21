@@ -24,6 +24,7 @@ import random
 import re
 import signal
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -34,7 +35,6 @@ import pandas as pd
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset, Sampler
-from tqdm.auto import tqdm
 
 from src.data.build_4view_manifest import collect_ipsilateral_pairs
 from src.evaluation.clinical_froc import compute_ap_and_froc, evaluate_at_fixed_threshold
@@ -55,6 +55,19 @@ def seed_everything(seed: int = 42) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def _format_eta(seconds: float) -> str:
+    sec = max(0, int(round(float(seconds))))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}"
+
+
+def _gpu_mem_str() -> str:
+    if torch.cuda.is_available():
+        return f"{torch.cuda.max_memory_allocated() / (1024 ** 3):.1f}G"
+    return "cpu"
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -710,12 +723,17 @@ def evaluate_model_on_pairs(
     amp_enabled: bool = True,
     amp_dtype: torch.dtype = torch.bfloat16,
     locked_val_thresholds: Optional[Dict[str, Any]] = None,
+    log_every_pairs: int = 50,
+    desc: str = "Eval EC-CrossSE",
 ) -> Tuple[Dict[str, Any], Dict[int, Dict[str, Any]]]:
     model.eval()
     device = model.device
     preds_by_id: Dict[int, Dict[str, Any]] = {}
+    t0 = time.perf_counter()
+    total_pairs = len(loader)
+    step_log = max(1, int(log_every_pairs))
 
-    for batch in tqdm(loader, desc="Eval EC-CrossSE", leave=False):
+    for idx, batch in enumerate(loader, start=1):
         with torch.amp.autocast("cuda", enabled=amp_enabled and device.type == "cuda", dtype=amp_dtype):
             outs = model.forward_pair(batch["view_a"], batch["view_b"], return_attention=False)
         for item in outs:
@@ -723,6 +741,15 @@ def evaluate_model_on_pairs(
             boxes = inst.pred_boxes.tensor.float().numpy().astype(np.float32) if len(inst) > 0 else np.zeros((0, 4), dtype=np.float32)
             scores = inst.scores.float().numpy().astype(np.float32) if len(inst) > 0 else np.zeros((0,), dtype=np.float32)
             preds_by_id[int(item["image_id"])] = {"boxes": boxes, "scores": scores}
+
+        if idx % step_log == 0 or idx == total_pairs:
+            elapsed = time.perf_counter() - t0
+            sec_per_pair = elapsed / idx
+            if idx == total_pairs:
+                print(f"[{desc}] {idx}/{total_pairs} | {sec_per_pair:.2f}s/pair | Total: {_format_eta(elapsed)}", flush=True)
+            else:
+                eta_s = sec_per_pair * (total_pairs - idx)
+                print(f"[{desc}] {idx}/{total_pairs} | {sec_per_pair:.2f}s/pair | ETA: {_format_eta(eta_s)}", flush=True)
 
     tgts_all = _collect_supervised_targets_from_pairs(pairs)
     eval_res = evaluate_predictions_clinical(tgts_all, preds_by_id, locked_val_thresholds=locked_val_thresholds)
@@ -813,6 +840,8 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     amp_dtype = _resolve_amp_dtype(str(cfg_dict.get("amp_dtype", "bf16")))
     use_scaler = amp_enabled and amp_dtype == torch.float16
     eval_every_epochs = float(cfg_dict.get("eval_every_epochs", 0.5))
+    log_every_steps = max(1, int(cfg_dict.get("log_every_steps", 5)))
+    eval_log_every_pairs = max(1, int(cfg_dict.get("eval_log_every_pairs", 50)))
     ckpt_period = int(cfg_dict.get("checkpoint_period", 50))
     keep_ckpts = int(cfg_dict.get("ckpt_max_to_keep", 2))
     smoke_pairs = cfg_dict.get("smoke_test_pairs")
@@ -956,13 +985,17 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     if run_mode != "eval_only" and not train_done:
         # Contrôle parité ep 0.0 si warm_08f_v3
         if global_opt_step == 0 and start_epoch == 0 and init_mode == "warm_08f_v3":
-            ev0, _ = evaluate_model_on_pairs(model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
-            print(f"📌 [EC-CrossSE Parité Val @ ep 0.0] FROC={100*ev0['clinical']['froc_mean']:.2f}% | AP50={100*ev0['clinical']['ap50']:.2f}% | Select={100*ev0['clinical']['select_score']:.2f}%")
+            ev0, _ = evaluate_model_on_pairs(
+                model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
+                log_every_pairs=eval_log_every_pairs, desc="Eval Val ep0",
+            )
+            print(f"📌 [EC-CrossSE Parité Val @ ep 0.0] FROC={100*ev0['clinical']['froc_mean']:.2f}% | AP50={100*ev0['clinical']['ap50']:.2f}% | Select={100*ev0['clinical']['select_score']:.2f}%", flush=True)
             val_history.append({"epoch": 0.0, "stage": 1, **ev0["clinical"], "gates": model.ec_bridge.gate_summary()})
             _atomic_write_json(rep_dir / "ec_cross_se_val_history.json", val_history)
 
         eval_every_steps = max(1, int(round(est_steps_per_ep * eval_every_epochs)))
         cur_stage = 0
+        loss_window: deque = deque(maxlen=20)
 
         with _make_event_storage(global_opt_step) as _d2_storage:
             for ep in range(start_epoch, total_epochs):
@@ -987,15 +1020,21 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                 has_backward_in_step = False
                 running_loss = 0.0
                 pairs_seen = p_start
+                ep_train_time = 0.0
+                ep_pairs_processed = 0
+                t_step_start = time.perf_counter()
 
-                pbar = tqdm(tr_loader, desc=f"EC-CrossSE Ep {ep+1}/{total_epochs}", leave=True)
-                for batch in pbar:
+                print(
+                    f"🚀 Début Époque {ep+1}/{total_epochs} (pair {p_start}/{len(train_pairs)} | log tous les {log_every_steps} steps)",
+                    flush=True,
+                )
+                for batch in tr_loader:
                     ep_float = ep + (pairs_seen / max(1, len(train_pairs)))
                     tgt_stage = resolve_stage_for_epoch(ep_float, stage_epochs)
                     if tgt_stage != cur_stage:
                         counts = model.configure_training_stage(init_mode, tgt_stage)
                         cur_stage = tgt_stage
-                        print(f"🔓 Passage Palier {cur_stage}/3 @ ep={ep_float:.2f} | params entraînables={counts['trainable']:,}/{counts['total']:,}")
+                        print(f"🔓 Passage Palier {cur_stage}/3 @ ep={ep_float:.2f} | params entraînables={counts['trainable']:,}/{counts['total']:,}", flush=True)
 
                     model.train()
                     with torch.amp.autocast("cuda", enabled=amp_enabled, dtype=amp_dtype):
@@ -1043,7 +1082,31 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                         global_opt_step += 1
                         _d2_storage.step()
 
-                        pbar.set_postfix({"st": cur_stage, "step": global_opt_step, "loss": f"{running_loss/max(acc_views,1):.3f}", "α4": f"{model.ec_bridge.bridge_p4.alpha.item():.2f}"})
+                        step_loss = running_loss / max(acc_views, 1)
+                        loss_window.append(step_loss)
+                        step_dt = max(1e-6, time.perf_counter() - t_step_start)
+                        ep_train_time += step_dt
+                        ep_pairs_processed = pairs_seen - p_start
+                        t_step_start = time.perf_counter()
+
+                        if global_opt_step == 1 or global_opt_step % log_every_steps == 0 or pairs_seen >= len(train_pairs):
+                            ep_now = ep + pairs_seen / max(1, len(train_pairs))
+                            med_loss = float(np.median(loss_window))
+                            sec_per_pair = ep_train_time / max(1, ep_pairs_processed)
+                            eta_ep = sec_per_pair * max(0, len(train_pairs) - pairs_seen)
+                            lr_active = max(
+                                (float(pg["lr"]) for pg in optimizer.param_groups if any(p.requires_grad for p in pg["params"])),
+                                default=0.0,
+                            )
+                            g = model.ec_bridge.gate_summary()
+                            print(
+                                f"[ep {ep_now:.2f}/{total_epochs} | step {global_opt_step}/{total_opt_steps} | pair {pairs_seen}/{len(train_pairs)}] "
+                                f"eta_ep: {_format_eta(eta_ep)} | st={cur_stage} | loss: {step_loss:.3f} (med20: {med_loss:.3f}) | "
+                                f"lr: {lr_active:.2e} | γ4/γ5: {g['gamma_p4']:+.3f}/{g['gamma_p5']:+.3f} | w4: {g['w_norm_p4']:.3f} | "
+                                f"{sec_per_pair:.2f}s/pair | mem: {_gpu_mem_str()}",
+                                flush=True,
+                            )
+
                         acc_views = 0
                         has_backward_in_step = False
                         running_loss = 0.0
@@ -1051,7 +1114,10 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                         if global_opt_step % eval_every_steps == 0 or pairs_seen >= len(train_pairs):
                             ep_tag = round(ep + pairs_seen / max(1, len(train_pairs)), 2)
                             ema.apply_to(model)
-                            ev_val, _ = evaluate_model_on_pairs(model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
+                            ev_val, _ = evaluate_model_on_pairs(
+                                model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
+                                log_every_pairs=eval_log_every_pairs, desc="Eval Val",
+                            )
                             ema.restore(model)
                             cl = ev_val["clinical"]
                             gates = model.ec_bridge.gate_summary()
@@ -1061,7 +1127,8 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             print(
                                 f"📊 [Val @ ep {ep_tag:.2f} | Palier {cur_stage}] FROC={100*cl['froc_mean']:.2f}% "
                                 f"| AP50={100*cl['ap50']:.2f}% | Select={100*cl['select_score']:.2f}% "
-                                f"| Can@1FP={100*cl['cancer_sens_1.0fp']:.1f}% | γ4={gates['gamma_p4']:.2f}"
+                                f"| Can@1FP={100*cl['cancer_sens_1.0fp']:.1f}% | γ4={gates['gamma_p4']:.2f}",
+                                flush=True,
                             )
                             if cl["select_score"] > best_score:
                                 best_score = float(cl["select_score"])
@@ -1069,25 +1136,28 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                                 ema.apply_to(model)
                                 _atomic_torch_save({"model": _extract_trainable_state_dict(model), "best_state": best_state}, out_dir / "model_best.pth")
                                 ema.restore(model)
-                                print(f"🏆 Nouveau meilleur model_best.pth sauvegardé (Select={100*best_score:.2f}%)")
+                                print(f"🏆 Nouveau meilleur model_best.pth sauvegardé (Select={100*best_score:.2f}%)", flush=True)
 
                             if early_stopper.step(cl["select_score"], ep_tag, cur_stage):
                                 print(
                                     f"⏹️ Early Stopping Stage-Aware déclenché @ ep {ep_tag:.2f} "
                                     f"({early_stopper.bad_evals}/{early_stopper.patience_evals} évals sans gain >= +{100*early_stopper.min_delta:.2f} pt "
-                                    f"| best Select={100*best_score:.2f}%)"
+                                    f"| best Select={100*best_score:.2f}%)",
+                                    flush=True,
                                 )
                                 break
                             elif early_stopper.enabled and cur_stage >= 3 and ep_tag >= early_stopper.min_epoch and early_stopper.bad_evals > 0:
-                                print(f"   ⏳ Patience Early Stopping : {early_stopper.bad_evals}/{early_stopper.patience_evals} évals sans gain significatif")
+                                print(f"   ⏳ Patience Early Stopping : {early_stopper.bad_evals}/{early_stopper.patience_evals} évals sans gain significatif", flush=True)
+                            t_step_start = time.perf_counter()
 
                         if stop_flag["requested"]:
                             _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
-                            print("🛑 SIGTERM reçu — checkpoint atomique sauvegardé proprement.")
+                            print("🛑 SIGTERM reçu — checkpoint atomique sauvegardé proprement.", flush=True)
                             raise SystemExit(0)
 
                         if global_opt_step % ckpt_period == 0:
                             _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
+                            t_step_start = time.perf_counter()
 
                 if early_stopper.triggered:
                     break
@@ -1119,13 +1189,17 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     ck_eval = torch.load(str(eval_ckpt), map_location="cpu", weights_only=False)
     _load_trainable_state_dict(model, ck_eval["model"])
 
-    val_res, val_preds = evaluate_model_on_pairs(model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
+    val_res, val_preds = evaluate_model_on_pairs(
+        model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
+        log_every_pairs=eval_log_every_pairs, desc="Eval Val Final",
+    )
     _save_preds_json(val_preds, rep_dir / "ec_cross_se_val_predictions.json", {"split": "val", "ckpt": eval_ckpt.name})
     _atomic_write_json(rep_dir / "ec_cross_se_val_operating_thresholds.json", val_res["operating_thresholds"])
 
     test_res, test_preds = evaluate_model_on_pairs(
         model, test_pairs, test_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
         locked_val_thresholds=val_res["operating_thresholds"],
+        log_every_pairs=eval_log_every_pairs, desc="Eval Test Vierge",
     )
     _save_preds_json(test_preds, rep_dir / "ec_cross_se_test_predictions.json", {"split": "test", "ckpt": eval_ckpt.name})
 

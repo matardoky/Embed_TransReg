@@ -22,6 +22,7 @@ import json
 import math
 import os
 import random
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -30,7 +31,6 @@ import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import DataLoader
-from tqdm.auto import tqdm
 
 from src.data.build_4view_manifest import collect_ipsilateral_pairs
 from src.evaluation.clinical_froc import (
@@ -667,8 +667,14 @@ def _eval_with_internal_metrics(
     amp_enabled: bool,
     amp_dtype: torch.dtype,
     collect_internal: bool = False,
+    log_every_pairs: int = 50,
+    desc: str = "Val Diag EC-CrossSE",
 ):
-    from src.multiview_4v.train_ec_cross_se import _collect_supervised_targets_from_pairs, evaluate_predictions_clinical
+    from src.multiview_4v.train_ec_cross_se import (
+        _collect_supervised_targets_from_pairs,
+        _format_eta,
+        evaluate_predictions_clinical,
+    )
 
     model.eval()
     device = model.device
@@ -678,8 +684,11 @@ def _eval_with_internal_metrics(
 
     r4_list, r5_list = [], []
     ds_samples = []
+    t0 = time.perf_counter()
+    total_pairs = len(loader)
+    step_log = max(1, int(log_every_pairs))
 
-    for batch in tqdm(loader, desc="Val Diag EC-CrossSE", leave=False):
+    for idx, batch in enumerate(loader, start=1):
         with torch.amp.autocast("cuda", enabled=amp_enabled and device.type == "cuda", dtype=amp_dtype):
             outs = model.forward_pair(batch["view_a"], batch["view_b"], return_attention=collect_internal)
         for item in outs:
@@ -707,6 +716,15 @@ def _eval_with_internal_metrics(
                             tg["boxes"],
                             (int(v_match["height"]), int(v_match["width"])),
                         ))
+
+        if idx % step_log == 0 or idx == total_pairs:
+            elapsed = time.perf_counter() - t0
+            sec_per_pair = elapsed / idx
+            if idx == total_pairs:
+                print(f"[{desc}] {idx}/{total_pairs} | {sec_per_pair:.2f}s/pair | Total: {_format_eta(elapsed)}", flush=True)
+            else:
+                eta_s = sec_per_pair * (total_pairs - idx)
+                print(f"[{desc}] {idx}/{total_pairs} | {sec_per_pair:.2f}s/pair | ETA: {_format_eta(eta_s)}", flush=True)
 
     eval_res = evaluate_predictions_clinical(tgts_all, preds_by_id)
     internal = {
@@ -737,6 +755,7 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     amp_dtype = _resolve_amp_dtype(str(cfg_dict.get("amp_dtype", "bf16")))
 
     model, val_pairs, _, val_loader, _, search_dirs = _build_eval_model_and_loaders(cfg_dict)
+    eval_log_every = max(1, int(cfg_dict.get("eval_log_every_pairs", 50)))
 
     # 1. Comparaison model_best.pth vs model_final.pth sur Val
     ckpt_candidates = [name for name in ("model_best.pth", "model_final.pth") if (out_dir / name).is_file()]
@@ -749,7 +768,10 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         ck = torch.load(str(out_dir / cname), map_location="cpu", weights_only=False)
         _load_trainable_state_dict(model, ck["model"])
         model.ec_bridge.eval_alpha_scale = 1.0
-        ev_c, _, _, _ = _eval_with_internal_metrics(model, val_pairs, val_loader, amp_enabled, amp_dtype, collect_internal=False)
+        ev_c, _, _, _ = _eval_with_internal_metrics(
+            model, val_pairs, val_loader, amp_enabled, amp_dtype,
+            collect_internal=False, log_every_pairs=eval_log_every, desc=f"Val Ckpt {cname}",
+        )
         ckpt_scores[cname] = ev_c["clinical"]
         if float(ev_c["clinical"]["select_score"]) > best_ckpt_sel:
             best_ckpt_sel = float(ev_c["clinical"]["select_score"])
@@ -763,10 +785,16 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
 
     # 2. Diagnostic causal 3 passes sur Val : Bridge ON (réel + métriques internes), Bridge OFF (0.0), Shuffled
     model.ec_bridge.eval_alpha_scale = 1.0
-    ev_on, _, tgts_val, internal_on = _eval_with_internal_metrics(model, val_pairs, val_loader, amp_enabled, amp_dtype, collect_internal=True)
+    ev_on, _, tgts_val, internal_on = _eval_with_internal_metrics(
+        model, val_pairs, val_loader, amp_enabled, amp_dtype,
+        collect_internal=True, log_every_pairs=eval_log_every, desc="Val Diag ON",
+    )
 
     model.ec_bridge.eval_alpha_scale = 0.0
-    ev_off, _, _, _ = _eval_with_internal_metrics(model, val_pairs, val_loader, amp_enabled, amp_dtype, collect_internal=False)
+    ev_off, _, _, _ = _eval_with_internal_metrics(
+        model, val_pairs, val_loader, amp_enabled, amp_dtype,
+        collect_internal=False, log_every_pairs=eval_log_every, desc="Val Diag OFF",
+    )
 
     model.ec_bridge.eval_alpha_scale = 1.0
     shuf_pairs = make_shuffled_companion_pairs(val_pairs, seed=int(cfg_dict.get("seed", 42)))
@@ -778,7 +806,10 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     )
     nw = int(cfg_dict.get("num_workers", min(4, os.cpu_count() or 2)))
     shuf_loader = DataLoader(shuf_ds, batch_size=1, shuffle=False, num_workers=nw, collate_fn=pair_collate_fn)
-    ev_shuf, _, _, _ = _eval_with_internal_metrics(model, shuf_pairs, shuf_loader, amp_enabled, amp_dtype, collect_internal=False)
+    ev_shuf, _, _, _ = _eval_with_internal_metrics(
+        model, shuf_pairs, shuf_loader, amp_enabled, amp_dtype,
+        collect_internal=False, log_every_pairs=eval_log_every, desc="Val Diag Shuffled",
+    )
 
     causal_doc = {
         "checkpoint": best_ckpt_name,
@@ -800,7 +831,10 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         if abs(asc - 1.0) < 1e-6:
             continue
         model.ec_bridge.eval_alpha_scale = asc
-        ev_a, _, _, _ = _eval_with_internal_metrics(model, val_pairs, val_loader, amp_enabled, amp_dtype, collect_internal=False)
+        ev_a, _, _, _ = _eval_with_internal_metrics(
+            model, val_pairs, val_loader, amp_enabled, amp_dtype,
+            collect_internal=False, log_every_pairs=eval_log_every, desc=f"Val Alpha={asc}",
+        )
         alpha_sweep[str(asc)] = ev_a["clinical"]
 
     locked_alpha_scale = 1.0
@@ -814,7 +848,10 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     # 4. Balayage NMS rapide sur CPU (1 seule passe Val à NMS=0.50 puis balayage 0.25..0.45)
     nms_grid = [float(v) for v in cfg_dict.get("val_nms_grid", (0.25, 0.30, 0.35, 0.40, 0.45))]
     prev_nms = set_detector_nms_thresh(model, max(0.50, max(nms_grid)))
-    _, val_preds_raw, _, _ = _eval_with_internal_metrics(model, val_pairs, val_loader, amp_enabled, amp_dtype, collect_internal=False)
+    _, val_preds_raw, _, _ = _eval_with_internal_metrics(
+        model, val_pairs, val_loader, amp_enabled, amp_dtype,
+        collect_internal=False, log_every_pairs=eval_log_every, desc="Val NMS Pre-Pass",
+    )
     restore_detector_nms_thresh(prev_nms)
 
     nms_sweep: Dict[str, Any] = {}
@@ -914,9 +951,11 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     model.ec_bridge.eval_alpha_scale = float(locked_cfg.get("locked_alpha_scale", 1.0))
     locked_nms = float(locked_cfg.get("locked_nms_thresh", cfg_dict.get("nms_thresh_test", 0.35)))
     prev_nms = set_detector_nms_thresh(model, locked_nms)
+    eval_log_every = max(1, int(cfg_dict.get("eval_log_every_pairs", 50)))
     test_res, test_preds = evaluate_model_on_pairs(
         model, test_pairs, test_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
         locked_val_thresholds=locked_cfg["operating_thresholds"],
+        log_every_pairs=eval_log_every, desc="Test Vierge Locked",
     )
     restore_detector_nms_thresh(prev_nms)
 
