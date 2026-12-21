@@ -630,3 +630,23 @@ def test_ec_cross_se_v2_fixes_gradients_and_eval_milestones():
     assert abs(g4_after - g4_init) > 0.0005, f"gamma_p4 devrait bouger significativement : {g4_init:.4f} -> {g4_after:.4f}"
     assert br.bridge_p4.raw_gamma.grad is not None and torch.isfinite(br.bridge_p4.raw_gamma.grad).all()
     assert br.p4_to_p3.weight.grad is not None and br.p4_to_p3.weight.grad.norm().item() > 0.0
+
+    # 4. Finitions code review : tok_norm no-decay, rampe EMA warmup, clamp gate_summary()
+    from src.multiview_4v.train_ec_cross_se import TrainableModelEMA
+
+    assert _is_no_decay_param("ec_bridge.bridge_p4.tok_norm.weight") is True
+    lin = nn.Linear(4, 2, bias=False)
+    with torch.no_grad():
+        lin.weight.zero_()
+    ema_t = TrainableModelEMA(lin, decay=0.995)
+    with torch.no_grad():
+        lin.weight.fill_(1.0)
+    ema_t.update(lin)
+    assert float(ema_t.shadow["weight"].mean().item()) > 0.5, "EMA warmup doit oublier l'init rapidement au step 1"
+
+    with torch.no_grad():
+        br.bridge_p4.log_sigma_d.fill_(-20.0)
+        br.bridge_p4.log_sigma_r.fill_(20.0)
+    gs = br.gate_summary()
+    assert all(abs(v - 0.03) < 1e-4 for v in gs["sigma_d_p4"])
+    assert all(abs(v - 0.80) < 1e-4 for v in gs["sigma_r_p4"])

@@ -409,7 +409,7 @@ def pair_collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
 # ==============================================================================
 def _is_no_decay_param(name: str) -> bool:
     lname = name.lower()
-    if lname.endswith(".bias") or ".norm" in lname or "ln" in lname or "gn" in lname or "pre_norm" in lname:
+    if lname.endswith(".bias") or ".norm" in lname or "_norm" in lname or "ln" in lname or "gn" in lname or "pre_norm" in lname:
         return True
     for tok in ("gamma", "alpha", "log_sigma", "log_tau", "td_gate", "spm.g2", "spm.g3", "spm.g4", "pos_embed"):
         if tok in lname:
@@ -555,7 +555,8 @@ class TrainableModelEMA:
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         self.updates += 1
-        d = self.decay
+        # Rampe EMA (standard timm/Detectron2) : oublie vite l'init aléatoire en Phase 1 avant d'atteindre 0.995
+        d = min(self.decay, (1.0 + float(self.updates)) / (10.0 + float(self.updates)))
         for name, p in model.named_parameters():
             if name in self.shadow:
                 self.shadow[name].mul_(d).add_(p.detach().float().cpu(), alpha=1.0 - d)
@@ -1108,7 +1109,11 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             sec_per_pair = ep_train_time / max(1, ep_pairs_processed)
                             eta_ep = sec_per_pair * max(0, len(train_pairs) - pairs_seen)
                             lr_active = max(
-                                (float(pg["lr"]) for pg in optimizer.param_groups if any(p.requires_grad for p in pg["params"])),
+                                (
+                                    float(pg["lr"])
+                                    for pg in optimizer.param_groups
+                                    if pg.get("role") != "bridge_scalars" and any(p.requires_grad for p in pg["params"])
+                                ),
                                 default=0.0,
                             )
                             g = model.ec_bridge.gate_summary()
@@ -1133,9 +1138,9 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                                 model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
                                 log_every_pairs=eval_log_every_pairs, desc="Eval Val",
                             )
+                            gates = model.ec_bridge.gate_summary()
                             ema.restore(model)
                             cl = ev_val["clinical"]
-                            gates = model.ec_bridge.gate_summary()
                             rec = {"epoch": ep_tag, "stage": cur_stage, "global_opt_step": global_opt_step, **cl, "gates": gates}
                             val_history.append(rec)
                             _atomic_write_json(rep_dir / "ec_cross_se_val_history.json", val_history)
