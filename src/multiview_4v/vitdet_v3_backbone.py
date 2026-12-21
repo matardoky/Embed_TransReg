@@ -664,13 +664,17 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
 
 def build_08f_v3_base_detector(params_cfg: Dict[str, Any]) -> Tuple[nn.Module, Any]:
     """Instancie le détecteur `08f v3` complet (et charge optionnellement un checkpoint `warm_08f_v3`)."""
-    from detectron2.checkpoint import DetectionCheckpointer
     from detectron2.modeling import build_model
 
     cfg = build_vitdet_v3_cfg(params_cfg)
     model = build_model(cfg)
     warm_ckpt = str(params_cfg.get("warm_08f_v3_ckpt") or "").strip()
     if warm_ckpt and os.path.isfile(warm_ckpt):
-        DetectionCheckpointer(model).load(warm_ckpt)
-        print(f"♻️ Warm-start détecteur 08f v3 chargé : {warm_ckpt}")
+        ck = torch.load(warm_ckpt, map_location="cpu", weights_only=False)
+        sd = ck["model"] if (isinstance(ck, dict) and "model" in ck) else ck
+        res = model.load_state_dict(sd, strict=False)
+        print(
+            f"♻️ Warm-start détecteur 08f v3 chargé : {warm_ckpt} "
+            f"(missing={len(res.missing_keys)}, unexpected={len(res.unexpected_keys)})"
+        )
     return model, cfg
