@@ -393,6 +393,7 @@ def test_collect_ipsilateral_pairs_1to1_invariant_and_resume_roundtrip(tmp_path:
 
 def test_val_causal_diagnostics_alpha_scale_nms_and_density_calibration():
     from src.multiview_4v.val_diagnostics import (
+        apply_density_logit_shift,
         apply_nms_to_preds,
         build_architect_verdict,
         compute_spatial_delta_s_auroc,
@@ -480,6 +481,15 @@ def test_val_causal_diagnostics_alpha_scale_nms_and_density_calibration():
     ]
     dcal = fit_density_calibration_val(tgts, preds_nms)
     assert "adaptive_balanced_1.0fp" in dcal["adaptive_modes"]
+    assert "val_opt_ratio_cd_ab" in dcal["adaptive_modes"]["adaptive_balanced_1.0fp"]
+    assert "dense_logit_shift" in dcal and "locked_delta_cd" in dcal["dense_logit_shift"] and "sweep" in dcal["dense_logit_shift"]
+    # Identité exacte à δ_CD=0.0, hausse stricte en C/D uniquement à δ_CD>0.0
+    p_id = apply_density_logit_shift(preds_nms, tgts, 0.0)
+    assert np.allclose(p_id[1]["scores"], preds_nms[1]["scores"])
+    assert np.allclose(p_id[2]["scores"], preds_nms[2]["scores"])
+    p_sh = apply_density_logit_shift(preds_nms, tgts, 0.6)
+    assert np.allclose(p_sh[1]["scores"], preds_nms[1]["scores"])  # A/B inchangé
+    assert np.all(p_sh[2]["scores"] > preds_nms[2]["scores"])      # C/D relevé (seuil effectif abaissé)
     rows_da = evaluate_density_adaptive_locked(tgts, preds_nms, dcal)
     assert len(rows_da) == 3
 

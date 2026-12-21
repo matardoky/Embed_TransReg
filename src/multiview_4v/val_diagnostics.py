@@ -350,12 +350,38 @@ def apply_platt_by_density(
     return out
 
 
+def apply_density_logit_shift(
+    preds_by_id: Dict[int, Dict[str, Any]],
+    tgts_all: Sequence[Dict[str, Any]],
+    delta_cd: float,
+) -> Dict[int, Dict[str, Any]]:
+    """Décale en espace logit uniquement les scores des clichés denses `C/D` (`tissueden in (3, 4)`)."""
+    d_val = float(delta_cd)
+    out: Dict[int, Dict[str, Any]] = {}
+    empty = {"boxes": np.zeros((0, 4), dtype=np.float32), "scores": np.zeros((0,), dtype=np.float32)}
+    for t in tgts_all:
+        iid = int(t["image_id"])
+        pr = preds_by_id.get(iid, empty)
+        b = np.asarray(pr["boxes"], dtype=np.float32).reshape(-1, 4)
+        s = np.asarray(pr["scores"], dtype=np.float32).reshape(-1)
+        if len(s) > 0 and d_val != 0.0 and int(t.get("tissueden", 2)) in (3, 4):
+            sc = np.clip(s, 1e-5, 1.0 - 1e-5)
+            z = np.log(sc / (1.0 - sc)) + d_val
+            s_cal = (1.0 / (1.0 + np.exp(-np.clip(z, -20.0, 20.0)))).astype(np.float32)
+        else:
+            s_cal = s.copy()
+        out[iid] = {"boxes": b.copy(), "scores": s_cal}
+    return out
+
+
 def fit_density_calibration_val(
     tgts_all: Sequence[Dict[str, Any]],
     preds_by_id: Dict[int, Dict[str, Any]],
     iou_froc: float = 0.20,
+    select_froc_weight: float = 0.65,
+    select_ap50_weight: float = 0.35,
 ) -> Dict[str, Any]:
-    """Calibre sur `Val` uniquement : seuils adaptatifs `A/B vs C/D` + Platt scaling par densité."""
+    """Calibre sur `Val` uniquement : ratio optimal `(tau_AB, tau_CD)`, shift logit `δ_CD` et Platt."""
     empty = {"boxes": np.zeros((0, 4), dtype=np.float32), "scores": np.zeros((0,), dtype=np.float32)}
     ab_t, ab_p, cd_t, cd_p = [], [], [], []
     for t in tgts_all:
@@ -367,23 +393,107 @@ def fit_density_calibration_val(
             ab_t.append(t)
             ab_p.append(pr)
 
-    profiles = {
-        "adaptive_screening_0.5fp": (0.25, 0.75),
-        "adaptive_balanced_1.0fp": (0.80, 1.40),
-        "adaptive_high_recall_1.5fp": (1.00, 2.20),
+    n_tot = max(len(tgts_all), 1)
+    w_ab = float(len(ab_t)) / float(n_tot)
+    w_cd = float(len(cd_t)) / float(n_tot)
+    ratio_grid = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5)
+    target_budgets = {
+        "adaptive_screening_0.5fp": 0.50,
+        "adaptive_balanced_1.0fp": 1.00,
+        "adaptive_high_recall_1.5fp": 1.50,
     }
     adaptive_modes: Dict[str, Any] = {}
-    for mname, (fp_ab, fp_cd) in profiles.items():
-        tau_ab, sens_ab = _find_tau_for_fppi(ab_p, ab_t, fp_ab, iou_froc=iou_froc)
-        tau_cd, sens_cd = _find_tau_for_fppi(cd_p, cd_t, fp_cd, iou_froc=iou_froc)
-        adaptive_modes[mname] = {
-            "tau_ab": tau_ab,
-            "tau_cd": tau_cd,
-            "val_target_fppi_ab": fp_ab,
-            "val_target_fppi_cd": fp_cd,
-            "val_sens_ab": sens_ab,
-            "val_sens_cd": sens_cd,
+    for mname, target_fppi in target_budgets.items():
+        best_obj = -1.0
+        best_entry: Dict[str, Any] = {}
+        for r in ratio_grid:
+            if len(ab_t) > 0 and len(cd_t) > 0:
+                fp_ab = float(target_fppi) / max(w_ab + float(r) * w_cd, 1e-6)
+                fp_cd = float(r) * fp_ab
+            else:
+                fp_ab = float(target_fppi)
+                fp_cd = float(target_fppi)
+            tau_ab, sens_ab = _find_tau_for_fppi(ab_p, ab_t, fp_ab, iou_froc=iou_froc)
+            tau_cd, sens_cd = _find_tau_for_fppi(cd_p, cd_t, fp_cd, iou_froc=iou_froc)
+            filt_preds = []
+            for t in tgts_all:
+                pr = preds_by_id.get(int(t["image_id"]), empty)
+                tau = tau_cd if int(t.get("tissueden", 2)) in (3, 4) else tau_ab
+                b = np.asarray(pr["boxes"], dtype=np.float32).reshape(-1, 4)
+                s = np.asarray(pr["scores"], dtype=np.float32).reshape(-1)
+                keep = s >= tau
+                filt_preds.append({"boxes": b[keep], "scores": s[keep]})
+            ev_all = evaluate_at_fixed_threshold(filt_preds, tgts_all, 0.0, iou_froc=iou_froc, cancer_only=False)
+            ev_can = evaluate_at_fixed_threshold(filt_preds, tgts_all, 0.0, iou_froc=iou_froc, cancer_only=True)
+            l_sens = 0.0 if math.isnan(float(ev_all["sensitivity"])) else float(ev_all["sensitivity"])
+            c_sens = 0.0 if math.isnan(float(ev_can["sensitivity"])) else float(ev_can["sensitivity"])
+            h_spec_raw = ev_all["healthy_specificity"]
+            h_spec = 0.0 if (h_spec_raw is None or math.isnan(float(h_spec_raw))) else float(h_spec_raw)
+            obj = 0.50 * l_sens + 0.35 * c_sens + 0.15 * h_spec
+            if (not best_entry) or (obj > best_obj):
+                best_obj = obj
+                best_entry = {
+                    "tau_ab": round(float(tau_ab), 4),
+                    "tau_cd": round(float(tau_cd), 4),
+                    "val_opt_ratio_cd_ab": float(r),
+                    "val_target_fppi_ab": round(float(fp_ab), 4),
+                    "val_target_fppi_cd": round(float(fp_cd), 4),
+                    "val_sens_ab": round(float(sens_ab), 4),
+                    "val_sens_cd": round(float(sens_cd), 4),
+                    "val_lesion_sens": round(l_sens, 4),
+                    "val_cancer_sens": round(c_sens, 4),
+                    "val_healthy_spec": round(h_spec, 4),
+                }
+        adaptive_modes[mname] = best_entry
+
+    # Balayage monotone à 1 scalaire δ_CD (alignement logit des scores C/D vs A/B sur Val)
+    preds_raw_list = [preds_by_id.get(int(t["image_id"]), empty) for t in tgts_all]
+    m_raw = compute_ap_and_froc(preds_raw_list, tgts_all, iou_ap=0.50, iou_froc=iou_froc, cancer_only=False)
+    mc_raw = compute_ap_and_froc(preds_raw_list, tgts_all, iou_ap=0.50, iou_froc=iou_froc, cancer_only=True)
+    froc_0 = 0.0 if math.isnan(m_raw["froc_mean"]) else float(m_raw["froc_mean"])
+    ap50_0 = 0.0 if math.isnan(m_raw["ap"]) else float(m_raw["ap"])
+    can1_0 = 0.0 if math.isnan(mc_raw.get("sens@1.0", float("nan"))) else float(mc_raw["sens@1.0"])
+    sel_0 = float(select_froc_weight) * froc_0 + float(select_ap50_weight) * ap50_0
+
+    delta_grid = (0.0, 0.15, 0.30, 0.45, 0.60, 0.80, 1.00, 1.20)
+    delta_sweep: Dict[str, Any] = {}
+    locked_delta_cd = 0.0
+    best_sel = sel_0
+    best_can1 = can1_0
+    best_froc = froc_0
+    for d_cd in delta_grid:
+        p_sh_map = apply_density_logit_shift(preds_by_id, tgts_all, d_cd)
+        p_sh_list = [p_sh_map.get(int(t["image_id"]), empty) for t in tgts_all]
+        ms = compute_ap_and_froc(p_sh_list, tgts_all, iou_ap=0.50, iou_froc=iou_froc, cancer_only=False)
+        msc = compute_ap_and_froc(p_sh_list, tgts_all, iou_ap=0.50, iou_froc=iou_froc, cancer_only=True)
+        fv = 0.0 if math.isnan(ms["froc_mean"]) else float(ms["froc_mean"])
+        av = 0.0 if math.isnan(ms["ap"]) else float(ms["ap"])
+        cv = 0.0 if math.isnan(msc.get("sens@1.0", float("nan"))) else float(msc["sens@1.0"])
+        sv = float(select_froc_weight) * fv + float(select_ap50_weight) * av
+        delta_sweep[f"{d_cd:.2f}"] = {
+            "froc_mean": round(fv, 4),
+            "ap50": round(av, 4),
+            "select_score": round(sv, 4),
+            "cancer_sens_1.0fp": round(cv, 4),
         }
+        if d_cd == 0.0:
+            continue
+        if (sv > sel_0 + 0.0005) and (sv > best_sel or (abs(sv - best_sel) <= 1e-6 and cv > best_can1)):
+            locked_delta_cd = float(d_cd)
+            best_sel = sv
+            best_froc = fv
+            best_can1 = cv
+
+    dense_logit_shift = {
+        "locked_delta_cd": round(locked_delta_cd, 4),
+        "val_select_before": round(sel_0, 4),
+        "val_select_after": round(best_sel, 4),
+        "val_froc_before": round(froc_0, 4),
+        "val_froc_after": round(best_froc, 4),
+        "val_can1fp_before": round(can1_0, 4),
+        "val_can1fp_after": round(best_can1, 4),
+        "sweep": delta_sweep,
+    }
 
     # Platt par densité
     def _collect_xy(sub_p, sub_t):
@@ -415,19 +525,18 @@ def fit_density_calibration_val(
         "dense_cd": _fit_platt_1d(x_cd, y_cd),
     }
 
-    preds_raw_list = [preds_by_id.get(int(t["image_id"]), empty) for t in tgts_all]
     preds_cal_map = apply_platt_by_density(preds_by_id, tgts_all, platt)
     preds_cal_list = [preds_cal_map.get(int(t["image_id"]), empty) for t in tgts_all]
-    m_raw = compute_ap_and_froc(preds_raw_list, tgts_all, iou_ap=0.50, iou_froc=iou_froc, cancer_only=False)
     m_cal = compute_ap_and_froc(preds_cal_list, tgts_all, iou_ap=0.50, iou_froc=iou_froc, cancer_only=False)
 
     return {
         "adaptive_modes": adaptive_modes,
+        "dense_logit_shift": dense_logit_shift,
         "platt": platt,
         "val_platt_check": {
-            "froc_before": round(0.0 if math.isnan(m_raw["froc_mean"]) else float(m_raw["froc_mean"]), 4),
+            "froc_before": round(froc_0, 4),
             "froc_after": round(0.0 if math.isnan(m_cal["froc_mean"]) else float(m_cal["froc_mean"]), 4),
-            "ap50_before": round(0.0 if math.isnan(m_raw["ap"]) else float(m_raw["ap"]), 4),
+            "ap50_before": round(ap50_0, 4),
             "ap50_after": round(0.0 if math.isnan(m_cal["ap"]) else float(m_cal["ap"]), 4),
         },
     }
@@ -721,8 +830,13 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
             locked_val_preds = pr_n
             locked_val_eval = ev_n
 
-    # 5. Calibration densité A/B vs C/D + Platt scaling sur Val verrouillé
-    density_cal = fit_density_calibration_val(tgts_val, locked_val_preds)
+    # 5. Calibration densité A/B vs C/D (ratio optimal + shift logit δ_CD + Platt) sur Val verrouillé
+    density_cal = fit_density_calibration_val(
+        tgts_val,
+        locked_val_preds,
+        select_froc_weight=float(cfg_dict.get("select_froc_weight", 0.65)),
+        select_ap50_weight=float(cfg_dict.get("select_ap50_weight", 0.35)),
+    )
 
     locked_cfg = {
         "schema": "ec_cross_se_val_locked_config_v1",
@@ -748,6 +862,14 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     print(f"  • Bridge OFF (mono)     : FROC={100*ev_off['clinical']['froc_mean']:.2f}% | AP50={100*ev_off['clinical']['ap50']:.2f}% | Select={100*ev_off['clinical']['select_score']:.2f}%")
     print(f"  • Compagne permutée     : FROC={100*ev_shuf['clinical']['froc_mean']:.2f}% | AP50={100*ev_shuf['clinical']['ap50']:.2f}% | Select={100*ev_shuf['clinical']['select_score']:.2f}%")
     print(f"  • Ratio résiduel ||ΔF||/||F_T|| : p4={internal_on['residual_ratio_p4_mean']} | p5={internal_on['residual_ratio_p5_mean']}")
+    ds_cal = density_cal.get("dense_logit_shift") or {}
+    if ds_cal:
+        print(
+            f"  • Alignement logit C/D (Val)    : δ_CD={ds_cal['locked_delta_cd']:.2f} | "
+            f"Sel {100*ds_cal['val_select_before']:.2f}% → {100*ds_cal['val_select_after']:.2f}% | "
+            f"FROC {100*ds_cal['val_froc_before']:.2f}% → {100*ds_cal['val_froc_after']:.2f}% | "
+            f"Can@1FP {100*ds_cal['val_can1fp_before']:.2f}% → {100*ds_cal['val_can1fp_after']:.2f}%"
+        )
     print(f"  • Verrou Val retenu     : ckpt={best_ckpt_name} | alpha_scale={locked_alpha_scale} | NMS={locked_nms:.2f} -> Select={100*locked_val_eval['clinical']['select_score']:.2f}%")
     print(f"  • Verdict Architecte    : {causal_doc['architect_verdict']['status']}")
     for n in causal_doc["architect_verdict"]["notes"]:
@@ -799,6 +921,11 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     tgts_test = _collect_supervised_targets_from_pairs(test_pairs)
     den_cal = locked_cfg.get("density_calibration") or {}
     density_adaptive_rows = evaluate_density_adaptive_locked(tgts_test, test_preds, den_cal) if den_cal else []
+    locked_delta_cd = float((den_cal.get("dense_logit_shift") or {}).get("locked_delta_cd", 0.0))
+    dense_shift_test_clinical = None
+    if den_cal.get("dense_logit_shift") is not None:
+        preds_dshift = apply_density_logit_shift(test_preds, tgts_test, locked_delta_cd)
+        dense_shift_test_clinical = evaluate_predictions_clinical(tgts_test, preds_dshift)["clinical"]
     platt_test_clinical = None
     if den_cal.get("platt"):
         preds_platt = apply_platt_by_density(test_preds, tgts_test, den_cal["platt"])
@@ -818,9 +945,11 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         "eval_ckpt": eval_ckpt.name,
         "locked_alpha_scale": float(locked_cfg.get("locked_alpha_scale", 1.0)),
         "locked_nms_thresh": locked_nms,
+        "locked_dense_logit_shift": round(locked_delta_cd, 4),
         "gates": model.ec_bridge.gate_summary(),
         "val_clinical": locked_cfg.get("val_clinical_locked"),
         "test_clinical": test_res["clinical"],
+        "test_clinical_dense_shift": dense_shift_test_clinical,
         "test_clinical_platt": platt_test_clinical,
         "locked_test_eval": test_res["locked_test_eval"],
         "density_adaptive_test_eval": density_adaptive_rows,
@@ -843,6 +972,12 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         int(rs_old.get("global_opt_step", 0)), 3, eval_ckpt.name, rs_old.get("best_state", {}),
     )
     print("\n✅ TEST VIERGE EC-CrossSE (VERROUILLÉ VAL) :", json.dumps(test_res["clinical"], indent=2))
+    if dense_shift_test_clinical:
+        print(
+            f"🎛️ Alignement logit C/D (δ_CD={locked_delta_cd:.2f}) Test Vierge : "
+            f"FROC {100*test_res['clinical']['froc_mean']:.2f}% → {100*dense_shift_test_clinical['froc_mean']:.2f}% | "
+            f"AP50 {100*dense_shift_test_clinical['ap50']:.2f}% | Can@1FP {100*dense_shift_test_clinical['cancer_sens_1.0fp']:.2f}%"
+        )
     if platt_test_clinical:
         print(f"🌡️ Platt Densité Test Vierge : FROC {100*test_res['clinical']['froc_mean']:.2f}% → {100*platt_test_clinical['froc_mean']:.2f}% | AP50 {100*platt_test_clinical['ap50']:.2f}%")
     return summary
