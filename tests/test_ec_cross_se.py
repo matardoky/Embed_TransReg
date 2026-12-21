@@ -389,3 +389,108 @@ def test_collect_ipsilateral_pairs_1to1_invariant_and_resume_roundtrip(tmp_path:
     ck_p = tmp_path / "ckpt.pth"
     _atomic_torch_save({"step": 42}, ck_p)
     assert torch.load(str(ck_p), weights_only=False)["step"] == 42
+
+
+def test_val_causal_diagnostics_alpha_scale_nms_and_density_calibration():
+    from src.multiview_4v.val_diagnostics import (
+        apply_nms_to_preds,
+        build_architect_verdict,
+        compute_spatial_delta_s_auroc,
+        evaluate_density_adaptive_locked,
+        fit_density_calibration_val,
+        make_shuffled_companion_pairs,
+    )
+
+    # 1. eval_alpha_scale=0.0 (Bridge OFF exact) & delta_ratio_p4/p5 en eval
+    ph = _make_breast_phantom(160, 128)
+    anat = compute_anatomical_pnl_maps(ph, "CC")
+    bridge = ECCrossSEFPNBridge(channels=256, num_heads=4, head_dim=64, alpha_init=1.0)
+    with torch.no_grad():
+        bridge.bridge_p4.zero_conv.weight.fill_(0.02)
+        bridge.bridge_p5.zero_conv.weight.fill_(0.02)
+        bridge.p4_to_p3.bias.fill_(0.5)
+    bridge.eval()
+    ft = {
+        "p3": torch.randn(1, 256, 16, 12),
+        "p4": torch.randn(1, 256, 8, 6),
+        "p5": torch.randn(1, 256, 4, 3),
+        "p6": torch.randn(1, 256, 2, 2),
+    }
+    ft["p6"] = torch.nn.functional.max_pool2d(ft["p5"], kernel_size=1, stride=2, padding=0)
+    fc = {k: torch.randn_like(v) for k, v in ft.items()}
+
+    bridge.eval_alpha_scale = 0.0
+    out_off, _ = bridge.forward_single_direction(ft, fc, anat, anat, return_attention=False)
+    for k in ("p3", "p4", "p5", "p6"):
+        assert torch.allclose(out_off[k], ft[k], atol=0.0)
+
+    bridge.eval_alpha_scale = 1.0
+    out_1, att_1 = bridge.forward_single_direction(ft, fc, anat, anat, return_attention=True)
+    assert att_1 is not None and att_1["delta_ratio_p4"] > 0.0 and att_1["delta_ratio_p5"] > 0.0
+
+    bridge.eval_alpha_scale = 0.5
+    out_half, _ = bridge.forward_single_direction(ft, fc, anat, anat, return_attention=False)
+    assert torch.allclose(out_half["p4"] - ft["p4"], 0.5 * (out_1["p4"] - ft["p4"]), atol=1e-5)
+
+    # 2. make_shuffled_companion_pairs : invariant 1:1 strict + autre patiente + vue orthogonale
+    pairs = [
+        {
+            "pair_id": "P1_L", "empi_anon": "P1", "pair_mode": "dual_supervised", "n_supervised": 2,
+            "view_a": {"image_id": 1, "canonical_view": "CC", "supervise": True, "file_name": "p1_cc.png"},
+            "view_b": {"image_id": 2, "canonical_view": "MLO", "supervise": True, "file_name": "p1_mlo.png"},
+        },
+        {
+            "pair_id": "P2_R", "empi_anon": "P2", "pair_mode": "dual_supervised", "n_supervised": 2,
+            "view_a": {"image_id": 3, "canonical_view": "CC", "supervise": True, "file_name": "p2_cc.png"},
+            "view_b": {"image_id": 4, "canonical_view": "MLO", "supervise": True, "file_name": "p2_mlo.png"},
+        },
+        {
+            "pair_id": "P3_L", "empi_anon": "P3", "pair_mode": "mono_fallback", "n_supervised": 1,
+            "view_a": {"image_id": 5, "canonical_view": "CC", "supervise": True, "file_name": "p3_cc.png"},
+            "view_b": None,
+        },
+    ]
+    shuf = make_shuffled_companion_pairs(pairs, seed=42)
+    sup_ids = sorted(int(p["view_a"]["image_id"]) for p in shuf if p["view_a"].get("supervise"))
+    assert sup_ids == [1, 2, 3, 4, 5]
+    for p in shuf:
+        if p["view_b"] is not None:
+            assert p["view_b"]["supervise"] is False
+            assert p["view_a"]["canonical_view"] != p["view_b"]["canonical_view"]
+            assert not p["view_b"]["file_name"].startswith(p["empi_anon"].lower())
+
+    # 3. AUROC spatial ΔS_epi (séparation parfaite -> 1.0)
+    ds_map = np.zeros((10, 10), dtype=np.float32)
+    ds_map[2:5, 2:5] = 0.9
+    pm = np.ones((10, 10), dtype=np.float32)
+    res_auroc = compute_spatial_delta_s_auroc([(ds_map, pm, np.array([[20.0, 20.0, 50.0, 50.0]]), (100, 100))])
+    assert res_auroc["auroc"] == 1.0 and res_auroc["mean_gt"] > res_auroc["mean_bg"]
+
+    # 4. NMS CPU + calibration densité A/B vs C/D + verdict d'architecte
+    preds_raw = {
+        1: {"boxes": np.array([[10, 10, 50, 50], [12, 12, 52, 52], [80, 80, 110, 110]], dtype=np.float32), "scores": np.array([0.9, 0.7, 0.2], dtype=np.float32)},
+        2: {"boxes": np.array([[10, 10, 50, 50], [70, 70, 95, 95]], dtype=np.float32), "scores": np.array([0.65, 0.3], dtype=np.float32)},
+    }
+    preds_nms = apply_nms_to_preds(preds_raw, nms_thresh=0.35)
+    assert len(preds_nms[1]["boxes"]) == 2  # les deux boîtes qui se chevauchent à ~0.82 fusionnent
+
+    tgts = [
+        {"image_id": 1, "boxes": np.array([[10, 10, 50, 50]], dtype=np.float32), "is_cancers": [True], "tissueden": 2},
+        {"image_id": 2, "boxes": np.array([[10, 10, 50, 50]], dtype=np.float32), "is_cancers": [True], "tissueden": 3},
+    ]
+    dcal = fit_density_calibration_val(tgts, preds_nms)
+    assert "adaptive_balanced_1.0fp" in dcal["adaptive_modes"]
+    rows_da = evaluate_density_adaptive_locked(tgts, preds_nms, dcal)
+    assert len(rows_da) == 3
+
+    verd = build_architect_verdict(
+        {
+            "bridge_on": {"froc_mean": 0.65, "ap50": 0.34, "select_score": 0.5415},
+            "bridge_off": {"froc_mean": 0.63, "ap50": 0.32, "select_score": 0.5215},
+            "shuffled_companion": {"froc_mean": 0.61, "ap50": 0.31, "select_score": 0.5050},
+            "residual_ratio_p4_mean": 0.12,
+            "delta_s_spatial_p4": {"auroc": 0.78},
+        },
+        {"w_norm_p4": 0.45, "w_norm_p5": 0.38},
+    )
+    assert verd["status"] == "READY_FOR_TEST"

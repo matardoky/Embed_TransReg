@@ -724,7 +724,14 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     ckpt_period = int(cfg_dict.get("checkpoint_period", 50))
     keep_ckpts = int(cfg_dict.get("ckpt_max_to_keep", 2))
     smoke_pairs = cfg_dict.get("smoke_test_pairs")
-    run_mode = str(cfg_dict.get("run_mode", "auto"))
+    run_mode = str(cfg_dict.get("run_mode", "train_only"))
+
+    if run_mode == "val_calibrate":
+        from src.multiview_4v.val_diagnostics import run_val_causal_and_calibration
+        return run_val_causal_and_calibration(cfg_dict)
+    if run_mode == "eval_test_locked":
+        from src.multiview_4v.val_diagnostics import run_locked_test_vierge_eval
+        return run_locked_test_vierge_eval(cfg_dict)
 
     search_dirs = [Path(d) for d in cfg_dict["image_search_dirs"]]
     train_pairs = collect_ipsilateral_pairs(cfg_dict["train_exams_json"])
@@ -1020,10 +1027,19 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
-    p = argparse.ArgumentParser(description="Entraîne et évalue EC-CrossSE (CC <-> MLO, sans LesionCrop).")
+    p = argparse.ArgumentParser(description="Entraîne, calibre (Val) et évalue EC-CrossSE (CC <-> MLO, sans LesionCrop).")
     p.add_argument("params_json", type=str, help="Chemin vers ec_cross_se_params.json")
+    p.add_argument(
+        "--mode",
+        type=str,
+        default=None,
+        choices=("train_only", "val_calibrate", "eval_test_locked", "auto", "eval_only"),
+        help="Surcharge optionnelle de run_mode (train_only | val_calibrate | eval_test_locked | auto | eval_only)",
+    )
     args = p.parse_args(argv)
     cfg = json.loads(Path(args.params_json).read_text(encoding="utf-8"))
+    if args.mode is not None:
+        cfg["run_mode"] = args.mode
     run_ec_cross_se_training(cfg)
 
 

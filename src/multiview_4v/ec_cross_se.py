@@ -584,6 +584,7 @@ class ECCrossSEFPNBridge(nn.Module):
         nn.init.zeros_(self.p4_to_p3.weight)
         nn.init.zeros_(self.p4_to_p3.bias)
         self.alpha_p3 = nn.Parameter(torch.tensor(float(alpha_init), dtype=torch.float32))
+        self.eval_alpha_scale: float = 1.0
 
     def gate_summary(self) -> Dict[str, Any]:
         return {
@@ -613,18 +614,28 @@ class ECCrossSEFPNBridge(nn.Module):
         if feat_c is None or anat_c is None:
             return feat_t, None
 
+        scale = 1.0 if self.training else float(self.eval_alpha_scale)
+        if scale == 0.0 and not return_attention:
+            return feat_t, None
+
         p4_out, delta_p4, attn_p4 = self.bridge_p4(
             feat_t["p4"], feat_c["p4"], anat_t, anat_c, return_attention=return_attention
         )
-        p5_out, _, attn_p5 = self.bridge_p5(
+        p5_out, delta_p5, attn_p5 = self.bridge_p5(
             feat_t["p5"], feat_c["p5"], anat_t, anat_c, return_attention=return_attention
         )
+
+        if scale != 1.0:
+            delta_p4 = delta_p4 * scale
+            delta_p5 = delta_p5 * scale
+            p4_out = feat_t["p4"] + delta_p4
+            p5_out = feat_t["p5"] + delta_p5
 
         out: Dict[str, torch.Tensor] = dict(feat_t)
         out["p4"] = p4_out
         out["p5"] = p5_out
 
-        if "p3" in feat_t:
+        if "p3" in feat_t and scale != 0.0:
             h3, w3 = feat_t["p3"].shape[-2:]
             m3 = _resize_map_to_tensor(anat_t["parenchyma_mask"], (h3, w3), feat_t["p3"].device, is_mask=True)
             up_d4 = F.interpolate(delta_p4, size=(h3, w3), mode="bilinear", align_corners=False)
@@ -633,7 +644,11 @@ class ECCrossSEFPNBridge(nn.Module):
         if "p6" in feat_t:
             out["p6"] = F.max_pool2d(p5_out, kernel_size=1, stride=2, padding=0)
 
-        attn_pack = {"p4": attn_p4, "p5": attn_p5} if return_attention else None
+        attn_pack = None
+        if return_attention:
+            r4 = float(delta_p4.detach().float().norm().item() / (feat_t["p4"].detach().float().norm().item() + 1e-8))
+            r5 = float(delta_p5.detach().float().norm().item() / (feat_t["p5"].detach().float().norm().item() + 1e-8))
+            attn_pack = {"p4": attn_p4, "p5": attn_p5, "delta_ratio_p4": r4, "delta_ratio_p5": r5}
         return out, attn_pack
 
 
