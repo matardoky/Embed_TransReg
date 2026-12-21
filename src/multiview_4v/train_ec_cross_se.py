@@ -1064,7 +1064,9 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             loss_scaled.backward()
                         has_backward_in_step = True
 
-                    running_loss += float(loss_sum.detach().item()) if torch.is_tensor(loss_sum) else float(loss_sum)
+                    _lv = float(loss_sum.detach().item()) if torch.is_tensor(loss_sum) else float(loss_sum)
+                    if math.isfinite(_lv):
+                        running_loss += _lv
                     acc_views += int(n_sup)
                     pairs_seen += 1
 

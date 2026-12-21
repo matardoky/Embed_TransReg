@@ -1012,7 +1012,7 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     _write_run_state(
         out_dir, "eval_completed",
         int(rs_old.get("epoch", 0)), 0, float(rs_old.get("total_epochs", 0.0)),
-        int(rs_old.get("global_opt_step", 0)), 3, eval_ckpt.name, rs_old.get("best_state", {}),
+        int(rs_old.get("global_opt_step", 0)), 2, eval_ckpt.name, rs_old.get("best_state", {}),
     )
     print("\n✅ TEST VIERGE EC-CrossSE (VERROUILLÉ VAL) :", json.dumps(test_res["clinical"], indent=2))
     if dense_shift_test_clinical:
