@@ -494,3 +494,40 @@ def test_val_causal_diagnostics_alpha_scale_nms_and_density_calibration():
         {"w_norm_p4": 0.45, "w_norm_p5": 0.38},
     )
     assert verd["status"] == "READY_FOR_TEST"
+
+
+def test_stage_aware_early_stopper_and_checkpoint_roundtrip():
+    from src.multiview_4v.train_ec_cross_se import StageAwareEarlyStopper
+
+    # Stage 1 (2 ép.) + Stage 2 (4 ép.) + grâce 1.0 ép. -> armé seulement à stage=3 et ep >= 7.0
+    es = StageAwareEarlyStopper(enabled=True, patience_evals=3, min_delta=0.002, min_epoch=7.0, required_stage=3)
+
+    # En Palier 1 & 2, même 6 évals plates ne doivent JAMAIS déclencher l'arrêt
+    assert es.step(0.45, epoch=0.5, stage_idx=1) is False
+    for ep in (1.0, 1.5, 2.0, 3.0, 4.0, 5.0):
+        assert es.step(0.44, epoch=ep, stage_idx=2 if ep >= 2.0 else 1) is False
+    assert es.bad_evals == 0
+
+    # Début Palier 3 (période de grâce ep=6.5 < 7.0) : pas encore armé
+    assert es.step(0.44, epoch=6.5, stage_idx=3) is False
+    assert es.bad_evals == 0
+
+    # Armé dès ep >= 7.0 : 2 évals sans gain -> patience 2/3, puis reprise crash-safe
+    assert es.step(0.451, epoch=7.0, stage_idx=3) is False  # +0.001 < min_delta (0.002)
+    assert es.step(0.450, epoch=7.5, stage_idx=3) is False
+    assert es.bad_evals == 2
+
+    # Roundtrip state_dict (reprise crash-safe)
+    es2 = StageAwareEarlyStopper(enabled=True, patience_evals=3, min_delta=0.002, min_epoch=7.0, required_stage=3)
+    es2.load_state_dict(es.state_dict())
+    assert es2.bad_evals == 2
+
+    # Gain significatif (+0.01) remet la patience à 0
+    assert es2.step(0.460, epoch=8.0, stage_idx=3) is False
+    assert es2.bad_evals == 0
+
+    # 3 évals consécutives sans gain -> déclenchement propre
+    assert es2.step(0.461, epoch=8.5, stage_idx=3) is False
+    assert es2.step(0.459, epoch=9.0, stage_idx=3) is False
+    assert es2.step(0.458, epoch=9.5, stage_idx=3) is True
+    assert es2.triggered is True and es2.stopped_epoch == 9.5

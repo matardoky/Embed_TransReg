@@ -150,6 +150,7 @@ def _write_run_state(
     stage_idx: int,
     last_ckpt: str,
     best_state: Dict[str, Any],
+    early_stopped: bool = False,
 ) -> None:
     doc = {
         "schema": "ec_cross_se_run_state_v1",
@@ -161,6 +162,7 @@ def _write_run_state(
         "stage_idx": int(stage_idx),
         "last_checkpoint": str(last_ckpt),
         "best_state": best_state,
+        "early_stopped": bool(early_stopped),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     _atomic_write_json(Path(out_dir) / "run_state.json", doc)
@@ -455,6 +457,60 @@ def compute_step_lr_multiplier(step: int, total_steps: int, warmup_steps: int, m
     progress = max(0.0, min(1.0, progress))
     cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
     return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+
+class StageAwareEarlyStopper:
+    """Early Stopping compatible avec le dégel progressif en 3 paliers (armé uniquement en Palier 3 + grâce)."""
+
+    def __init__(
+        self,
+        enabled: bool = True,
+        patience_evals: int = 4,
+        min_delta: float = 0.002,
+        min_epoch: float = 7.0,
+        required_stage: int = 3,
+    ):
+        self.enabled = bool(enabled)
+        self.patience_evals = max(1, int(patience_evals))
+        self.min_delta = float(min_delta)
+        self.min_epoch = float(min_epoch)
+        self.required_stage = int(required_stage)
+        self.best_ref_score: float = -1.0
+        self.bad_evals: int = 0
+        self.triggered: bool = False
+        self.stopped_epoch: Optional[float] = None
+
+    def step(self, score: float, epoch: float, stage_idx: int) -> bool:
+        val = float(score)
+        if val > self.best_ref_score + self.min_delta:
+            self.best_ref_score = val
+            self.bad_evals = 0
+            return False
+        if not self.enabled or int(stage_idx) < self.required_stage or float(epoch) < (self.min_epoch - 1e-9):
+            self.bad_evals = 0
+            return False
+        self.bad_evals += 1
+        if self.bad_evals >= self.patience_evals:
+            self.triggered = True
+            self.stopped_epoch = float(epoch)
+            return True
+        return False
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "best_ref_score": self.best_ref_score,
+            "bad_evals": self.bad_evals,
+            "triggered": self.triggered,
+            "stopped_epoch": self.stopped_epoch,
+        }
+
+    def load_state_dict(self, state: Optional[Dict[str, Any]]) -> None:
+        if not isinstance(state, dict):
+            return
+        self.best_ref_score = float(state.get("best_ref_score", self.best_ref_score))
+        self.bad_evals = int(state.get("bad_evals", 0))
+        self.triggered = bool(state.get("triggered", False))
+        self.stopped_epoch = state.get("stopped_epoch")
 
 
 class TrainableModelEMA:
@@ -780,7 +836,16 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=num_workers, collate_fn=pair_collate_fn)
     test_loader = DataLoader(test_ds, batch_size=1, shuffle=False, num_workers=num_workers, collate_fn=pair_collate_fn)
 
-    # Reprise crash-safe
+    # Reprise crash-safe & Early Stopping Stage-Aware
+    es_grace = float(cfg_dict.get("early_stopping_stage3_grace_epochs", 1.0))
+    es_min_ep = float(stage_epochs[0] + stage_epochs[1] + es_grace)
+    early_stopper = StageAwareEarlyStopper(
+        enabled=bool(cfg_dict.get("early_stopping_enabled", True)),
+        patience_evals=int(cfg_dict.get("early_stopping_patience_evals", 4)),
+        min_delta=float(cfg_dict.get("early_stopping_min_delta", 0.002)),
+        min_epoch=es_min_ep,
+        required_stage=3,
+    )
     start_epoch, start_pair_idx, global_opt_step = 0, 0, 0
     best_score = -1.0
     best_state: Dict[str, Any] = {"select_score": -1.0, "froc_mean": 0.0, "ap50": 0.0, "epoch": 0.0}
@@ -814,6 +879,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                 best_score = float(ck.get("best_score", -1.0))
                 best_state = dict(ck.get("best_state") or best_state)
                 val_history = list(ck.get("history", []))
+                early_stopper.load_state_dict(ck.get("early_stopper"))
                 _restore_rng_state(ck.get("rng_state"))
                 print(f"♻️ Reprise crash-safe depuis {Path(cp).name} : ep={start_epoch}, pair={start_pair_idx}/{len(train_pairs)}, step={global_opt_step}")
                 break
@@ -843,6 +909,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
             "ema": ema.state_dict(),
             "best_score": best_score,
             "best_state": best_state,
+            "early_stopper": early_stopper.state_dict(),
             "history": val_history,
             "rng_state": _capture_rng_state(),
         }, out_dir / name)
@@ -960,6 +1027,16 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             ema.restore(model)
                             print(f"🏆 Nouveau meilleur model_best.pth sauvegardé (Select={100*best_score:.2f}%)")
 
+                        if early_stopper.step(cl["select_score"], ep_tag, cur_stage):
+                            print(
+                                f"⏹️ Early Stopping Stage-Aware déclenché @ ep {ep_tag:.2f} "
+                                f"({early_stopper.bad_evals}/{early_stopper.patience_evals} évals sans gain >= +{100*early_stopper.min_delta:.2f} pt "
+                                f"| best Select={100*best_score:.2f}%)"
+                            )
+                            break
+                        elif early_stopper.enabled and cur_stage >= 3 and ep_tag >= early_stopper.min_epoch and early_stopper.bad_evals > 0:
+                            print(f"   ⏳ Patience Early Stopping : {early_stopper.bad_evals}/{early_stopper.patience_evals} évals sans gain significatif")
+
                     if stop_flag["requested"]:
                         _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
                         print("🛑 SIGTERM reçu — checkpoint atomique sauvegardé proprement.")
@@ -968,12 +1045,19 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                     if global_opt_step % ckpt_period == 0:
                         _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
 
+            if early_stopper.triggered:
+                break
             _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep + 1, 0, cur_stage, status="training")
 
         ema.apply_to(model)
         _atomic_torch_save({"model": _extract_trainable_state_dict(model), "best_state": best_state}, out_dir / "model_final.pth")
         ema.restore(model)
-        _write_run_state(out_dir, "train_completed", total_epochs, 0, total_epochs, global_opt_step, 3, "model_final.pth", best_state)
+        _write_run_state(
+            out_dir, "train_completed",
+            int(math.ceil(early_stopper.stopped_epoch)) if early_stopper.triggered and early_stopper.stopped_epoch is not None else total_epochs,
+            0, total_epochs, global_opt_step, max(cur_stage, 1), "model_final.pth", best_state,
+            early_stopped=early_stopper.triggered,
+        )
 
     try:
         signal.signal(signal.SIGTERM, prev_handler)
