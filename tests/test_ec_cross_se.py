@@ -758,3 +758,136 @@ def test_bi_view_tta_wbf_unflip_cache_and_isolation(tmp_path: Path):
         raise AssertionError("eval_tta_test doit échouer si ec_cross_se_tta_val_locked_config.json est absent")
     except AssertionError as exc:
         assert "Verrou TTA Val manquant" in str(exc)
+
+
+def test_gallery_viewer_08h_style_streaming_matching_and_filters(tmp_path: Path):
+    from src.evaluation.gallery_viewer import (
+        collect_gallery_records,
+        filter_and_sort_gallery_records,
+        match_preds_to_gt_froc,
+        resolve_gallery_predictions_and_thresholds,
+        stream_ec_cross_se_gallery,
+    )
+
+    # 1. Fantômes 16-bit : 3 présents + 1 image manquante pour tester le repli
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    for name in ("p1_cc.png", "p1_mlo.png", "p2_cc.png"):
+        cv2.imwrite(str(img_dir / name), _make_breast_phantom(240, 180))
+
+    # 2. exams_4view_test.json (4 images : cancer TP, cancer raté FN, saine FP, manquante GT Mass)
+    exams_doc = {
+        "exams": [
+            {
+                "exam_id": "EX1", "empi_anon": "P1", "acc_anon": "A1",
+                "views": {
+                    "L_CC": {
+                        "image_id": 1, "file_name": "p1_cc.png", "canonical_view": "CC", "side": "L",
+                        "supervise": True, "tissueden_clean": 3, "manufacturer": "HOLOGIC",
+                        "annotations": [{"bbox": [20, 30, 60, 70], "is_cancer": True, "subtype_orig": "Mass", "massshape": "O"}],
+                    },
+                    "L_MLO": {
+                        "image_id": 2, "file_name": "p1_mlo.png", "canonical_view": "MLO", "side": "L",
+                        "supervise": True, "tissueden_clean": 4, "manufacturer": "HOLOGIC",
+                        "annotations": [{"bbox": [40, 50, 50, 50], "is_cancer": True, "subtype_orig": "Asymmetry", "massshape": "F"}],
+                    },
+                },
+            },
+            {
+                "exam_id": "EX2", "empi_anon": "P2", "acc_anon": "A2",
+                "views": {
+                    "R_CC": {
+                        "image_id": 3, "file_name": "p2_cc.png", "canonical_view": "CC", "side": "R",
+                        "supervise": True, "tissueden_clean": 2, "manufacturer": "HOLOGIC",
+                        "annotations": [],
+                    },
+                    "R_MLO": {
+                        "image_id": 4, "file_name": "missing_mlo.png", "canonical_view": "MLO", "side": "R",
+                        "supervise": True, "tissueden_clean": 1, "manufacturer": "HOLOGIC",
+                        "annotations": [{"bbox": [10, 10, 40, 40], "is_cancer": False, "subtype_orig": "Mass", "massshape": "R"}],
+                    },
+                },
+            },
+        ]
+    }
+    exams_p = tmp_path / "exams_4view_test.json"
+    exams_p.write_text(json.dumps(exams_doc), encoding="utf-8")
+
+    rep_dir = tmp_path / "rapports"
+    rep_dir.mkdir()
+    lcfg_common = {
+        "operating_thresholds": {"operating_points": {"balanced_1.0fp": {"target_fppi": 1.0, "score_threshold": 0.25}}},
+        "density_calibration": {"adaptive_modes": {"adaptive_balanced_1.0fp": {"tau_ab": 0.30, "tau_cd": 0.15}}},
+    }
+    (rep_dir / "ec_cross_se_val_locked_config.json").write_text(json.dumps(lcfg_common), encoding="utf-8")
+    (rep_dir / "ec_cross_se_tta_val_locked_config.json").write_text(json.dumps(lcfg_common), encoding="utf-8")
+
+    preds_single = {
+        "preds_by_id": {
+            "1": {"boxes": [[22, 32, 82, 102]], "scores": [0.85]},      # TP cancer
+            "2": {"boxes": [[120, 120, 160, 160]], "scores": [0.40]},   # FP + cancer raté FN
+            "3": {"boxes": [[15, 15, 55, 55]], "scores": [0.35]},       # FP sur saine
+            "4": {"boxes": [], "scores": []},                           # FN sur image manquante
+        }
+    }
+    preds_tta = {
+        "preds_by_id": {
+            "1": {"boxes": [[21, 31, 81, 101]], "scores": [0.91]},      # TP cancer
+            "2": {"boxes": [[120, 120, 160, 160]], "scores": [0.42]},   # FP + cancer raté FN
+            "3": {"boxes": [[15, 15, 55, 55]], "scores": [0.28]},       # FP en seuil global (0.25), filtré en adaptatif A/B (0.30)
+            "4": {"boxes": [], "scores": []},
+        }
+    }
+    (rep_dir / "ec_cross_se_test_predictions.json").write_text(json.dumps(preds_single), encoding="utf-8")
+    (rep_dir / "ec_cross_se_tta_test_predictions.json").write_text(json.dumps(preds_tta), encoding="utf-8")
+
+    # 3. Résolution auto / single / gt_only
+    r_auto = resolve_gallery_predictions_and_thresholds(tmp_path, split="test", pred_source="auto")
+    assert r_auto["pred_source_used"] == "tta" and r_auto["tau_global"] == 0.25
+    r_single = resolve_gallery_predictions_and_thresholds(tmp_path, split="test", pred_source="single")
+    assert r_single["pred_source_used"] == "single"
+    r_gt = resolve_gallery_predictions_and_thresholds(tmp_path, split="test", pred_source="gt_only")
+    assert r_gt["pred_source_used"] == "gt_only" and r_gt["preds_by_id"] == {}
+
+    # 4. Matching TP/FP/FN exact
+    m = match_preds_to_gt_froc(
+        [[22, 32, 82, 102], [120, 120, 160, 160]], [0.85, 0.30],
+        [[20, 30, 80, 100], [10, 150, 40, 190]], [True, False],
+        score_thresh=0.25, iou_thr=0.20,
+    )
+    assert m["n_tp"] == 1 and m["n_fp"] == 1 and m["n_fn"] == 1
+    assert m["n_cancers"] == 1 and m["n_cancers_tp"] == 1 and m["n_cancers_fn"] == 0
+
+    # 5. Filtres cliniques & densité adaptative
+    recs = collect_gallery_records(exams_p, r_auto["preds_by_id"], tau_ab=0.30, tau_cd=0.15, iou_thr=0.20)
+    assert [r["image_id"] for r in filter_and_sort_gallery_records(recs, filter_mode="missed_cancers")] == [2]
+    assert [r["image_id"] for r in filter_and_sort_gallery_records(recs, filter_mode="fp")] == [2]  # id=3 filtré par tau_ab=0.30
+    assert sorted(r["image_id"] for r in filter_and_sort_gallery_records(recs, filter_mode="dense_cd")) == [1, 2]
+
+    # 6. Streaming continu overlay (2x3) et side_by_side + écriture JPEG + gestion image manquante
+    save_ov = tmp_path / "gal_ov"
+    st_ov = stream_ec_cross_se_gallery(
+        out_dir=tmp_path, exams_json_path=exams_p, search_dirs=[img_dir],
+        split="test", pred_source="auto", display_mode="overlay",
+        filter_mode="all", sort_mode="fn_first",
+        images_per_block=6, grid_cols=3, tile_w=240, tile_h=300,
+        save_dir=save_ov, display_inline=False,
+    )
+    assert st_ov["n_selected"] == 4 and st_ov["n_blocks"] == 1
+    assert st_ov["n_tp"] == 1 and st_ov["n_fn"] == 2 and st_ov["n_fp"] == 2
+    assert st_ov["n_cancers"] == 2 and st_ov["n_cancers_tp"] == 1
+    assert len(st_ov["saved_files"]) == 1
+    im_ov = cv2.imread(st_ov["saved_files"][0])
+    assert im_ov is not None and im_ov.shape == (26 + 2 * 300, 3 * 240, 3)
+
+    save_sbs = tmp_path / "gal_sbs"
+    st_sbs = stream_ec_cross_se_gallery(
+        out_dir=tmp_path, exams_json_path=exams_p, search_dirs=[img_dir],
+        split="test", pred_source="single", display_mode="side_by_side",
+        filter_mode="cancers", sort_mode="cancers_first",
+        images_per_block=2, grid_cols=2, tile_w=200, tile_h=260,
+        save_dir=save_sbs, display_inline=False,
+    )
+    assert st_sbs["pred_source_used"] == "single" and st_sbs["n_selected"] == 2
+    im_sbs = cv2.imread(st_sbs["saved_files"][0])
+    assert im_sbs is not None and im_sbs.shape == (26 + 260, 2 * (2 * 200), 3)
