@@ -178,6 +178,10 @@ def register_epiroi_cascade_roi_heads() -> None:
     """Enregistre `EpiRoICascadeROIHeads` une seule fois dans le registre Detectron2."""
     from detectron2.modeling import ROI_HEADS_REGISTRY
     from detectron2.modeling.roi_heads.cascade_rcnn import CascadeROIHeads
+    try:
+        from detectron2.modeling.roi_heads.cascade_rcnn import _ScaleGradient
+    except ImportError:
+        _ScaleGradient = None
 
     if "EpiRoICascadeROIHeads" in ROI_HEADS_REGISTRY:
         return
@@ -204,10 +208,10 @@ def register_epiroi_cascade_roi_heads() -> None:
             self._epiroi_aux_losses: List[torch.Tensor] = []
             self._last_eval_diag: Optional[Dict[str, Any]] = None
 
-        def _forward_box(self, features, proposals):
+        def _forward_box(self, features, proposals, targets=None):
             self._epiroi_aux_losses = []
             self._last_eval_diag = None
-            out = super()._forward_box(features, proposals)
+            out = super()._forward_box(features, proposals, targets)
             if self.training and isinstance(out, dict) and self._epiroi_aux_losses and self.epiroi_aux_loss_weight > 0.0:
                 out["loss_epiroi_aux"] = self.epiroi_aux_loss_weight * (
                     sum(self._epiroi_aux_losses) / float(len(self._epiroi_aux_losses))
@@ -218,6 +222,8 @@ def register_epiroi_cascade_roi_heads() -> None:
             from detectron2.structures import Boxes
 
             box_features = self.box_pooler(features, [x.proposal_boxes for x in proposals])
+            if self.training and _ScaleGradient is not None:
+                box_features = _ScaleGradient.apply(box_features, 1.0 / self.num_cascade_stages)
             box_features = self.box_head[stage](box_features)
             scores, proposal_deltas = self.box_predictor[stage](box_features)
 
@@ -236,6 +242,8 @@ def register_epiroi_cascade_roi_heads() -> None:
                             h_c = self.box_head[stage](h_c)
                     else:
                         h_c = self.box_pooler(comp_feat_list, [Boxes(comp_boxes_t)])
+                        if self.training and _ScaleGradient is not None:
+                            h_c = _ScaleGradient.apply(h_c, 1.0 / self.num_cascade_stages)
                         h_c = self.box_head[stage](h_c)
 
                     t_boxes = proposals[0].proposal_boxes.tensor
@@ -245,7 +253,7 @@ def register_epiroi_cascade_roi_heads() -> None:
                     delta_logit, aux = self.epiroi_match(box_features, d_t, h_c, comp_d_pnl)
                     if not aux.get("empty", True):
                         scores = scores.clone()
-                        scores[:, 0] = scores[:, 0] + delta_logit
+                        scores[:, 0] = scores[:, 0] + delta_logit.to(scores.dtype)
                         if self.training and hasattr(proposals[0], "gt_classes"):
                             y_fg = proposals[0].gt_classes < self.num_classes
                             aux_l = self.epiroi_match.balanced_aux_bce_loss(
@@ -444,8 +452,14 @@ class SiameseEpiRoIMatchDetector(nn.Module):
                 ctx_t = None
             else:
                 img_c, feat_c = self._run_backbone_single(cmp_v, no_grad=True)
-                with torch.no_grad():
-                    prop_c, _ = self.base_detector.proposal_generator(img_c, feat_c, None)
+                rpn = self.base_detector.proposal_generator
+                rpn_was_training = rpn.training
+                rpn.eval()
+                try:
+                    with torch.no_grad():
+                        prop_c, _ = rpn(img_c, feat_c, None)
+                finally:
+                    rpn.train(rpn_was_training)
                 ctx_t = self._extract_comp_ctx(prop_c, feat_c, cmp_v, tgt, comp_no_grad=True)
             det_lt, _ = self._run_roi_heads_with_ctx(img_t, feat_t, prop_t, gt_t, ctx_t)
             return {**rpn_lt, **det_lt}, 1

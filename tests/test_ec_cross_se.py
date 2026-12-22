@@ -986,3 +986,92 @@ def test_epiroi_match_v3_identity_gradients_auroc_and_bypass():
         gs,
     )
     assert verd["status"] == "READY_FOR_TEST"
+
+
+def test_epiroi_detectron2_contracts_forward_box_and_companion_rpn():
+    import ast
+    from types import SimpleNamespace
+    from src.multiview_4v.epiroi_match import EpiRoIMatchHead, SiameseEpiRoIMatchDetector
+
+    # 1. Vérification statique de _forward_box(self, features, proposals, targets=None)
+    src_path = Path(__file__).resolve().parents[1] / "src" / "multiview_4v" / "epiroi_match.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    fb_nodes = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_forward_box"]
+    assert len(fb_nodes) == 1
+    fb = fb_nodes[0]
+    assert [a.arg for a in fb.args.args] == ["self", "features", "proposals", "targets"]
+    assert len(fb.args.defaults) == 1 and isinstance(fb.args.defaults[0], ast.Constant) and fb.args.defaults[0].value is None
+    super_calls = [
+        c for c in ast.walk(fb)
+        if isinstance(c, ast.Call)
+        and isinstance(c.func, ast.Attribute)
+        and c.func.attr == "_forward_box"
+    ]
+    assert len(super_calls) == 1 and len(super_calls[0].args) == 3
+
+    # 2. Vérification dynamique : RPN compagnon basculé en eval() puis restauré en train()
+    class _DummyBoxes:
+        def __init__(self, tensor):
+            self.tensor = tensor
+
+    class _DummyProposal:
+        def __init__(self, boxes, scores):
+            self.proposal_boxes = _DummyBoxes(boxes)
+            self.objectness_logits = scores
+
+    class _StrictRPN(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.seen_modes = []
+
+        def forward(self, images, features, gt_instances=None):
+            self.seen_modes.append((self.training, gt_instances is not None))
+            if self.training:
+                assert gt_instances is not None, "RPN.training=True exige gt_instances != None"
+            prop = _DummyProposal(
+                torch.tensor([[10.0, 10.0, 30.0, 30.0]], dtype=torch.float32),
+                torch.tensor([0.9], dtype=torch.float32),
+            )
+            return [prop], ({"loss_rpn_cls": torch.tensor(0.1, requires_grad=True)} if self.training else {})
+
+    class _DummyROIHeads(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.epiroi_match = EpiRoIMatchHead(in_dim=512, proj_dim=128)
+            self._epiroi_ctx = None
+
+        def forward(self, images, features, proposals, targets=None):
+            assert self._epiroi_ctx is not None
+            return None, {"loss_cls": torch.tensor(0.2, requires_grad=True)}
+
+    class _DummyBaseDetector(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proposal_generator = _StrictRPN()
+            self.roi_heads = _DummyROIHeads()
+
+        def preprocess_image(self, batched_inputs):
+            return SimpleNamespace(tensor=batched_inputs[0]["image"].unsqueeze(0))
+
+        def backbone(self, x):
+            return {"p2": x}
+
+    det = SiameseEpiRoIMatchDetector(_DummyBaseDetector(), comp_top_k=8, drop_view_prob=0.0)
+    det.train()
+    anat = compute_anatomical_pnl_maps(_make_breast_phantom(64, 64), "CC")
+    dummy_gt = SimpleNamespace(to=lambda dev: SimpleNamespace())
+    view_sup = {
+        "image": torch.zeros(6, 64, 64),
+        "height": 64, "width": 64, "resized_hw": (64, 64),
+        "anatomy": anat, "supervise": True, "instances": dummy_gt,
+    }
+    view_cmp = {
+        "image": torch.zeros(6, 64, 64),
+        "height": 64, "width": 64, "resized_hw": (64, 64),
+        "anatomy": anat, "supervise": False,
+    }
+
+    losses, n_sup = det.forward_pair(view_sup, view_cmp)
+    assert n_sup == 1 and "loss_cls" in losses and "loss_rpn_cls" in losses
+    assert det.base_detector.proposal_generator.seen_modes == [(True, True), (False, False)]
+    assert det.base_detector.proposal_generator.training is True
