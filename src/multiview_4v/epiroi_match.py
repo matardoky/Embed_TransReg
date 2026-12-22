@@ -1,14 +1,16 @@
 """`EpiRoI-Match` (`v3`) — Vérification épipolaire `RoI <-> RoI` 100 % dans `CascadeROIHeads`.
 
 Principes de conception :
-- **Backbone (`DINOv2 + SPM v3`), `FPN` et `RPN` 100 % intacts** (zéro modification pré-RPN).
-- **Ultra-léger (`~65.7k` paramètres au total, `÷27` vs `EC-CrossSE v2`)** : une seule projection
-  partagée `512 -> 128` + une tête `ZeroLinear(131 -> 1)` strictement nulle à `step 0`.
-- **Découplage strict `BBox` / `Cls`** : la régression de boîte reste **100 % mono-vue** (protège `AP50`
-  et bénéficie de la `GIoU Loss` native Detectron2), tandis que le contraste épipolaire (`|Δd_PNL| <= 0.12`
-  vs `>= 0.25`) ajuste **uniquement `cls_score`** aux étages `2` et `3` du Cascade R-CNN (`p2..p5` natifs).
-- **Supervision directe & robustesse** : perte auxiliaire BCE équilibrée sur `ΔS_epi(RoI)` et
-  `Drop-View` (`15 %`) en entraînement.
+- **Backbone (`DINOv2 + SPM v3`), `FPN p2..p6` et `RPN` 100 % intacts** (parité `smooth_l1`, poids `1.0`).
+- **1 tête indépendante par étage actif du Cascade (`s2` & `s3`, `~131k` params au total, `÷14` vs v2)** :
+  chaque étage a sa propre projection `512 -> 128` + `ZeroLinear(131 -> 1)` strictement nulle à `step 0`
+  (aucun conflit entre les espaces FC-512 de `box_head[1]` et `box_head[2]`).
+- **Contraste sans `gamma` (`q * (v_in - v_out)`)** : produit de Hadamard cible ↔ compagnon avec
+  annulation exacte sur tissu dense uniforme (`v_in == v_out`, `ΔS_epi == 0`, zéro fuite `0.30 * v_bg`).
+- **Découplage strict `BBox` / `Cls` + Stop-Gradient compagnon** : la régression de boîte reste **100 %
+  mono-vue** (`smooth_l1` natif Detectron2), `h_c` est extrait sous `no_grad()` (`comp_top_k = 64`),
+  et la supervision auxiliaire utilise une **perte de ranking par paires (AUROC différentiable)** sans
+  biais sur les images saines.
 """
 
 from __future__ import annotations
@@ -57,7 +59,7 @@ def sample_boxes_d_pnl_and_mask(
 
 
 class EpiRoIMatchHead(nn.Module):
-    """Module compact `RoI <-> RoI` (~65.7k params) opérant dans l'espace FC-512 de `CascadeROIHeads`."""
+    """Tête compacte `RoI <-> RoI` (~65.7k params) pour un étage donné du Cascade R-CNN."""
 
     def __init__(
         self,
@@ -65,7 +67,6 @@ class EpiRoIMatchHead(nn.Module):
         proj_dim: int = 128,
         band_in: float = 0.12,
         band_out: float = 0.25,
-        gamma: float = 0.70,
         tau_in: float = 10.0,
         tau_out: float = 4.0,
     ):
@@ -74,7 +75,6 @@ class EpiRoIMatchHead(nn.Module):
         self.proj_dim = int(proj_dim)
         self.band_in = float(band_in)
         self.band_out = float(band_out)
-        self.gamma = float(gamma)
         self.tau_in = float(tau_in)
         self.tau_out = float(tau_out)
         self.eval_alpha_scale: float = 1.0
@@ -90,8 +90,9 @@ class EpiRoIMatchHead(nn.Module):
         d_t: torch.Tensor,
         h_c: Optional[torch.Tensor],
         d_c: Optional[torch.Tensor],
+        eval_alpha_scale: Optional[float] = None,
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:
-        scale = 1.0 if self.training else float(self.eval_alpha_scale)
+        scale = 1.0 if self.training else float(self.eval_alpha_scale if eval_alpha_scale is None else eval_alpha_scale)
         n_t = int(h_t.shape[0])
         if n_t == 0 or h_c is None or int(h_c.shape[0]) == 0 or d_c is None or scale == 0.0:
             zeros = torch.zeros((n_t,), dtype=h_t.dtype, device=h_t.device)
@@ -124,9 +125,10 @@ class EpiRoIMatchHead(nn.Module):
 
         has_in_f = has_in.float()
         delta_s = (s_in - s_out) * has_in_f
-        v_diff = (v_in - self.gamma * v_out) * has_in_f.unsqueeze(-1)
+        # Hadamard cible <-> contraste compagnon pur (zéro gamma, annulation exacte sur tissu dense uniforme)
+        q_match = (q * (v_in - v_out)) * has_in_f.unsqueeze(-1)
 
-        feat_cat = torch.cat([v_diff, s_in.unsqueeze(-1), s_out.unsqueeze(-1), delta_s.unsqueeze(-1)], dim=-1)
+        feat_cat = torch.cat([q_match, s_in.unsqueeze(-1), s_out.unsqueeze(-1), delta_s.unsqueeze(-1)], dim=-1)
         # Cast vers le dtype des poids de zero_cls (fp32 sauf si module casté)
         delta_logit = self.zero_cls(feat_cat.to(self.zero_cls.weight.dtype)).squeeze(-1).float()
         delta_logit = delta_logit * has_in_f * scale
@@ -141,38 +143,89 @@ class EpiRoIMatchHead(nn.Module):
         }
 
     @staticmethod
-    def balanced_aux_bce_loss(
+    def pairwise_ranking_loss(
         delta_s: torch.Tensor,
         has_in: torch.Tensor,
         y_fg: torch.Tensor,
+        margin: float = 0.20,
         scale: float = 4.0,
     ) -> Optional[torch.Tensor]:
-        """BCE équilibrée pos/neg sur `ΔS_epi(RoI)` (supervision directe douce du contraste épipolaire)."""
+        """Perte de ranking par paires (AUROC différentiable) : inactive sur images saines (0 positif)."""
         if not bool(has_in.any().item()):
             return None
-        logits = float(scale) * delta_s[has_in].float()
-        targets = y_fg[has_in].float()
-        pos_m = targets > 0.5
-        neg_m = ~pos_m
-        if bool(pos_m.any().item()) and bool(neg_m.any().item()):
-            loss_pos = F.binary_cross_entropy_with_logits(logits[pos_m], targets[pos_m])
-            loss_neg = F.binary_cross_entropy_with_logits(logits[neg_m], targets[neg_m])
-            return 0.5 * (loss_pos + loss_neg)
-        return F.binary_cross_entropy_with_logits(logits, targets)
+        ds = delta_s[has_in].float()
+        fg = y_fg[has_in].bool()
+        pos = ds[fg]
+        neg = ds[~fg]
+        if pos.numel() == 0 or neg.numel() == 0:
+            return None
+        diff = pos.unsqueeze(1) - neg.unsqueeze(0)
+        return F.softplus(float(scale) * (float(margin) - diff)).mean()
 
     def gate_summary(self) -> Dict[str, Any]:
         z_norm = float(self.zero_cls.weight.detach().float().norm().item())
         p_norm = float(self.proj.weight.detach().float().norm().item())
         return {
             "arch": "epiroi_match_v3",
-            "w_norm_p4": round(z_norm, 5),
-            "w_norm_p5": round(p_norm, 5),
             "w_norm_zero_cls": round(z_norm, 5),
             "w_norm_proj": round(p_norm, 5),
-            "gamma_p4": round(self.gamma, 4),
-            "gamma_p5": round(self.gamma, 4),
             "band_in": round(self.band_in, 4),
             "band_out": round(self.band_out, 4),
+        }
+
+
+class EpiRoIMatchCascadeBridge(nn.Module):
+    """Conteneur de têtes `EpiRoIMatchHead` indépendantes par étage actif du Cascade (`s2`, `s3`)."""
+
+    def __init__(
+        self,
+        num_active_stages: int = 2,
+        in_dim: int = 512,
+        proj_dim: int = 128,
+        band_in: float = 0.12,
+        band_out: float = 0.25,
+        tau_in: float = 10.0,
+        tau_out: float = 4.0,
+    ):
+        super().__init__()
+        self.heads = nn.ModuleList(
+            [
+                EpiRoIMatchHead(
+                    in_dim=in_dim,
+                    proj_dim=proj_dim,
+                    band_in=band_in,
+                    band_out=band_out,
+                    tau_in=tau_in,
+                    tau_out=tau_out,
+                )
+                for _ in range(max(1, int(num_active_stages)))
+            ]
+        )
+        self.eval_alpha_scale: float = 1.0
+
+    def forward_stage(
+        self,
+        stage_offset: int,
+        h_t: torch.Tensor,
+        d_t: torch.Tensor,
+        h_c: Optional[torch.Tensor],
+        d_c: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        return self.heads[int(stage_offset)](h_t, d_t, h_c, d_c, eval_alpha_scale=self.eval_alpha_scale)
+
+    def gate_summary(self) -> Dict[str, Any]:
+        z_norms = [float(h.zero_cls.weight.detach().float().norm().item()) for h in self.heads]
+        p_norms = [float(h.proj.weight.detach().float().norm().item()) for h in self.heads]
+        w_s2 = z_norms[0] if len(z_norms) >= 1 else 0.0
+        w_s3 = z_norms[1] if len(z_norms) >= 2 else z_norms[0]
+        return {
+            "arch": "epiroi_match_v3",
+            "w_norm_s2": round(w_s2, 5),
+            "w_norm_s3": round(w_s3, 5),
+            "w_norm_zero_cls": round(max(z_norms) if z_norms else 0.0, 5),
+            "w_norm_proj": round(sum(p_norms) / float(max(1, len(p_norms))), 5),
+            "band_in": round(self.heads[0].band_in, 4),
+            "band_out": round(self.heads[0].band_out, 4),
         }
 
 
@@ -196,12 +249,12 @@ def register_epiroi_cascade_roi_heads() -> None:
             super().__init__(cfg, input_shape)
             ec_cfg = getattr(cfg.MODEL, "EPIROI", None)
             fc_dim = int(cfg.MODEL.ROI_BOX_HEAD.FC_DIM)
-            self.epiroi_match = EpiRoIMatchHead(
+            self.epiroi_match = EpiRoIMatchCascadeBridge(
+                num_active_stages=max(1, self.num_cascade_stages - 1),
                 in_dim=fc_dim,
                 proj_dim=int(getattr(ec_cfg, "PROJ_DIM", 128)),
                 band_in=float(getattr(ec_cfg, "BAND_IN", 0.12)),
                 band_out=float(getattr(ec_cfg, "BAND_OUT", 0.25)),
-                gamma=float(getattr(ec_cfg, "GAMMA", 0.70)),
                 tau_in=float(getattr(ec_cfg, "TAU_IN", 10.0)),
                 tau_out=float(getattr(ec_cfg, "TAU_OUT", 4.0)),
             )
@@ -234,31 +287,26 @@ def register_epiroi_cascade_roi_heads() -> None:
                 comp_boxes_t: torch.Tensor = ctx["comp_boxes"]
                 comp_d_pnl: torch.Tensor = ctx["comp_d_pnl"]
                 comp_feats_dict: Dict[str, torch.Tensor] = ctx["comp_features"]
-                comp_no_grad: bool = bool(ctx.get("comp_no_grad", False))
 
                 if comp_boxes_t.shape[0] > 0 and box_features.shape[0] > 0:
                     comp_feat_list = [comp_feats_dict[f] for f in self.box_in_features]
-                    if comp_no_grad:
-                        with torch.no_grad():
-                            h_c = self.box_pooler(comp_feat_list, [Boxes(comp_boxes_t)])
-                            h_c = self.box_head[stage](h_c)
-                    else:
+                    # Stop-gradient siamois systématique sur h_c (cohérent dual/single_ctx) ; proj(h_c) reste entraîné
+                    with torch.no_grad():
                         h_c = self.box_pooler(comp_feat_list, [Boxes(comp_boxes_t)])
-                        if self.training and _ScaleGradient is not None:
-                            h_c = _ScaleGradient.apply(h_c, 1.0 / self.num_cascade_stages)
                         h_c = self.box_head[stage](h_c)
 
+                    stage_offset = stage - 1
                     t_boxes = proposals[0].proposal_boxes.tensor
                     d_t, _ = sample_boxes_d_pnl_and_mask(
                         t_boxes, ctx["target_resized_hw"], ctx["target_anatomy"], use_kv_mask=False
                     )
-                    delta_logit, aux = self.epiroi_match(box_features, d_t, h_c, comp_d_pnl)
+                    delta_logit, aux = self.epiroi_match.forward_stage(stage_offset, box_features, d_t, h_c, comp_d_pnl)
                     if not aux.get("empty", True):
                         scores = scores.clone()
                         scores[:, 0] = scores[:, 0] + delta_logit.to(scores.dtype)
                         if self.training and hasattr(proposals[0], "gt_classes"):
                             y_fg = proposals[0].gt_classes < self.num_classes
-                            aux_l = self.epiroi_match.balanced_aux_bce_loss(
+                            aux_l = self.epiroi_match.heads[stage_offset].pairwise_ranking_loss(
                                 aux["delta_s"], aux["has_in"], y_fg
                             )
                             if aux_l is not None:
@@ -281,7 +329,7 @@ class SiameseEpiRoIMatchDetector(nn.Module):
     def __init__(
         self,
         base_detector: nn.Module,
-        comp_top_k: int = 128,
+        comp_top_k: int = 64,
         drop_view_prob: float = 0.15,
     ):
         super().__init__()
@@ -291,7 +339,7 @@ class SiameseEpiRoIMatchDetector(nn.Module):
         self.current_stage_idx = 1
 
     @property
-    def ec_bridge(self) -> EpiRoIMatchHead:
+    def ec_bridge(self) -> EpiRoIMatchCascadeBridge:
         """Alias uniforme avec `SiameseECCrossSEDetector.ec_bridge` pour loggers/diagnostics."""
         return self.base_detector.roi_heads.epiroi_match
 
@@ -344,7 +392,6 @@ class SiameseEpiRoIMatchDetector(nn.Module):
         comp_features: Dict[str, torch.Tensor],
         comp_view: Dict[str, Any],
         target_view: Dict[str, Any],
-        comp_no_grad: bool,
         collect_diag: bool = False,
     ) -> Dict[str, Any]:
         inst = comp_proposals[0]
@@ -372,7 +419,6 @@ class SiameseEpiRoIMatchDetector(nn.Module):
             "comp_boxes": boxes,
             "comp_d_pnl": d_c,
             "comp_features": comp_features,
-            "comp_no_grad": bool(comp_no_grad),
             "target_anatomy": target_view["anatomy"],
             "target_resized_hw": target_view["resized_hw"],
             "collect_diag": bool(collect_diag),
@@ -436,8 +482,8 @@ class SiameseEpiRoIMatchDetector(nn.Module):
                 prop_a, rpn_la = self.base_detector.proposal_generator(img_a, feat_a, gt_a)
                 prop_b, rpn_lb = self.base_detector.proposal_generator(img_b, feat_b, gt_b)
 
-                ctx_a = None if drop_comp else self._extract_comp_ctx(prop_b, feat_b, view_b, view_a, comp_no_grad=False)
-                ctx_b = None if drop_comp else self._extract_comp_ctx(prop_a, feat_a, view_a, view_b, comp_no_grad=False)
+                ctx_a = None if drop_comp else self._extract_comp_ctx(prop_b, feat_b, view_b, view_a)
+                ctx_b = None if drop_comp else self._extract_comp_ctx(prop_a, feat_a, view_a, view_b)
                 det_la, _ = self._run_roi_heads_with_ctx(img_a, feat_a, prop_a, gt_a, ctx_a)
                 det_lb, _ = self._run_roi_heads_with_ctx(img_b, feat_b, prop_b, gt_b, ctx_b)
 
@@ -462,7 +508,7 @@ class SiameseEpiRoIMatchDetector(nn.Module):
                         prop_c, _ = rpn(img_c, feat_c, None)
                 finally:
                     rpn.train(rpn_was_training)
-                ctx_t = self._extract_comp_ctx(prop_c, feat_c, cmp_v, tgt, comp_no_grad=True)
+                ctx_t = self._extract_comp_ctx(prop_c, feat_c, cmp_v, tgt)
             det_lt, _ = self._run_roi_heads_with_ctx(img_t, feat_t, prop_t, gt_t, ctx_t)
             return {**rpn_lt, **det_lt}, 1
 
@@ -479,12 +525,12 @@ class SiameseEpiRoIMatchDetector(nn.Module):
         img_b, feat_b = self._run_backbone_single(view_b, no_grad=True)
         prop_b, _ = self.base_detector.proposal_generator(img_b, feat_b, None)
         if sup_a:
-            ctx_a = self._extract_comp_ctx(prop_b, feat_b, view_b, view_a, comp_no_grad=True, collect_diag=return_attention)
+            ctx_a = self._extract_comp_ctx(prop_b, feat_b, view_b, view_a, collect_diag=return_attention)
             inst_a, diag_a = self._infer_view_with_ctx(img_a, feat_a, prop_a, view_a["height"], view_a["width"], ctx_a)
             att_a = {"epiroi": diag_a, "delta_logit_abs_mean": diag_a["delta_logit_abs_mean"]} if diag_a is not None else None
             outputs.append({"image_id": int(view_a["image_id"]), "instances": inst_a, "attention": att_a})
         if sup_b:
-            ctx_b = self._extract_comp_ctx(prop_a, feat_a, view_a, view_b, comp_no_grad=True, collect_diag=return_attention)
+            ctx_b = self._extract_comp_ctx(prop_a, feat_a, view_a, view_b, collect_diag=return_attention)
             inst_b, diag_b = self._infer_view_with_ctx(img_b, feat_b, prop_b, view_b["height"], view_b["width"], ctx_b)
             att_b = {"epiroi": diag_b, "delta_logit_abs_mean": diag_b["delta_logit_abs_mean"]} if diag_b is not None else None
             outputs.append({"image_id": int(view_b["image_id"]), "instances": inst_b, "attention": att_b})

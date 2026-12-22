@@ -894,13 +894,20 @@ def test_gallery_viewer_08h_style_streaming_matching_and_filters(tmp_path: Path)
 
 
 def test_epiroi_match_v3_identity_gradients_auroc_and_bypass():
-    from src.multiview_4v.epiroi_match import EpiRoIMatchHead, sample_boxes_d_pnl_and_mask
+    from src.multiview_4v.epiroi_match import (
+        EpiRoIMatchCascadeBridge,
+        EpiRoIMatchHead,
+        sample_boxes_d_pnl_and_mask,
+    )
     from src.multiview_4v.val_diagnostics import build_architect_verdict, compute_roi_delta_s_auroc
 
-    # 1. Taille ultra-compacte (~65.7k params, << 100k)
-    head = EpiRoIMatchHead(in_dim=512, proj_dim=128, band_in=0.12, band_out=0.25, gamma=0.70)
-    n_params = sum(p.numel() for p in head.parameters())
-    assert n_params == 512 * 128 + (128 + 3) + 1 and n_params < 100_000
+    # 1. Taille ultra-compacte (~65.7k/étage, ~131.3k pour 2 étages indépendants s2/s3)
+    head = EpiRoIMatchHead(in_dim=512, proj_dim=128, band_in=0.12, band_out=0.25)
+    n_head = sum(p.numel() for p in head.parameters())
+    assert n_head == 512 * 128 + (128 + 3) + 1 and n_head < 100_000
+    assert not hasattr(head, "gamma")
+    bridge = EpiRoIMatchCascadeBridge(num_active_stages=2, in_dim=512, proj_dim=128, band_in=0.12, band_out=0.25)
+    assert sum(p.numel() for p in bridge.parameters()) == 2 * n_head
 
     # 2. Identité stricte à step 0 en fp32 et bf16
     torch.manual_seed(0)
@@ -912,15 +919,20 @@ def test_epiroi_match_v3_identity_gradients_auroc_and_bypass():
         dl, aux = head(h_t.to(dt), d_t, h_c.to(dt), d_c)
         assert dl.dtype == dt and not aux["empty"]
         assert torch.allclose(dl, torch.zeros_like(dl), atol=0.0, rtol=0.0)
+        dl_b, _ = bridge.forward_stage(1, h_t.to(dt), d_t, h_c.to(dt), d_c)
+        assert dl_b.dtype == dt and torch.allclose(dl_b, torch.zeros_like(dl_b), atol=0.0, rtol=0.0)
 
-    # 3. Propriété contrastive : fond uniforme -> ΔS_epi == 0 ; lésion in-band appariée -> ΔS_epi > 0.5
+    # 3. Annulation exacte sur tissu dense uniforme (sans gamma) + contraste lésion in-band
     head.eval()
     v_bg = torch.randn(1, 512)
-    v_les = torch.randn(1, 512)
-    v_les = v_les - (v_les @ v_bg.t()) / (v_bg.norm() ** 2) * v_bg  # orthogonal
-    # Projeté uniforme : tous vecteurs identiques -> ΔS_epi == 0 exact
-    _, aux_unif = head(v_bg.expand(3, 512), torch.tensor([0.2, 0.5, 0.8]), v_bg.expand(4, 512), torch.tensor([0.2, 0.5, 0.8, 0.9]))
+    with torch.no_grad():
+        head.zero_cls.weight.zero_()
+        head.zero_cls.weight[:, :128].fill_(0.05)   # poids actifs sur q_match = q*(v_in - v_out)
+        head.zero_cls.weight[:, 130].fill_(0.05)    # poids actif sur delta_s = s_in - s_out
+        head.zero_cls.bias.zero_()
+    dl_unif, aux_unif = head(v_bg.expand(3, 512), torch.tensor([0.2, 0.5, 0.8]), v_bg.expand(4, 512), torch.tensor([0.2, 0.5, 0.8, 0.9]))
     assert float(aux_unif["delta_s"].abs().max().item()) < 1e-5
+    assert float(dl_unif.abs().max().item()) < 1e-5
     # Lésion appariée in-band (d=0.2) face à fond hors-bande (d=0.8) -> ΔS_epi >> 0.5
     with torch.no_grad():
         eye_p = torch.zeros(128, 512)
@@ -933,23 +945,27 @@ def test_epiroi_match_v3_identity_gradients_auroc_and_bypass():
     _, aux_les = head(l_vec, torch.tensor([0.20]), torch.cat([l_vec, b_vec, b_vec], dim=0), torch.tensor([0.22, 0.70, 0.85]))
     assert float(aux_les["delta_s"][0].item()) > 0.80
 
-    # 4. Bypass exact (eval_alpha_scale=0.0 et h_c=None)
+    # 4. Bypass exact (eval_alpha_scale=0.0 sur bridge et h_c=None)
     with torch.no_grad():
-        head.zero_cls.weight.fill_(0.05)
-    head.eval_alpha_scale = 0.0
-    dl_off, aux_off = head(h_t, d_t, h_c, d_c)
-    assert aux_off["empty"] and torch.allclose(dl_off, torch.zeros_like(dl_off))
-    head.eval_alpha_scale = 1.0
-    dl_none, aux_none = head(h_t, d_t, None, None)
+        for h in bridge.heads:
+            h.zero_cls.weight.fill_(0.05)
+    bridge.eval()
+    bridge.eval_alpha_scale = 0.0
+    for st_off in (0, 1):
+        dl_off, aux_off = bridge.forward_stage(st_off, h_t, d_t, h_c, d_c)
+        assert aux_off["empty"] and torch.allclose(dl_off, torch.zeros_like(dl_off))
+    bridge.eval_alpha_scale = 1.0
+    dl_none, aux_none = bridge.forward_stage(0, h_t, d_t, None, None)
     assert aux_none["empty"] and torch.allclose(dl_none, torch.zeros_like(dl_none))
 
-    # 5. Flux de gradients sain sur zero_cls + proj + BCE auxiliaire équilibrée
+    # 5. Perte de ranking par paires (AUROC différentiable) : None sur image saine + gradients sains sur FG/BG
     head.train()
     head.zero_grad(set_to_none=True)
-    dl_tr, aux_tr = head(h_t.requires_grad_(True), d_t, h_c.requires_grad_(True), d_c)
+    dl_tr, aux_tr = head(h_t.requires_grad_(True), d_t, h_c.detach(), d_c)
+    assert head.pairwise_ranking_loss(aux_tr["delta_s"], aux_tr["has_in"], torch.zeros(6, dtype=torch.bool)) is None
     y_fg = torch.tensor([1, 1, 0, 0, 0, 0], dtype=torch.bool)
-    aux_loss = head.balanced_aux_bce_loss(aux_tr["delta_s"], aux_tr["has_in"], y_fg)
-    assert aux_loss is not None
+    aux_loss = head.pairwise_ranking_loss(aux_tr["delta_s"], aux_tr["has_in"], y_fg)
+    assert aux_loss is not None and torch.isfinite(aux_loss) and float(aux_loss.item()) > 0.0
     (dl_tr.pow(2).mean() + 0.1 * aux_loss).backward()
     for nm in ("proj.weight", "zero_cls.weight"):
         g = dict(head.named_parameters())[nm].grad
@@ -964,7 +980,7 @@ def test_epiroi_match_v3_identity_gradients_auroc_and_bypass():
     assert bool(v_q[0]) is True and bool(v_kv[0]) is False
     assert bool(v_q[1]) is True and bool(v_kv[1]) is True
 
-    # 7. AUROC RoI exact & verdict architecte v3
+    # 7. AUROC RoI exact, gate_summary propre (sans gamma_p4/p5) & verdict architecte v3
     roi_auroc = compute_roi_delta_s_auroc([(
         np.array([[10, 10, 50, 50], [100, 100, 140, 140]], dtype=np.float32),
         np.array([0.85, 0.05], dtype=np.float32),
@@ -973,8 +989,11 @@ def test_epiroi_match_v3_identity_gradients_auroc_and_bypass():
         (200, 200), (200, 200),
     )])
     assert roi_auroc["auroc"] == 1.0
-    gs = head.gate_summary()
+    gs = bridge.gate_summary()
     assert gs["arch"] == "epiroi_match_v3"
+    assert "w_norm_s2" in gs and "w_norm_s3" in gs
+    assert "gamma_p4" not in gs and "gamma_p5" not in gs
+    assert "w_norm_p4" not in gs and "w_norm_p5" not in gs
     verd = build_architect_verdict(
         {
             "bridge_on": {"froc_mean": 0.65, "ap50": 0.34, "select_score": 0.5415},
@@ -991,7 +1010,7 @@ def test_epiroi_match_v3_identity_gradients_auroc_and_bypass():
 def test_epiroi_detectron2_contracts_forward_box_and_companion_rpn():
     import ast
     from types import SimpleNamespace
-    from src.multiview_4v.epiroi_match import EpiRoIMatchHead, SiameseEpiRoIMatchDetector
+    from src.multiview_4v.epiroi_match import EpiRoIMatchCascadeBridge, SiameseEpiRoIMatchDetector
 
     # 1. Vérification statique de _forward_box(self, features, proposals, targets=None)
     src_path = Path(__file__).resolve().parents[1] / "src" / "multiview_4v" / "epiroi_match.py"
@@ -1037,7 +1056,7 @@ def test_epiroi_detectron2_contracts_forward_box_and_companion_rpn():
     class _DummyROIHeads(nn.Module):
         def __init__(self):
             super().__init__()
-            self.epiroi_match = EpiRoIMatchHead(in_dim=512, proj_dim=128)
+            self.epiroi_match = EpiRoIMatchCascadeBridge(num_active_stages=2, in_dim=512, proj_dim=128)
             self._epiroi_ctx = None
 
         def forward(self, images, features, proposals, targets=None):

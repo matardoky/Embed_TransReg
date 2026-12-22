@@ -649,7 +649,6 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
         cfg.MODEL.EPIROI.PROJ_DIM = int(params_cfg.get("epiroi_proj_dim", 128))
         cfg.MODEL.EPIROI.BAND_IN = float(params_cfg.get("epiroi_band_in", 0.12))
         cfg.MODEL.EPIROI.BAND_OUT = float(params_cfg.get("epiroi_band_out", 0.25))
-        cfg.MODEL.EPIROI.GAMMA = float(params_cfg.get("epiroi_gamma", 0.70))
         cfg.MODEL.EPIROI.TAU_IN = float(params_cfg.get("epiroi_tau_in", 10.0))
         cfg.MODEL.EPIROI.TAU_OUT = float(params_cfg.get("epiroi_tau_out", 4.0))
         cfg.MODEL.EPIROI.AUX_LOSS_WEIGHT = float(params_cfg.get("epiroi_aux_loss_weight", 0.10))

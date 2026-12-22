@@ -438,7 +438,7 @@ def build_siamese_detector(
 
         model = SiameseEpiRoIMatchDetector(
             base_detector=base_det,
-            comp_top_k=int(eff_cfg.get("epiroi_comp_top_k", 128)),
+            comp_top_k=int(eff_cfg.get("epiroi_comp_top_k", 64)),
             drop_view_prob=float(eff_cfg.get("drop_view_prob", 0.15)),
         )
     else:
@@ -1166,10 +1166,14 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                                 default=0.0,
                             )
                             g = model.ec_bridge.gate_summary()
+                            if g.get("arch") == "epiroi_match_v3":
+                                gate_str = f"w_s2/s3: {g['w_norm_s2']:.3f}/{g['w_norm_s3']:.3f}"
+                            else:
+                                gate_str = f"γ4/γ5: {g['gamma_p4']:+.3f}/{g['gamma_p5']:+.3f} | w4: {g['w_norm_p4']:.3f}"
                             print(
                                 f"[ep {ep_now:.2f}/{total_epochs} | step {global_opt_step}/{total_opt_steps} | pair {pairs_seen}/{len(train_pairs)}] "
                                 f"eta_ep: {_format_eta(eta_ep)} | st={cur_stage} | loss: {step_loss:.3f} (med20: {med_loss:.3f}) | "
-                                f"lr: {lr_active:.2e} | γ4/γ5: {g['gamma_p4']:+.3f}/{g['gamma_p5']:+.3f} | w4: {g['w_norm_p4']:.3f} | "
+                                f"lr: {lr_active:.2e} | {gate_str} | "
                                 f"{sec_per_pair:.2f}s/pair | mem: {_gpu_mem_str()}",
                                 flush=True,
                             )
@@ -1193,10 +1197,14 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             rec = {"epoch": ep_tag, "stage": cur_stage, "global_opt_step": global_opt_step, **cl, "gates": gates}
                             val_history.append(rec)
                             _atomic_write_json(rep_dir / "ec_cross_se_val_history.json", val_history)
+                            if gates.get("arch") == "epiroi_match_v3":
+                                val_gate_str = f"w_s2/s3={gates['w_norm_s2']:.3f}/{gates['w_norm_s3']:.3f}"
+                            else:
+                                val_gate_str = f"γ4={gates['gamma_p4']:.3f} | w4={gates['w_norm_p4']:.3f}"
                             print(
                                 f"📊 [Val @ ep {ep_tag:.2f} | Phase {cur_stage}/2] FROC={100*cl['froc_mean']:.2f}% "
                                 f"| AP50={100*cl['ap50']:.2f}% | Select={100*cl['select_score']:.2f}% "
-                                f"| Can@1FP={100*cl['cancer_sens_1.0fp']:.1f}% | γ4={gates['gamma_p4']:.3f} | w4={gates['w_norm_p4']:.3f}",
+                                f"| Can@1FP={100*cl['cancer_sens_1.0fp']:.1f}% | {val_gate_str}",
                                 flush=True,
                             )
                             if cl["select_score"] > best_score:

@@ -270,9 +270,13 @@ def plot_training_curves_300dpi(
         axes[0].legend()
 
         if is_epiroi:
-            axes[1].plot(eps, [r["gates"].get("w_norm_zero_cls", 0.0) for r in hist], "o-", label="||W_zero_cls||")
-            axes[1].plot(eps, [r["gates"].get("w_norm_proj", 0.0) for r in hist], "s--", label="||W_proj||")
-            axes[1].set_title("Dynamique EpiRoI-Match (~66k params)")
+            if "w_norm_s2" in g0:
+                axes[1].plot(eps, [r["gates"].get("w_norm_s2", 0.0) for r in hist], "o-", label="||W_zero_s2||")
+                axes[1].plot(eps, [r["gates"].get("w_norm_s3", 0.0) for r in hist], "s-", label="||W_zero_s3||")
+            else:
+                axes[1].plot(eps, [r["gates"].get("w_norm_zero_cls", 0.0) for r in hist], "o-", label="||W_zero_cls||")
+            axes[1].plot(eps, [r["gates"].get("w_norm_proj", 0.0) for r in hist], "^--", label="||W_proj||")
+            axes[1].set_title("Dynamique EpiRoI-Match (~131k params, s2/s3)")
         else:
             axes[1].plot(eps, [r["gates"].get("w_norm_p4", 0.0) for r in hist], "o-", label="w_norm_p4 (ZeroConv)")
             axes[1].plot(eps, [r["gates"].get("w_norm_p5", 0.0) for r in hist], "s-", label="w_norm_p5 (ZeroConv)")
