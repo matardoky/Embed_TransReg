@@ -30,7 +30,7 @@ import cv2
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
 from src.data.build_4view_manifest import collect_ipsilateral_pairs
 from src.evaluation.clinical_froc import (
@@ -1024,6 +1024,7 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         out_dir, "eval_completed",
         int(rs_old.get("epoch", 0)), 0, float(rs_old.get("total_epochs", 0.0)),
         int(rs_old.get("global_opt_step", 0)), 2, eval_ckpt.name, rs_old.get("best_state", {}),
+        early_stopped=bool(rs_old.get("early_stopped", False)),
     )
     print("\n✅ TEST VIERGE EC-CrossSE (VERROUILLÉ VAL) :", json.dumps(test_res["clinical"], indent=2))
     if dense_shift_test_clinical:
@@ -1034,4 +1035,773 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         )
     if platt_test_clinical:
         print(f"🌡️ Platt Densité Test Vierge : FROC {100*test_res['clinical']['froc_mean']:.2f}% → {100*platt_test_clinical['froc_mean']:.2f}% | AP50 {100*platt_test_clinical['ap50']:.2f}%")
+    return summary
+
+
+# ==============================================================================
+# 3. TTA + WBF NATIF BI-VUE (ISOLÉ : PRÉFIXE ec_cross_se_tta_*)
+# ==============================================================================
+def weighted_boxes_fusion_1class(
+    boxes_list: Sequence[Any],
+    scores_list: Sequence[Any],
+    weights: Optional[Sequence[float]] = None,
+    iou_thr: float = 0.50,
+    skip_box_thr: float = 0.01,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Weighted Boxes Fusion (Solovyev et al., 2021) 1 classe en pur NumPy (parité 1:1 avec 08f v3)."""
+    n_views = len(boxes_list)
+    if n_views == 0:
+        return np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+    ws = [1.0] * n_views if weights is None else [float(w) for w in weights]
+    total_w = float(sum(ws))
+    if total_w <= 0.0:
+        return np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+
+    dets: List[Tuple[float, float, float, np.ndarray]] = []
+    for bs, ss, w in zip(boxes_list, scores_list, ws):
+        if w <= 0.0:
+            continue
+        ba = np.asarray(bs, dtype=np.float32).reshape(-1, 4)
+        sa = np.asarray(ss, dtype=np.float32).reshape(-1)
+        for b, s in zip(ba, sa):
+            sf = float(s)
+            if sf >= float(skip_box_thr):
+                dets.append((sf * w, sf, w, b))
+    if not dets:
+        return np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+
+    dets.sort(key=lambda x: x[0], reverse=True)
+    clusters_box: List[np.ndarray] = []
+    clusters_ws: List[float] = []
+    clusters_wbox: List[np.ndarray] = []
+    for ws_val, _s_raw, _w, box in dets:
+        best_ci = -1
+        if clusters_box:
+            cf = np.asarray(clusters_box, dtype=np.float32)
+            ix1 = np.maximum(box[0], cf[:, 0])
+            iy1 = np.maximum(box[1], cf[:, 1])
+            ix2 = np.minimum(box[2], cf[:, 2])
+            iy2 = np.minimum(box[3], cf[:, 3])
+            inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+            area_b = max(0.0, float(box[2] - box[0])) * max(0.0, float(box[3] - box[1]))
+            area_c = np.maximum(0.0, cf[:, 2] - cf[:, 0]) * np.maximum(0.0, cf[:, 3] - cf[:, 1])
+            union = area_b + area_c - inter
+            ious = inter / np.maximum(union, 1e-6)
+            ci = int(np.argmax(ious))
+            if float(ious[ci]) >= float(iou_thr):
+                best_ci = ci
+        if best_ci >= 0:
+            clusters_ws[best_ci] += ws_val
+            clusters_wbox[best_ci] = clusters_wbox[best_ci] + ws_val * box
+            clusters_box[best_ci] = clusters_wbox[best_ci] / max(clusters_ws[best_ci], 1e-12)
+        else:
+            clusters_ws.append(ws_val)
+            clusters_wbox.append(ws_val * box.copy())
+            clusters_box.append(box.copy())
+
+    out_boxes = np.asarray(clusters_box, dtype=np.float32).reshape(-1, 4)
+    out_scores = np.asarray([min(1.0, ws_v / total_w) for ws_v in clusters_ws], dtype=np.float32)
+    order = np.argsort(-out_scores, kind="mergesort")
+    return out_boxes[order], out_scores[order]
+
+
+def fuse_tta_views_wbf(
+    views_by_id: Dict[str, List[Dict[str, Any]]],
+    img_ids: Sequence[int],
+    iou_thr: float,
+    skip_box_thr: float = 0.01,
+) -> Dict[int, Dict[str, Any]]:
+    """Fusionne par WBF les prédictions multi-vues TTA pour chaque `image_id`."""
+    fused: Dict[int, Dict[str, Any]] = {}
+    for iid in img_ids:
+        vlist = views_by_id.get(str(int(iid)), [])
+        if not vlist:
+            fused[int(iid)] = {
+                "boxes": np.zeros((0, 4), dtype=np.float32),
+                "scores": np.zeros((0,), dtype=np.float32),
+            }
+            continue
+        b_list = [v.get("boxes", []) for v in vlist]
+        s_list = [v.get("scores", []) for v in vlist]
+        bx, sc = weighted_boxes_fusion_1class(
+            b_list, s_list, weights=None, iou_thr=float(iou_thr), skip_box_thr=float(skip_box_thr)
+        )
+        fused[int(iid)] = {"boxes": bx, "scores": sc}
+    return fused
+
+
+def compute_iou_recall_bands(
+    preds_list: Sequence[Dict[str, Any]],
+    tgts_list: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Calcule la distribution du rappel plafond par bandes d'IoU (parité 1:1 avec 08f v3)."""
+    best_ious: List[float] = []
+    for pr, gt in zip(preds_list, tgts_list):
+        pb = np.asarray(pr["boxes"], dtype=np.float32).reshape(-1, 4)
+        for gb in gt["boxes"]:
+            if len(pb) == 0:
+                best_ious.append(0.0)
+                continue
+            ix1 = np.maximum(gb[0], pb[:, 0])
+            iy1 = np.maximum(gb[1], pb[:, 1])
+            ix2 = np.minimum(gb[2], pb[:, 2])
+            iy2 = np.minimum(gb[3], pb[:, 3])
+            inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+            union = (gb[2] - gb[0]) * (gb[3] - gb[1]) + (pb[:, 2] - pb[:, 0]) * (pb[:, 3] - pb[:, 1]) - inter
+            best_ious.append(float((inter / np.maximum(union, 1e-6)).max()))
+    ious_a = np.asarray(best_ious, dtype=np.float32) if best_ious else np.zeros((1,), dtype=np.float32)
+    return {
+        "n_gt": int(len(best_ious)),
+        "iou_ge_020": round(float((ious_a >= 0.20).mean()), 4),
+        "iou_band_020_050": round(float(((ious_a >= 0.20) & (ious_a < 0.50)).mean()), 4),
+        "iou_ge_050": round(float((ious_a >= 0.50).mean()), 4),
+        "iou_ge_075": round(float((ious_a >= 0.75).mean()), 4),
+    }
+
+
+def unflip_boxes_horizontal(boxes: np.ndarray, orig_width: float) -> np.ndarray:
+    """Inverse exactement un FlipH sur des boîtes `[x1, y1, x2, y2]` en coordonnées originales."""
+    arr = np.asarray(boxes, dtype=np.float32).reshape(-1, 4).copy()
+    if len(arr) == 0:
+        return arr
+    w_f = float(orig_width)
+    x1_new = np.clip(w_f - arr[:, 2], 0.0, w_f)
+    x2_new = np.clip(w_f - arr[:, 0], 0.0, w_f)
+    arr[:, 0] = x1_new
+    arr[:, 2] = x2_new
+    return arr
+
+
+def _prepare_raw_view_for_tta(
+    vmeta: Optional[Dict[str, Any]],
+    search_dirs: Sequence[Path],
+    skin_erosion_frac: float = 0.03,
+) -> Optional[Dict[str, Any]]:
+    """Lit un cliché 16-bit une seule fois et précalcule canaux `dual_16bit` pleine rés. + anatomie/flip."""
+    from src.multiview_4v.ec_cross_se import compute_anatomical_pnl_maps, flip_anatomy_maps_horizontal
+    from src.multiview_4v.train_ec_cross_se import _resolve_image_path
+
+    if vmeta is None:
+        return None
+    fp = _resolve_image_path(vmeta["file_name"], search_dirs)
+    if fp is None:
+        return None
+    raw = cv2.imread(str(fp), cv2.IMREAD_UNCHANGED)
+    if raw is None:
+        return None
+    img = raw[:, :, 0] if raw.ndim == 3 else raw
+    orig_h, orig_w = int(img.shape[0]), int(img.shape[1])
+
+    anat_orig = compute_anatomical_pnl_maps(
+        img, canonical_view=str(vmeta.get("canonical_view", "CC")), skin_erosion_frac=float(skin_erosion_frac)
+    )
+    anat_flip = flip_anatomy_maps_horizontal(anat_orig, orig_width=float(orig_w))
+
+    # Encodage 6 canaux dual_16bit identique 1:1 à build_dual_16bit_view_and_anatomy
+    step = max(1, min(orig_h, orig_w) // 300)
+    sub = img[::step, ::step]
+    lo_g, hi_g = np.percentile(sub, (1.0, 99.0))
+    img_f32 = img.astype(np.float32)
+    f_glob = np.clip((img_f32 - np.float32(lo_g)) / np.float32(max(float(hi_g - lo_g), 1e-6)), 0.0, 1.0)
+    ch_r = (f_glob * np.float32(255.0)).astype(np.float32)
+
+    fg_mask = sub > lo_g
+    fg = sub[fg_mask] if int(fg_mask.sum()) >= 64 else sub
+    lo_d, hi_d = np.percentile(fg, (25.0, 99.5))
+    f_dense = np.clip((img_f32 - np.float32(lo_d)) / np.float32(max(float(hi_d - lo_d), 1e-6)), 0.0, 1.0)
+    ch_g = (f_dense * np.float32(255.0)).astype(np.float32)
+
+    u16_norm = np.round(f_glob * np.float32(65535.0)).astype(np.uint16)
+    clahe16 = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    ch_b = (clahe16.apply(u16_norm).astype(np.float32) * np.float32(255.0 / 65535.0)).astype(np.float32)
+
+    return {
+        "image_id": int(vmeta["image_id"]),
+        "file_name": str(vmeta["file_name"]),
+        "canonical_view": str(vmeta.get("canonical_view", "CC")),
+        "side": str(vmeta.get("side", "L")),
+        "supervise": bool(vmeta.get("supervise", False)),
+        "height": orig_h,
+        "width": orig_w,
+        "ch_r": ch_r,
+        "ch_g": ch_g,
+        "ch_b": ch_b,
+        "anat_orig": anat_orig,
+        "anat_flip": anat_flip,
+    }
+
+
+class _TTAPairDataset16Bit(Dataset):
+    """Prépare en une seule lecture disque les `N` passes `(scale, do_flip)` synchronisées bi-vue."""
+
+    def __init__(
+        self,
+        pairs: Sequence[Dict[str, Any]],
+        search_dirs: Sequence[Path],
+        scales: Sequence[int] = (704, 800, 896),
+        base_min_size: int = 800,
+        base_max_size: int = 1333,
+        hflip: bool = True,
+        skin_erosion_frac: float = 0.03,
+    ):
+        self.pairs = list(pairs)
+        self.search_dirs = [Path(d) for d in search_dirs]
+        self.scales = tuple(int(s) for s in scales)
+        self.base_min_size = max(1, int(base_min_size))
+        self.base_max_size = max(1, int(base_max_size))
+        self.hflip = bool(hflip)
+        self.skin_erosion_frac = float(skin_erosion_frac)
+
+    def __len__(self) -> int:
+        return len(self.pairs)
+
+    def _build_scaled_tensor(self, prep: Dict[str, Any], min_s: int, max_s: int) -> Tuple[torch.Tensor, Tuple[int, int]]:
+        from src.multiview_4v.train_ec_cross_se import _compute_resize_hw
+
+        nh, nw = _compute_resize_hw(prep["height"], prep["width"], int(min_s), int(max_s))
+        ch_r_rs = cv2.resize(prep["ch_r"], (nw, nh), interpolation=cv2.INTER_LINEAR)
+        ch_g_rs = cv2.resize(prep["ch_g"], (nw, nh), interpolation=cv2.INTER_LINEAR)
+        ch_b_rs = cv2.resize(prep["ch_b"], (nw, nh), interpolation=cv2.INTER_LINEAR)
+        arr6 = np.stack([ch_r_rs, ch_r_rs, ch_r_rs, ch_b_rs, ch_g_rs, ch_r_rs], axis=0)
+        return torch.from_numpy(np.ascontiguousarray(arr6, dtype=np.float32)), (nh, nw)
+
+    def _pack_view(self, prep: Dict[str, Any], tensor: torch.Tensor, rhw: Tuple[int, int], do_flip: bool) -> Dict[str, Any]:
+        return {
+            "image_id": prep["image_id"],
+            "file_name": prep["file_name"],
+            "canonical_view": prep["canonical_view"],
+            "side": prep["side"],
+            "supervise": prep["supervise"],
+            "image": tensor,
+            "height": prep["height"],
+            "width": prep["width"],
+            "resized_hw": rhw,
+            "anatomy": prep["anat_flip"] if do_flip else prep["anat_orig"],
+        }
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        pair = self.pairs[idx]
+        prep_a = _prepare_raw_view_for_tta(pair["view_a"], self.search_dirs, self.skin_erosion_frac)
+        if prep_a is None:
+            raise FileNotFoundError(f"Image supervisée introuvable : {pair['view_a']['file_name']}")
+        prep_b = _prepare_raw_view_for_tta(pair["view_b"], self.search_dirs, self.skin_erosion_frac)
+
+        flip_modes = (False, True) if self.hflip else (False,)
+        passes: List[Dict[str, Any]] = []
+        for s_int in self.scales:
+            max_s = int(round(float(self.base_max_size) * float(s_int) / float(self.base_min_size)))
+            ta_base, rhw_a = self._build_scaled_tensor(prep_a, s_int, max_s)
+            tb_base, rhw_b = (self._build_scaled_tensor(prep_b, s_int, max_s) if prep_b is not None else (None, (0, 0)))
+            for do_flip in flip_modes:
+                ta_in = torch.flip(ta_base, dims=[2]).contiguous() if do_flip else ta_base
+                va_p = self._pack_view(prep_a, ta_in, rhw_a, do_flip)
+                if prep_b is not None and tb_base is not None:
+                    tb_in = torch.flip(tb_base, dims=[2]).contiguous() if do_flip else tb_base
+                    vb_p = self._pack_view(prep_b, tb_in, rhw_b, do_flip)
+                else:
+                    vb_p = None
+                passes.append({
+                    "scale": int(s_int),
+                    "do_flip": bool(do_flip),
+                    "view_a": va_p,
+                    "view_b": vb_p,
+                })
+        return {"pair_id": pair["pair_id"], "pair_mode": pair["pair_mode"], "passes": passes}
+
+
+def _tta_cache_matches(
+    cache_doc: Any,
+    ckpt_name: str,
+    alpha_scale: float,
+    scales: Sequence[int],
+    hflip: bool,
+    pre_nms: float,
+    img_ids: Sequence[int],
+) -> bool:
+    if not isinstance(cache_doc, dict):
+        return False
+    meta = cache_doc.get("meta", {})
+    if str(meta.get("ckpt", "")) != str(ckpt_name):
+        return False
+    if abs(float(meta.get("alpha_scale", -1.0)) - float(alpha_scale)) > 1e-6:
+        return False
+    if [int(x) for x in meta.get("tta_scales", [])] != [int(x) for x in scales]:
+        return False
+    if bool(meta.get("tta_hflip", False)) != bool(hflip):
+        return False
+    if abs(float(meta.get("tta_pre_nms", -1.0)) - float(pre_nms)) > 1e-6:
+        return False
+    expected_n = len(scales) * (2 if hflip else 1)
+    views = cache_doc.get("views_by_id", {})
+    return all(str(int(iid)) in views and len(views[str(int(iid))]) == expected_n for iid in img_ids)
+
+
+def _resolve_tta_ckpt_and_alpha(
+    out_dir: Path,
+    rep_dir: Path,
+    fallback_ckpt: str = "model_best.pth",
+) -> Tuple[str, float]:
+    lcfg_p = rep_dir / "ec_cross_se_val_locked_config.json"
+    cands: List[str] = []
+    alpha_scale = 1.0
+    if lcfg_p.is_file():
+        try:
+            lc = json.loads(lcfg_p.read_text(encoding="utf-8"))
+            if lc.get("locked_checkpoint"):
+                cands.append(str(lc["locked_checkpoint"]))
+            if lc.get("locked_alpha_scale") is not None:
+                alpha_scale = float(lc["locked_alpha_scale"])
+        except Exception:
+            pass
+    cands.extend([str(fallback_ckpt), "model_best.pth", "model_final.pth"])
+    for nm in cands:
+        if (out_dir / nm).is_file():
+            return nm, alpha_scale
+    raise FileNotFoundError(f"❌ Aucun checkpoint trouvé dans {out_dir} parmi {cands}")
+
+
+@torch.inference_mode()
+def _collect_tta_views_for_pairs(
+    model: SiameseECCrossSEDetector,
+    pairs: Sequence[Dict[str, Any]],
+    search_dirs: Sequence[Path],
+    cfg_dict: Dict[str, Any],
+    scales: Sequence[int],
+    hflip: bool,
+    pre_nms: float,
+    score_thr: float,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype,
+    log_every_pairs: int = 25,
+    desc: str = "TTA EC-CrossSE",
+) -> Dict[str, List[Dict[str, Any]]]:
+    from src.multiview_4v.train_ec_cross_se import _format_eta, pair_collate_fn
+
+    model.eval()
+    device = model.device
+    prev_nms = set_detector_nms_thresh(model, float(pre_nms), topk_per_image=150)
+
+    tta_ds = _TTAPairDataset16Bit(
+        pairs=pairs,
+        search_dirs=search_dirs,
+        scales=scales,
+        base_min_size=int(cfg_dict.get("min_size_test", 800)),
+        base_max_size=int(cfg_dict.get("max_size_test", 1333)),
+        hflip=bool(hflip),
+        skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
+    )
+    nw = int(cfg_dict.get("num_workers", min(4, os.cpu_count() or 2)))
+    loader = DataLoader(tta_ds, batch_size=1, shuffle=False, num_workers=nw, collate_fn=pair_collate_fn)
+
+    views_by_id: Dict[str, List[Dict[str, Any]]] = {}
+    t0 = time.perf_counter()
+    total_pairs = len(loader)
+    step_log = max(1, int(log_every_pairs))
+
+    try:
+        for idx, batch in enumerate(loader, start=1):
+            for pass_item in batch["passes"]:
+                do_flip = bool(pass_item["do_flip"])
+                va = pass_item["view_a"]
+                vb = pass_item["view_b"]
+                w_by_id = {int(va["image_id"]): float(va["width"])}
+                if vb is not None:
+                    w_by_id[int(vb["image_id"])] = float(vb["width"])
+                with torch.amp.autocast("cuda", enabled=amp_enabled and device.type == "cuda", dtype=amp_dtype):
+                    outs = model.forward_pair(va, vb, return_attention=False)
+                for item in outs:
+                    iid = int(item["image_id"])
+                    inst = item["instances"].to("cpu")
+                    if len(inst) > 0:
+                        boxes = inst.pred_boxes.tensor.float().numpy().copy()
+                        scores = inst.scores.float().numpy().copy()
+                        keep = scores >= float(score_thr)
+                        boxes, scores = boxes[keep], scores[keep]
+                        if do_flip and len(boxes) > 0:
+                            boxes = unflip_boxes_horizontal(boxes, w_by_id.get(iid, 1.0))
+                    else:
+                        boxes = np.zeros((0, 4), dtype=np.float32)
+                        scores = np.zeros((0,), dtype=np.float32)
+                    views_by_id.setdefault(str(iid), []).append({
+                        "boxes": np.round(boxes, 2).tolist(),
+                        "scores": np.round(scores, 4).tolist(),
+                    })
+
+            if idx % step_log == 0 or idx == total_pairs:
+                elapsed = time.perf_counter() - t0
+                sec_per_pair = elapsed / idx
+                if idx == total_pairs:
+                    print(f"[{desc}] {idx}/{total_pairs} | {sec_per_pair:.2f}s/pair | Total: {_format_eta(elapsed)}", flush=True)
+                else:
+                    eta_s = sec_per_pair * (total_pairs - idx)
+                    print(f"[{desc}] {idx}/{total_pairs} | {sec_per_pair:.2f}s/pair | ETA: {_format_eta(eta_s)}", flush=True)
+    finally:
+        restore_detector_nms_thresh(prev_nms)
+
+    return views_by_id
+
+
+def run_tta_val_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Étape 6B (1/2) — Calibration `6× TTA-WBF` bi-vue sur `Val` uniquement (namespace isolé `ec_cross_se_tta_*`)."""
+    from src.multiview_4v.train_ec_cross_se import (
+        _atomic_write_json,
+        _collect_supervised_targets_from_pairs,
+        _load_trainable_state_dict,
+        _resolve_amp_dtype,
+        _save_preds_json,
+        evaluate_predictions_clinical,
+    )
+
+    out_dir = Path(cfg_dict["out_dir"])
+    rep_dir = out_dir / "rapports"
+    rep_dir.mkdir(parents=True, exist_ok=True)
+    amp_enabled = bool(cfg_dict.get("amp_enabled", True)) and torch.cuda.is_available()
+    amp_dtype = _resolve_amp_dtype(str(cfg_dict.get("amp_dtype", "bf16")))
+
+    scales = [int(s) for s in cfg_dict.get("tta_scales", (704, 800, 896))]
+    assert len(scales) >= 1, "tta_scales ne peut pas être vide"
+    hflip = bool(cfg_dict.get("tta_hflip", True))
+    pre_nms = float(cfg_dict.get("tta_pre_nms", 0.45))
+    reuse_cache = bool(cfg_dict.get("tta_reuse_cache", True))
+    score_thr = float(cfg_dict.get("score_thresh_test", 0.01))
+    sel_w_f = float(cfg_dict.get("select_froc_weight", 0.65))
+    sel_w_a = float(cfg_dict.get("select_ap50_weight", 0.35))
+    eval_log_every = max(1, int(cfg_dict.get("eval_log_every_pairs", 25)))
+    n_views = len(scales) * (2 if hflip else 1)
+
+    ckpt_name, locked_alpha_scale = _resolve_tta_ckpt_and_alpha(
+        out_dir, rep_dir, fallback_ckpt=str(cfg_dict.get("eval_ckpt_name", "model_best.pth"))
+    )
+    search_dirs = [Path(d) for d in cfg_dict["image_search_dirs"]]
+    val_pairs = collect_ipsilateral_pairs(cfg_dict["val_exams_json"])
+    smoke_pairs = cfg_dict.get("smoke_test_pairs")
+    if smoke_pairs:
+        val_pairs = val_pairs[: max(4, int(smoke_pairs) // 2)]
+    tgts_val = _collect_supervised_targets_from_pairs(val_pairs)
+    img_ids = [int(t["image_id"]) for t in tgts_val]
+
+    cache_path = rep_dir / "ec_cross_se_tta_val_views_cache.json"
+    views_by_id: Optional[Dict[str, List[Dict[str, Any]]]] = None
+    if reuse_cache and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if _tta_cache_matches(cached, ckpt_name, locked_alpha_scale, scales, hflip, pre_nms, img_ids):
+                views_by_id = cached["views_by_id"]
+                print(f"⚡ Cache TTA Val réutilisé : {cache_path} ({len(views_by_id)} images, 0s GPU)", flush=True)
+        except Exception:
+            views_by_id = None
+
+    if views_by_id is None:
+        print(
+            f"🚀 TTA Val natif EC-CrossSE ({n_views}v) : ckpt={ckpt_name} | alpha_scale={locked_alpha_scale} "
+            f"| scales={scales} | hflip={hflip} | pre_nms={pre_nms:.2f}",
+            flush=True,
+        )
+        base_det, _ = build_08f_v3_base_detector(cfg_dict)
+        model = SiameseECCrossSEDetector(
+            base_detector=base_det,
+            fpn_channels=256,
+            num_heads=int(cfg_dict.get("num_heads", 4)),
+            head_dim=int(cfg_dict.get("head_dim", 64)),
+            gamma_init=float(cfg_dict.get("gamma_init", 0.70)),
+            alpha_init=float(cfg_dict.get("alpha_init", 1.0)),
+            use_out_of_band_contrast=bool(cfg_dict.get("use_out_of_band_contrast", True)),
+            use_grad_checkpoint=False,
+            max_kv_tokens=int(cfg_dict.get("max_kv_tokens", 2048)),
+        ).to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+        ck = torch.load(str(out_dir / ckpt_name), map_location="cpu", weights_only=False)
+        _load_trainable_state_dict(model, ck["model"])
+        model.ec_bridge.eval_alpha_scale = locked_alpha_scale
+
+        views_by_id = _collect_tta_views_for_pairs(
+            model, val_pairs, search_dirs, cfg_dict,
+            scales=scales, hflip=hflip, pre_nms=pre_nms, score_thr=score_thr,
+            amp_enabled=amp_enabled, amp_dtype=amp_dtype,
+            log_every_pairs=eval_log_every, desc=f"TTA Val {n_views}v",
+        )
+        _atomic_write_json(cache_path, {
+            "meta": {
+                "split": "val", "ckpt": ckpt_name, "alpha_scale": locked_alpha_scale,
+                "tta_scales": scales, "tta_hflip": hflip,
+                "tta_pre_nms": round(pre_nms, 4), "score_thresh": round(score_thr, 4),
+                "n_views": n_views,
+            },
+            "views_by_id": views_by_id,
+        })
+
+    wbf_grid = (0.35, 0.40, 0.45, 0.50, 0.55)
+    wbf_sweep: Dict[str, Any] = {}
+    locked_wbf = 0.40
+    best_sel = -1.0
+    locked_preds_by_id: Dict[int, Dict[str, Any]] = {}
+    locked_preds_list: List[Dict[str, Any]] = []
+    locked_val_ev: Dict[str, Any] = {}
+
+    print("\n| WBF IoU | FROC Mean |  AP50  | Select (65/35) | Can@1FP |  AP25  |")
+    print("|:-------:|:---------:|:------:|:--------------:|:-------:|:------:|")
+    for wthr in wbf_grid:
+        fused = fuse_tta_views_wbf(views_by_id, img_ids, iou_thr=wthr, skip_box_thr=score_thr)
+        ev_w = evaluate_predictions_clinical(
+            tgts_val, fused, select_froc_weight=sel_w_f, select_ap50_weight=sel_w_a
+        )
+        cl_w = ev_w["clinical"]
+        wbf_sweep[f"{wthr:.2f}"] = cl_w
+        print(
+            f"|  {wthr:.2f}   |  {100*cl_w['froc_mean']:6.2f} % | {100*cl_w['ap50']:5.2f}% | "
+            f"   {100*cl_w['select_score']:6.2f} %    | {100*cl_w['cancer_sens_1.0fp']:6.2f}% | {100*cl_w['ap25']:5.2f}% |"
+        )
+        if float(cl_w["select_score"]) > best_sel:
+            best_sel = float(cl_w["select_score"])
+            locked_wbf = float(wthr)
+            locked_preds_by_id = fused
+            locked_preds_list = [fused[int(iid)] for iid in img_ids]
+            locked_val_ev = ev_w
+
+    iou_dist = compute_iou_recall_bands(locked_preds_list, tgts_val)
+    density_cal = fit_density_calibration_val(
+        tgts_val, locked_preds_by_id, iou_froc=0.20,
+        select_froc_weight=sel_w_f, select_ap50_weight=sel_w_a,
+    )
+
+    locked_cfg = {
+        "schema": "ec_cross_se_tta_val_locked_config_v1",
+        "exp_tag": cfg_dict.get("exp_tag", out_dir.name),
+        "locked_checkpoint": ckpt_name,
+        "locked_alpha_scale": locked_alpha_scale,
+        "tta_scales": scales,
+        "tta_hflip": hflip,
+        "n_views": n_views,
+        "tta_pre_nms": round(pre_nms, 4),
+        "locked_wbf_iou_thr": round(locked_wbf, 4),
+        "wbf_sweep": wbf_sweep,
+        "val_clinical_locked": dict(locked_val_ev.get("clinical", {})),
+        "val_iou_ceiling": iou_dist,
+        "operating_thresholds": locked_val_ev.get("operating_thresholds", {"operating_points": {}}),
+        "density_calibration": density_cal,
+    }
+    _atomic_write_json(rep_dir / "ec_cross_se_tta_val_locked_config.json", locked_cfg)
+    _atomic_write_json(rep_dir / "ec_cross_se_tta_val_operating_thresholds.json", locked_cfg["operating_thresholds"])
+    _save_preds_json(
+        locked_preds_by_id,
+        rep_dir / "ec_cross_se_tta_val_predictions.json",
+        {
+            "split": "val", "ckpt": ckpt_name, "alpha_scale": locked_alpha_scale,
+            "tta_scales": scales, "tta_hflip": hflip, "n_views": n_views, "wbf_iou": locked_wbf,
+        },
+    )
+
+    dsc = density_cal.get("dense_logit_shift") or {}
+    if dsc:
+        print(
+            f"🎛️ Alignement logit C/D TTA (Val) : δ_CD={dsc['locked_delta_cd']:.2f} | "
+            f"Sel {100*dsc['val_select_before']:.2f}% → {100*dsc['val_select_after']:.2f}% | "
+            f"FROC {100*dsc['val_froc_before']:.2f}% → {100*dsc['val_froc_after']:.2f}% | "
+            f"Can@1FP {100*dsc['val_can1fp_before']:.2f}% → {100*dsc['val_can1fp_after']:.2f}%"
+        )
+    print(
+        f"📐 Rappel plafond Stage 1 TTA Val ({iou_dist['n_gt']} masses GT) : "
+        f"IoU>=0.20={100*iou_dist['iou_ge_020']:.1f}% | [0.20,0.50[={100*iou_dist['iou_band_020_050']:.1f}% | "
+        f"IoU>=0.50={100*iou_dist['iou_ge_050']:.1f}% | IoU>=0.75={100*iou_dist['iou_ge_075']:.1f}%"
+    )
+    print(
+        f"\n🔒 Verrou TTA Val sauvegardé : ckpt={ckpt_name} | {n_views}v {scales} | "
+        f"alpha_scale={locked_alpha_scale} | WBF_IoU={locked_wbf:.2f} | Select={100*best_sel:.2f}%"
+    )
+    return locked_cfg
+
+
+def run_tta_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Étape 6B (2/2) — Évaluation finale `6× TTA-WBF` sur `Test Vierge` (verrouillée Val, zéro écrasement Single-Pass)."""
+    from src.multiview_4v.train_ec_cross_se import (
+        _atomic_write_csv,
+        _atomic_write_json,
+        _collect_supervised_targets_from_pairs,
+        _load_trainable_state_dict,
+        _resolve_amp_dtype,
+        _save_preds_json,
+        evaluate_predictions_clinical,
+    )
+
+    out_dir = Path(cfg_dict["out_dir"])
+    rep_dir = out_dir / "rapports"
+    rep_dir.mkdir(parents=True, exist_ok=True)
+    lcfg_p = rep_dir / "ec_cross_se_tta_val_locked_config.json"
+    assert lcfg_p.is_file(), (
+        f"❌ Verrou TTA Val manquant : {lcfg_p}\n"
+        "   → Exécutez d'abord `--mode eval_tta_val`."
+    )
+    lcfg = json.loads(lcfg_p.read_text(encoding="utf-8"))
+    ckpt_name = str(lcfg["locked_checkpoint"])
+    locked_alpha_scale = float(lcfg.get("locked_alpha_scale", 1.0))
+    scales = [int(x) for x in lcfg["tta_scales"]]
+    hflip = bool(lcfg["tta_hflip"])
+    pre_nms = float(lcfg["tta_pre_nms"])
+    locked_wbf = float(lcfg["locked_wbf_iou_thr"])
+    n_views = len(scales) * (2 if hflip else 1)
+    reuse_cache = bool(cfg_dict.get("tta_reuse_cache", True))
+    score_thr = float(cfg_dict.get("score_thresh_test", 0.01))
+    sel_w_f = float(cfg_dict.get("select_froc_weight", 0.65))
+    sel_w_a = float(cfg_dict.get("select_ap50_weight", 0.35))
+    eval_log_every = max(1, int(cfg_dict.get("eval_log_every_pairs", 25)))
+    amp_enabled = bool(cfg_dict.get("amp_enabled", True)) and torch.cuda.is_available()
+    amp_dtype = _resolve_amp_dtype(str(cfg_dict.get("amp_dtype", "bf16")))
+
+    search_dirs = [Path(d) for d in cfg_dict["image_search_dirs"]]
+    test_pairs = collect_ipsilateral_pairs(cfg_dict["test_exams_json"])
+    smoke_pairs = cfg_dict.get("smoke_test_pairs")
+    if smoke_pairs:
+        test_pairs = test_pairs[: max(4, int(smoke_pairs) // 2)]
+    tgts_test = _collect_supervised_targets_from_pairs(test_pairs)
+    img_ids = [int(t["image_id"]) for t in tgts_test]
+
+    cache_path = rep_dir / "ec_cross_se_tta_test_views_cache.json"
+    views_by_id: Optional[Dict[str, List[Dict[str, Any]]]] = None
+    if reuse_cache and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if _tta_cache_matches(cached, ckpt_name, locked_alpha_scale, scales, hflip, pre_nms, img_ids):
+                views_by_id = cached["views_by_id"]
+                print(f"⚡ Cache TTA Test réutilisé : {cache_path} ({len(views_by_id)} images, 0s GPU)", flush=True)
+        except Exception:
+            views_by_id = None
+
+    if views_by_id is None:
+        print(
+            f"🚀 TTA Test Vierge natif EC-CrossSE ({n_views}v) : ckpt={ckpt_name} | alpha_scale={locked_alpha_scale} "
+            f"| scales={scales} | hflip={hflip} | pre_nms={pre_nms:.2f} | WBF_IoU={locked_wbf:.2f}",
+            flush=True,
+        )
+        base_det, _ = build_08f_v3_base_detector(cfg_dict)
+        model = SiameseECCrossSEDetector(
+            base_detector=base_det,
+            fpn_channels=256,
+            num_heads=int(cfg_dict.get("num_heads", 4)),
+            head_dim=int(cfg_dict.get("head_dim", 64)),
+            gamma_init=float(cfg_dict.get("gamma_init", 0.70)),
+            alpha_init=float(cfg_dict.get("alpha_init", 1.0)),
+            use_out_of_band_contrast=bool(cfg_dict.get("use_out_of_band_contrast", True)),
+            use_grad_checkpoint=False,
+            max_kv_tokens=int(cfg_dict.get("max_kv_tokens", 2048)),
+        ).to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+        ck = torch.load(str(out_dir / ckpt_name), map_location="cpu", weights_only=False)
+        _load_trainable_state_dict(model, ck["model"])
+        model.ec_bridge.eval_alpha_scale = locked_alpha_scale
+
+        views_by_id = _collect_tta_views_for_pairs(
+            model, test_pairs, search_dirs, cfg_dict,
+            scales=scales, hflip=hflip, pre_nms=pre_nms, score_thr=score_thr,
+            amp_enabled=amp_enabled, amp_dtype=amp_dtype,
+            log_every_pairs=eval_log_every, desc=f"TTA Test {n_views}v",
+        )
+        _atomic_write_json(cache_path, {
+            "meta": {
+                "split": "test", "ckpt": ckpt_name, "alpha_scale": locked_alpha_scale,
+                "tta_scales": scales, "tta_hflip": hflip,
+                "tta_pre_nms": round(pre_nms, 4), "score_thresh": round(score_thr, 4),
+                "n_views": n_views,
+            },
+            "views_by_id": views_by_id,
+        })
+
+    fused_te = fuse_tta_views_wbf(views_by_id, img_ids, iou_thr=locked_wbf, skip_box_thr=score_thr)
+    preds_te_list = [fused_te[int(iid)] for iid in img_ids]
+    te_ev = evaluate_predictions_clinical(
+        tgts_test, fused_te,
+        locked_val_thresholds=lcfg.get("operating_thresholds"),
+        select_froc_weight=sel_w_f, select_ap50_weight=sel_w_a,
+    )
+    cl_te = dict(te_ev["clinical"])
+    iou_dist = compute_iou_recall_bands(preds_te_list, tgts_test)
+
+    den_cal = lcfg.get("density_calibration") or {}
+    density_adaptive_rows = evaluate_density_adaptive_locked(tgts_test, fused_te, den_cal) if den_cal else []
+    locked_delta_cd = float((den_cal.get("dense_logit_shift") or {}).get("locked_delta_cd", 0.0))
+    dense_shift_cl = None
+    if den_cal.get("dense_logit_shift") is not None:
+        p_ds = apply_density_logit_shift(fused_te, tgts_test, locked_delta_cd)
+        dense_shift_cl = evaluate_predictions_clinical(
+            tgts_test, p_ds, select_froc_weight=sel_w_f, select_ap50_weight=sel_w_a
+        )["clinical"]
+    platt_cl = None
+    if den_cal.get("platt"):
+        p_pl = apply_platt_by_density(fused_te, tgts_test, den_cal["platt"])
+        platt_cl = evaluate_predictions_clinical(
+            tgts_test, p_pl, select_froc_weight=sel_w_f, select_ap50_weight=sel_w_a
+        )["clinical"]
+
+    _save_preds_json(
+        fused_te,
+        rep_dir / "ec_cross_se_tta_test_predictions.json",
+        {
+            "split": "test", "ckpt": ckpt_name, "alpha_scale": locked_alpha_scale,
+            "tta_scales": scales, "tta_hflip": hflip, "n_views": n_views, "wbf_iou": locked_wbf,
+        },
+    )
+
+    sp_sum_p = rep_dir / "ec_cross_se_test_summary.json"
+    single_cmp = None
+    if sp_sum_p.is_file():
+        try:
+            sp_cl = json.loads(sp_sum_p.read_text(encoding="utf-8")).get("test_clinical", {})
+            single_cmp = {
+                "single_pass": sp_cl,
+                "delta_tta_minus_single": {
+                    k: round(float(cl_te.get(k, 0.0)) - float(sp_cl.get(k, 0.0)), 4)
+                    for k in ("select_score", "froc_mean", "sens_0.5fp", "sens_1.0fp", "sens_2.0fp", "cancer_froc_mean", "cancer_sens_1.0fp", "ap50", "ap25")
+                    if k in sp_cl and k in cl_te
+                },
+            }
+        except Exception:
+            single_cmp = None
+
+    summary = {
+        "schema": "ec_cross_se_tta_test_summary_v1",
+        "exp_tag": cfg_dict.get("exp_tag", out_dir.name),
+        "eval_ckpt": ckpt_name,
+        "locked_alpha_scale": locked_alpha_scale,
+        "tta_scales": scales,
+        "tta_hflip": hflip,
+        "n_views": n_views,
+        "tta_pre_nms": round(pre_nms, 4),
+        "locked_wbf_iou_thr": round(locked_wbf, 4),
+        "n_test_images": int(len(img_ids)),
+        "val_clinical": dict(lcfg.get("val_clinical_locked", {})),
+        "test_clinical": cl_te,
+        "test_iou_ceiling": iou_dist,
+        "locked_dense_logit_shift": round(locked_delta_cd, 4),
+        "test_clinical_dense_shift": dense_shift_cl,
+        "test_clinical_platt": platt_cl,
+        "locked_test_eval": te_ev["locked_test_eval"],
+        "density_adaptive_test_eval": density_adaptive_rows,
+        "audits": te_ev["audits"],
+        "single_pass_comparison": single_cmp,
+    }
+    _atomic_write_json(rep_dir / "ec_cross_se_tta_test_summary.json", summary)
+    for k, rows in te_ev["audits"].items():
+        if rows:
+            _atomic_write_csv(pd.DataFrame(rows), rep_dir / f"ec_cross_se_tta_test_{k}_audit.csv")
+    if te_ev["locked_test_eval"]:
+        _atomic_write_csv(pd.DataFrame(te_ev["locked_test_eval"]), rep_dir / "ec_cross_se_tta_test_locked_eval.csv")
+    if density_adaptive_rows:
+        _atomic_write_csv(pd.DataFrame(density_adaptive_rows), rep_dir / "ec_cross_se_tta_test_density_adaptive_eval.csv")
+
+    print(
+        f"\n🏆 [EC-CrossSE + {n_views}x TTA-WBF TEST VIERGE] "
+        f"Sel={100*cl_te['select_score']:.2f}% | FROC={100*cl_te['froc_mean']:.2f}% "
+        f"(0.5/1/2FP={100*cl_te['sens_0.5fp']:.1f}/{100*cl_te['sens_1.0fp']:.1f}/{100*cl_te['sens_2.0fp']:.1f}%) | "
+        f"CanFROC={100*cl_te['cancer_froc_mean']:.2f}% | Can@1FP={100*cl_te['cancer_sens_1.0fp']:.2f}% | "
+        f"AP50={100*cl_te['ap50']:.2f}% | AP25={100*cl_te['ap25']:.2f}% | WBF_IoU={locked_wbf:.2f}"
+    )
+    print(
+        f"📐 Rappel plafond Stage 1 TTA Test ({iou_dist['n_gt']} masses GT) : "
+        f"IoU>=0.20={100*iou_dist['iou_ge_020']:.1f}% | [0.20,0.50[={100*iou_dist['iou_band_020_050']:.1f}% | "
+        f"IoU>=0.50={100*iou_dist['iou_ge_050']:.1f}% | IoU>=0.75={100*iou_dist['iou_ge_075']:.1f}%"
+    )
+    if single_cmp and single_cmp.get("delta_tta_minus_single"):
+        d = single_cmp["delta_tta_minus_single"]
+        print(
+            f"📊 Δ (TTA-WBF − Single-Pass verrouillé) : "
+            f"FROC={100*d.get('froc_mean', 0):+.2f} pt | AP50={100*d.get('ap50', 0):+.2f} pt | "
+            f"AP25={100*d.get('ap25', 0):+.2f} pt | Can@1FP={100*d.get('cancer_sens_1.0fp', 0):+.2f} pt"
+        )
     return summary

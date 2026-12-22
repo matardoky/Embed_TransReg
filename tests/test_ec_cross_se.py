@@ -672,3 +672,89 @@ def test_nms_topk_restore_and_early_stop_resume_reset():
         es.stopped_epoch = None
         es.bad_evals = 0
     assert es.triggered is False and es.stopped_epoch is None and es.bad_evals == 0
+
+
+def test_bi_view_tta_wbf_unflip_cache_and_isolation(tmp_path: Path):
+    from src.multiview_4v.train_ec_cross_se import main as _train_main
+    from src.multiview_4v.val_diagnostics import (
+        _TTAPairDataset16Bit,
+        _tta_cache_matches,
+        compute_iou_recall_bands,
+        fuse_tta_views_wbf,
+        unflip_boxes_horizontal,
+        weighted_boxes_fusion_1class,
+    )
+
+    # 1. WBF 1 classe : fusion de deux boîtes proches + moyenne pondérée + scores <= 1.0
+    b1 = np.array([[10.0, 10.0, 50.0, 50.0], [120.0, 120.0, 160.0, 160.0]], dtype=np.float32)
+    s1 = np.array([0.8, 0.3], dtype=np.float32)
+    b2 = np.array([[12.0, 10.0, 52.0, 50.0]], dtype=np.float32)
+    s2 = np.array([0.6], dtype=np.float32)
+    fb, fs = weighted_boxes_fusion_1class([b1, b2], [s1, s2], weights=None, iou_thr=0.50, skip_box_thr=0.01)
+    assert len(fb) == 2
+    assert np.all(fs <= 1.0) and fs[0] >= fs[1]
+    assert abs(float(fs[0]) - 0.7) < 1e-5
+    exp_x1 = (0.8 * 10.0 + 0.6 * 12.0) / 1.4
+    assert abs(float(fb[0, 0]) - exp_x1) < 1e-4
+
+    fused = fuse_tta_views_wbf(
+        {"1": [{"boxes": b1.tolist(), "scores": s1.tolist()}, {"boxes": b2.tolist(), "scores": s2.tolist()}]},
+        [1, 99],
+        iou_thr=0.50,
+    )
+    assert len(fused[1]["boxes"]) == 2 and len(fused[99]["boxes"]) == 0
+
+    # 2. Un-flip horizontal exact (involution + clipping)
+    bx_orig = np.array([[10.0, 20.0, 60.0, 80.0]], dtype=np.float32)
+    bx_fl = unflip_boxes_horizontal(bx_orig, orig_width=200.0)
+    assert np.allclose(bx_fl, np.array([[140.0, 20.0, 190.0, 80.0]], dtype=np.float32))
+    assert np.allclose(unflip_boxes_horizontal(bx_fl, orig_width=200.0), bx_orig)
+    assert unflip_boxes_horizontal(np.zeros((0, 4), dtype=np.float32), 200.0).shape == (0, 4)
+
+    # 3. Dataset TTA bi-vue 6 passes (3 échelles x FlipH synchro avec cartes PNL + max_size proportionnel)
+    ph_cc = _make_breast_phantom(240, 180, with_pectoral=False)
+    ph_mlo = _make_breast_phantom(240, 180, with_pectoral=True)
+    cv2.imwrite(str(tmp_path / "cc.png"), ph_cc)
+    cv2.imwrite(str(tmp_path / "mlo.png"), ph_mlo)
+    pairs = [{
+        "pair_id": "P1_L", "pair_mode": "dual_supervised", "n_supervised": 2,
+        "view_a": {"image_id": 1, "file_name": "cc.png", "canonical_view": "CC", "side": "L", "supervise": True},
+        "view_b": {"image_id": 2, "file_name": "mlo.png", "canonical_view": "MLO", "side": "L", "supervise": True},
+    }]
+    ds = _TTAPairDataset16Bit(pairs, [tmp_path], scales=(704, 800, 896), base_min_size=800, base_max_size=1333, hflip=True)
+    item = ds[0]
+    assert len(item["passes"]) == 6
+    p0, p1 = item["passes"][0], item["passes"][1]
+    assert p0["scale"] == 704 and p0["do_flip"] is False
+    assert p1["scale"] == 704 and p1["do_flip"] is True
+    assert p0["view_a"]["image"].shape[-2:] == (939, 704)
+    assert torch.allclose(p1["view_a"]["image"], torch.flip(p0["view_a"]["image"], dims=[2]))
+    assert np.allclose(p1["view_a"]["anatomy"]["d_pnl_map"], np.fliplr(p0["view_a"]["anatomy"]["d_pnl_map"]))
+    assert np.allclose(p1["view_b"]["anatomy"]["parenchyma_mask"], np.fliplr(p0["view_b"]["anatomy"]["parenchyma_mask"]))
+
+    # 4. Distribution rappel plafond IoU
+    bands = compute_iou_recall_bands(
+        [{"boxes": np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32)}],
+        [{"boxes": np.array([[10.0, 10.0, 50.0, 50.0], [100.0, 100.0, 120.0, 120.0]], dtype=np.float32)}],
+    )
+    assert bands["n_gt"] == 2 and bands["iou_ge_075"] == 0.5 and bands["iou_ge_020"] == 0.5
+
+    # 5. Validation stricte du cache TTA
+    cache_ok = {
+        "meta": {"ckpt": "model_best.pth", "alpha_scale": 1.0, "tta_scales": [704, 800, 896], "tta_hflip": True, "tta_pre_nms": 0.45},
+        "views_by_id": {"1": [{"boxes": [], "scores": []}] * 6, "2": [{"boxes": [], "scores": []}] * 6},
+    }
+    assert _tta_cache_matches(cache_ok, "model_best.pth", 1.0, [704, 800, 896], True, 0.45, [1, 2]) is True
+    assert _tta_cache_matches(cache_ok, "model_final.pth", 1.0, [704, 800, 896], True, 0.45, [1, 2]) is False
+    assert _tta_cache_matches(cache_ok, "model_best.pth", 0.75, [704, 800, 896], True, 0.45, [1, 2]) is False
+    assert _tta_cache_matches(cache_ok, "model_best.pth", 1.0, [800, 896], True, 0.45, [1, 2]) is False
+    assert _tta_cache_matches(cache_ok, "model_best.pth", 1.0, [704, 800, 896], True, 0.45, [1, 2, 3]) is False
+
+    # 6. Parsing CLI eval_tta_val / eval_tta_test & garde verrou Val
+    params_p = tmp_path / "p.json"
+    params_p.write_text(json.dumps({"out_dir": str(tmp_path)}), encoding="utf-8")
+    try:
+        _train_main([str(params_p), "--mode", "eval_tta_test", "--tta-scales", "704,800,896", "--tta-pre-nms", "0.45", "--tta-reuse-cache"])
+        raise AssertionError("eval_tta_test doit échouer si ec_cross_se_tta_val_locked_config.json est absent")
+    except AssertionError as exc:
+        assert "Verrou TTA Val manquant" in str(exc)

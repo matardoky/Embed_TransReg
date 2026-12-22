@@ -867,6 +867,12 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     if run_mode == "eval_test_locked":
         from src.multiview_4v.val_diagnostics import run_locked_test_vierge_eval
         return run_locked_test_vierge_eval(cfg_dict)
+    if run_mode == "eval_tta_val":
+        from src.multiview_4v.val_diagnostics import run_tta_val_calibration
+        return run_tta_val_calibration(cfg_dict)
+    if run_mode == "eval_tta_test":
+        from src.multiview_4v.val_diagnostics import run_tta_locked_test_vierge_eval
+        return run_tta_locked_test_vierge_eval(cfg_dict)
 
     search_dirs = [Path(d) for d in cfg_dict["image_search_dirs"]]
     train_pairs = collect_ipsilateral_pairs(cfg_dict["train_exams_json"])
@@ -938,10 +944,11 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
             rs = json.loads(state_file.read_text(encoding="utf-8"))
             rs_early = bool(rs.get("early_stopped", False))
             resume_after_es = bool(cfg_dict.get("resume_after_early_stop", True))
-            if rs_early and (not early_stopper.enabled) and resume_after_es and int(rs.get("epoch", 0)) < total_epochs:
+            if (not early_stopper.enabled) and resume_after_es and int(rs.get("epoch", 0)) < total_epochs:
                 train_done = False
+                reason = "après Early Stopping" if rs_early else "session interrompue"
                 print(
-                    f"♻️ Reprise demandée après Early Stopping (ep={rs.get('epoch')}/{total_epochs}, "
+                    f"♻️ Reprise demandée {reason} (ep={rs.get('epoch')}/{total_epochs}, "
                     f"EARLY_STOPPING_ENABLED=False) — poursuite jusqu'à l'époque {total_epochs}.",
                     flush=True,
                 )
@@ -1270,13 +1277,28 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "--mode",
         type=str,
         default=None,
-        choices=("train_only", "val_calibrate", "eval_test_locked", "auto", "eval_only"),
-        help="Surcharge optionnelle de run_mode (train_only | val_calibrate | eval_test_locked | auto | eval_only)",
+        choices=("train_only", "val_calibrate", "eval_test_locked", "eval_tta_val", "eval_tta_test", "auto", "eval_only"),
+        help="Surcharge optionnelle de run_mode (train_only | val_calibrate | eval_test_locked | eval_tta_val | eval_tta_test | auto | eval_only)",
     )
+    p.add_argument("--tta-scales", type=str, default=None, help="Bords courts séparés par virgules pour TTA natif (ex. 704,800,896).")
+    p.add_argument("--tta-no-hflip", action="store_true", help="Désactive le flip horizontal dans le TTA.")
+    p.add_argument("--tta-pre-nms", type=float, default=None, help="Seuil NMS intra-vue avant WBF.")
+    p.add_argument("--tta-reuse-cache", action="store_true", help="Réutilise le cache des vues TTA s'il correspond.")
+    p.add_argument("--tta-no-reuse-cache", action="store_true", help="Ignore le cache et recalcule les passes TTA.")
     args = p.parse_args(argv)
     cfg = json.loads(Path(args.params_json).read_text(encoding="utf-8"))
     if args.mode is not None:
         cfg["run_mode"] = args.mode
+    if args.tta_scales is not None:
+        cfg["tta_scales"] = [int(x.strip()) for x in str(args.tta_scales).split(",") if x.strip()]
+    if args.tta_no_hflip:
+        cfg["tta_hflip"] = False
+    if args.tta_pre_nms is not None:
+        cfg["tta_pre_nms"] = float(args.tta_pre_nms)
+    if args.tta_no_reuse_cache:
+        cfg["tta_reuse_cache"] = False
+    elif args.tta_reuse_cache:
+        cfg["tta_reuse_cache"] = True
     run_ec_cross_se_training(cfg)
 
 
