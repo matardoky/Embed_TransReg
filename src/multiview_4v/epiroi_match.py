@@ -37,20 +37,22 @@ def sample_boxes_d_pnl_and_mask(
             torch.zeros((0,), dtype=torch.bool, device=device),
         )
 
-    d_map = np.asarray(anat["d_pnl_map"], dtype=np.float32)
+    d_map = np.ascontiguousarray(anat["d_pnl_map"], dtype=np.float32)
     mask_key = "kv_eroded_mask" if use_kv_mask else "parenchyma_mask"
-    m_map = np.asarray(anat[mask_key], dtype=np.float32)
+    m_map = np.ascontiguousarray(anat[mask_key], dtype=np.float32)
     sh, sw = d_map.shape[:2]
     nh, nw = max(int(resized_hw[0]), 1), max(int(resized_hw[1]), 1)
 
-    b_np = boxes_xyxy.detach().float().cpu().numpy()
-    cx = 0.5 * (b_np[:, 0] + b_np[:, 2]) * (float(sw) / float(nw))
-    cy = 0.5 * (b_np[:, 1] + b_np[:, 3]) * (float(sh) / float(nh))
-    ix = np.clip(np.rint(cx).astype(np.int64), 0, sw - 1)
-    iy = np.clip(np.rint(cy).astype(np.int64), 0, sh - 1)
+    b = boxes_xyxy.detach().float()
+    cx = 0.5 * (b[:, 0] + b[:, 2]) * (float(sw) / float(nw))
+    cy = 0.5 * (b[:, 1] + b[:, 3]) * (float(sh) / float(nh))
+    ix = torch.round(cx).long().clamp_(0, sw - 1)
+    iy = torch.round(cy).long().clamp_(0, sh - 1)
 
-    d_vals = torch.from_numpy(d_map[iy, ix].copy()).to(device=device, dtype=torch.float32)
-    valid = torch.from_numpy((m_map[iy, ix] >= 0.5).copy()).to(device=device, dtype=torch.bool)
+    d_t = torch.from_numpy(d_map).to(device=device, dtype=torch.float32, non_blocking=True)
+    m_t = torch.from_numpy(m_map).to(device=device, dtype=torch.float32, non_blocking=True)
+    d_vals = d_t[iy, ix]
+    valid = m_t[iy, ix] >= 0.5
     return d_vals, valid
 
 

@@ -624,10 +624,16 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
 
     cfg.MODEL.RPN.IN_FEATURES = ["p2", "p3", "p4", "p5", "p6"]
     cfg.MODEL.RPN.CONV_DIMS = [-1, -1]
-    reg_type = str(params_cfg.get("bbox_reg_loss_type", "smooth_l1"))
-    reg_w = float(params_cfg.get("bbox_reg_loss_weight", 1.0))
-    cfg.MODEL.RPN.BBOX_REG_LOSS_TYPE = reg_type
-    cfg.MODEL.RPN.BBOX_REG_LOSS_WEIGHT = reg_w
+    # RPN toujours aligné sur 08f v3 / EC-CrossSE v2 (smooth_l1, poids 1.0)
+    cfg.MODEL.RPN.BBOX_REG_LOSS_TYPE = "smooth_l1"
+    cfg.MODEL.RPN.BBOX_REG_LOSS_WEIGHT = 1.0
+
+    # Parité stricte 08f v3 / EC-CrossSE v2 : smooth_l1 (1.0) par défaut ; si giou/diou/ciou demandé, poids auto 10.0
+    reg_type = str(params_cfg.get("bbox_reg_loss_type", "smooth_l1")).lower()
+    if "bbox_reg_loss_weight" in params_cfg:
+        reg_w = float(params_cfg["bbox_reg_loss_weight"])
+    else:
+        reg_w = 10.0 if reg_type in ("giou", "diou", "ciou") else 1.0
 
     cfg.MODEL.ANCHOR_GENERATOR.SIZES = [[24, 32], [48, 64], [96, 128], [192, 256], [384, 512]]
     cfg.MODEL.ANCHOR_GENERATOR.ASPECT_RATIOS = [[0.5, 1.0, 2.0]]
@@ -647,8 +653,6 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
         cfg.MODEL.EPIROI.TAU_IN = float(params_cfg.get("epiroi_tau_in", 10.0))
         cfg.MODEL.EPIROI.TAU_OUT = float(params_cfg.get("epiroi_tau_out", 4.0))
         cfg.MODEL.EPIROI.AUX_LOSS_WEIGHT = float(params_cfg.get("epiroi_aux_loss_weight", 0.10))
-        reg_type = str(params_cfg.get("bbox_reg_loss_type", "giou"))
-        cfg.MODEL.RPN.BBOX_REG_LOSS_TYPE = reg_type
     else:
         cfg.MODEL.ROI_HEADS.NAME = "CascadeROIHeads"
     cfg.MODEL.ROI_HEADS.IN_FEATURES = ["p2", "p3", "p4", "p5"]
