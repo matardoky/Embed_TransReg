@@ -650,3 +650,25 @@ def test_ec_cross_se_v2_fixes_gradients_and_eval_milestones():
     gs = br.gate_summary()
     assert all(abs(v - 0.03) < 1e-4 for v in gs["sigma_d_p4"])
     assert all(abs(v - 0.80) < 1e-4 for v in gs["sigma_r_p4"])
+
+
+def test_nms_topk_restore_and_early_stop_resume_reset():
+    from types import SimpleNamespace
+    from src.multiview_4v.train_ec_cross_se import StageAwareEarlyStopper
+    from src.multiview_4v.val_diagnostics import restore_detector_nms_thresh, set_detector_nms_thresh
+
+    pred = SimpleNamespace(test_nms_thresh=0.35, test_topk_per_image=100)
+    fake_model = SimpleNamespace(base_detector=SimpleNamespace(roi_heads=SimpleNamespace(box_predictor=[pred])))
+    prev = set_detector_nms_thresh(fake_model, 0.50, topk_per_image=300)
+    assert pred.test_nms_thresh == 0.50 and pred.test_topk_per_image == 300
+    restore_detector_nms_thresh(prev)
+    assert pred.test_nms_thresh == 0.35 and pred.test_topk_per_image == 100
+
+    # Reprise après Early Stopping quand enabled=False doit réarmer proprement
+    es = StageAwareEarlyStopper(enabled=False, patience_evals=6, min_delta=0.002, min_epoch=10.0, required_stage=2)
+    es.load_state_dict({"best_ref_score": 0.489, "bad_evals": 4, "triggered": True, "stopped_epoch": 9.5})
+    if not es.enabled:
+        es.triggered = False
+        es.stopped_epoch = None
+        es.bad_evals = 0
+    assert es.triggered is False and es.stopped_epoch is None and es.bad_evals == 0

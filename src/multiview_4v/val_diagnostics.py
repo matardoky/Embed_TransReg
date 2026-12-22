@@ -57,9 +57,13 @@ from src.multiview_4v.vitdet_v3_backbone import build_08f_v3_base_detector
 # ==============================================================================
 # 1. UTILITAIRES PURS (NMS CPU, SHUFFLE CAUSAL, AUROC SPATIAL, PLATT & DENSITÉ)
 # ==============================================================================
-def set_detector_nms_thresh(model: SiameseECCrossSEDetector, nms_thresh: float) -> List[Tuple[Any, float]]:
-    """Met à jour `test_nms_thresh` sur tous les prédicteurs RoI (Standard ou Cascade) et renvoie les anciens."""
-    prev: List[Tuple[Any, float]] = []
+def set_detector_nms_thresh(
+    model: SiameseECCrossSEDetector,
+    nms_thresh: float,
+    topk_per_image: Optional[int] = None,
+) -> List[Tuple[Any, float, Optional[int]]]:
+    """Met à jour `test_nms_thresh` (et optionnellement `test_topk_per_image`) sur tous les prédicteurs RoI."""
+    prev: List[Tuple[Any, float, Optional[int]]] = []
     roi_heads = getattr(model.base_detector, "roi_heads", None)
     if roi_heads is None:
         return prev
@@ -67,14 +71,21 @@ def set_detector_nms_thresh(model: SiameseECCrossSEDetector, nms_thresh: float) 
     preds = list(bp) if isinstance(bp, (list, tuple, torch.nn.ModuleList)) else ([bp] if bp is not None else [])
     for p in preds:
         if hasattr(p, "test_nms_thresh"):
-            prev.append((p, float(p.test_nms_thresh)))
+            old_nms = float(p.test_nms_thresh)
+            old_topk = int(p.test_topk_per_image) if (topk_per_image is not None and hasattr(p, "test_topk_per_image")) else None
+            prev.append((p, old_nms, old_topk))
             p.test_nms_thresh = float(nms_thresh)
+            if topk_per_image is not None and hasattr(p, "test_topk_per_image"):
+                p.test_topk_per_image = int(topk_per_image)
     return prev
 
 
-def restore_detector_nms_thresh(prev: Sequence[Tuple[Any, float]]) -> None:
-    for p, old_v in prev:
+def restore_detector_nms_thresh(prev: Sequence[Tuple[Any, ...]]) -> None:
+    for item in prev:
+        p, old_v = item[0], item[1]
         p.test_nms_thresh = float(old_v)
+        if len(item) >= 3 and item[2] is not None and hasattr(p, "test_topk_per_image"):
+            p.test_topk_per_image = int(item[2])
 
 
 def _nms_xyxy_np(boxes: np.ndarray, scores: np.ndarray, iou_thr: float, max_dets: int = 100) -> np.ndarray:
@@ -845,9 +856,9 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
             locked_alpha_scale = float(k_str)
     model.ec_bridge.eval_alpha_scale = locked_alpha_scale
 
-    # 4. Balayage NMS rapide sur CPU (1 seule passe Val à NMS=0.50 puis balayage 0.25..0.45)
+    # 4. Balayage NMS rapide sur CPU (1 seule passe Val à NMS=0.50, topk=300 anti-troncature, puis balayage 0.25..0.45)
     nms_grid = [float(v) for v in cfg_dict.get("val_nms_grid", (0.25, 0.30, 0.35, 0.40, 0.45))]
-    prev_nms = set_detector_nms_thresh(model, max(0.50, max(nms_grid)))
+    prev_nms = set_detector_nms_thresh(model, max(0.50, max(nms_grid)), topk_per_image=300)
     _, val_preds_raw, _, _ = _eval_with_internal_metrics(
         model, val_pairs, val_loader, amp_enabled, amp_dtype,
         collect_internal=False, log_every_pairs=eval_log_every, desc="Val NMS Pre-Pass",

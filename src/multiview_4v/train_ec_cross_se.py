@@ -916,12 +916,12 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=num_workers, collate_fn=pair_collate_fn)
     test_loader = DataLoader(test_ds, batch_size=1, shuffle=False, num_workers=num_workers, collate_fn=pair_collate_fn)
 
-    # Reprise crash-safe & Early Stopping Stage-Aware (armé uniquement en Phase 2 FT + période de grâce)
-    es_grace = float(cfg_dict.get("early_stopping_ft_grace_epochs", 4.0))
+    # Reprise crash-safe & Early Stopping Stage-Aware (désactivé par défaut pour terminer le cosine 14 ép. comme 08f v3)
+    es_grace = float(cfg_dict.get("early_stopping_ft_grace_epochs", 8.0))
     es_min_ep = float(stage_epochs[0] + es_grace)
     early_stopper = StageAwareEarlyStopper(
-        enabled=bool(cfg_dict.get("early_stopping_enabled", True)),
-        patience_evals=int(cfg_dict.get("early_stopping_patience_evals", 4)),
+        enabled=bool(cfg_dict.get("early_stopping_enabled", False)),
+        patience_evals=int(cfg_dict.get("early_stopping_patience_evals", 6)),
         min_delta=float(cfg_dict.get("early_stopping_min_delta", 0.002)),
         min_epoch=es_min_ep,
         required_stage=2,
@@ -936,7 +936,16 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     if state_file.is_file() and run_mode != "eval_only":
         try:
             rs = json.loads(state_file.read_text(encoding="utf-8"))
-            if rs.get("status") in ("train_completed", "eval_completed") and (out_dir / "model_best.pth").is_file():
+            rs_early = bool(rs.get("early_stopped", False))
+            resume_after_es = bool(cfg_dict.get("resume_after_early_stop", True))
+            if rs_early and (not early_stopper.enabled) and resume_after_es and int(rs.get("epoch", 0)) < total_epochs:
+                train_done = False
+                print(
+                    f"♻️ Reprise demandée après Early Stopping (ep={rs.get('epoch')}/{total_epochs}, "
+                    f"EARLY_STOPPING_ENABLED=False) — poursuite jusqu'à l'époque {total_epochs}.",
+                    flush=True,
+                )
+            elif rs.get("status") in ("train_completed", "eval_completed") and (out_dir / "model_best.pth").is_file():
                 train_done = True
                 best_state = dict(rs.get("best_state") or best_state)
         except Exception:
@@ -960,6 +969,10 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                 best_state = dict(ck.get("best_state") or best_state)
                 val_history = list(ck.get("history", []))
                 early_stopper.load_state_dict(ck.get("early_stopper"))
+                if not early_stopper.enabled:
+                    early_stopper.triggered = False
+                    early_stopper.stopped_epoch = None
+                    early_stopper.bad_evals = 0
                 _restore_rng_state(ck.get("rng_state"))
                 print(f"♻️ Reprise crash-safe depuis {Path(cp).name} : ep={start_epoch}, pair={start_pair_idx}/{len(train_pairs)}, step={global_opt_step}")
                 break
