@@ -891,3 +891,98 @@ def test_gallery_viewer_08h_style_streaming_matching_and_filters(tmp_path: Path)
     assert st_sbs["pred_source_used"] == "single" and st_sbs["n_selected"] == 2
     im_sbs = cv2.imread(st_sbs["saved_files"][0])
     assert im_sbs is not None and im_sbs.shape == (26 + 260, 2 * (2 * 200), 3)
+
+
+def test_epiroi_match_v3_identity_gradients_auroc_and_bypass():
+    from src.multiview_4v.epiroi_match import EpiRoIMatchHead, sample_boxes_d_pnl_and_mask
+    from src.multiview_4v.val_diagnostics import build_architect_verdict, compute_roi_delta_s_auroc
+
+    # 1. Taille ultra-compacte (~65.7k params, << 100k)
+    head = EpiRoIMatchHead(in_dim=512, proj_dim=128, band_in=0.12, band_out=0.25, gamma=0.70)
+    n_params = sum(p.numel() for p in head.parameters())
+    assert n_params == 512 * 128 + (128 + 3) + 1 and n_params < 100_000
+
+    # 2. Identité stricte à step 0 en fp32 et bf16
+    torch.manual_seed(0)
+    h_t = torch.randn(6, 512)
+    h_c = torch.randn(10, 512)
+    d_t = torch.linspace(0.1, 0.9, 6)
+    d_c = torch.linspace(0.1, 0.9, 10)
+    for dt in (torch.float32, torch.bfloat16):
+        dl, aux = head(h_t.to(dt), d_t, h_c.to(dt), d_c)
+        assert dl.dtype == dt and not aux["empty"]
+        assert torch.allclose(dl, torch.zeros_like(dl), atol=0.0, rtol=0.0)
+
+    # 3. Propriété contrastive : fond uniforme -> ΔS_epi == 0 ; lésion in-band appariée -> ΔS_epi > 0.5
+    head.eval()
+    v_bg = torch.randn(1, 512)
+    v_les = torch.randn(1, 512)
+    v_les = v_les - (v_les @ v_bg.t()) / (v_bg.norm() ** 2) * v_bg  # orthogonal
+    # Projeté uniforme : tous vecteurs identiques -> ΔS_epi == 0 exact
+    _, aux_unif = head(v_bg.expand(3, 512), torch.tensor([0.2, 0.5, 0.8]), v_bg.expand(4, 512), torch.tensor([0.2, 0.5, 0.8, 0.9]))
+    assert float(aux_unif["delta_s"].abs().max().item()) < 1e-5
+    # Lésion appariée in-band (d=0.2) face à fond hors-bande (d=0.8) -> ΔS_epi >> 0.5
+    with torch.no_grad():
+        eye_p = torch.zeros(128, 512)
+        eye_p[:, :128] = torch.eye(128)
+        head.proj.weight.copy_(eye_p)
+    l_vec = torch.zeros(1, 512)
+    l_vec[0, 0] = 1.0
+    b_vec = torch.zeros(1, 512)
+    b_vec[0, 1] = 1.0
+    _, aux_les = head(l_vec, torch.tensor([0.20]), torch.cat([l_vec, b_vec, b_vec], dim=0), torch.tensor([0.22, 0.70, 0.85]))
+    assert float(aux_les["delta_s"][0].item()) > 0.80
+
+    # 4. Bypass exact (eval_alpha_scale=0.0 et h_c=None)
+    with torch.no_grad():
+        head.zero_cls.weight.fill_(0.05)
+    head.eval_alpha_scale = 0.0
+    dl_off, aux_off = head(h_t, d_t, h_c, d_c)
+    assert aux_off["empty"] and torch.allclose(dl_off, torch.zeros_like(dl_off))
+    head.eval_alpha_scale = 1.0
+    dl_none, aux_none = head(h_t, d_t, None, None)
+    assert aux_none["empty"] and torch.allclose(dl_none, torch.zeros_like(dl_none))
+
+    # 5. Flux de gradients sain sur zero_cls + proj + BCE auxiliaire équilibrée
+    head.train()
+    head.zero_grad(set_to_none=True)
+    dl_tr, aux_tr = head(h_t.requires_grad_(True), d_t, h_c.requires_grad_(True), d_c)
+    y_fg = torch.tensor([1, 1, 0, 0, 0, 0], dtype=torch.bool)
+    aux_loss = head.balanced_aux_bce_loss(aux_tr["delta_s"], aux_tr["has_in"], y_fg)
+    assert aux_loss is not None
+    (dl_tr.pow(2).mean() + 0.1 * aux_loss).backward()
+    for nm in ("proj.weight", "zero_cls.weight"):
+        g = dict(head.named_parameters())[nm].grad
+        assert g is not None and torch.isfinite(g).all() and g.abs().sum().item() > 0.0
+
+    # 6. Échantillonnage PNL & exclusion pectorale MLO sur kv_eroded_mask
+    ph_mlo = _make_breast_phantom(240, 180, with_pectoral=True, bad_pectoral=False)
+    anat_mlo = compute_anatomical_pnl_maps(ph_mlo, "MLO", skin_erosion_frac=0.03)
+    test_boxes = torch.tensor([[10.0, 20.0, 20.0, 30.0], [90.0, 110.0, 110.0, 130.0]])  # pectoral vs centre sein
+    _, v_q = sample_boxes_d_pnl_and_mask(test_boxes, (240, 180), anat_mlo, use_kv_mask=False)
+    _, v_kv = sample_boxes_d_pnl_and_mask(test_boxes, (240, 180), anat_mlo, use_kv_mask=True)
+    assert bool(v_q[0]) is True and bool(v_kv[0]) is False
+    assert bool(v_q[1]) is True and bool(v_kv[1]) is True
+
+    # 7. AUROC RoI exact & verdict architecte v3
+    roi_auroc = compute_roi_delta_s_auroc([(
+        np.array([[10, 10, 50, 50], [100, 100, 140, 140]], dtype=np.float32),
+        np.array([0.85, 0.05], dtype=np.float32),
+        np.array([True, True]),
+        np.array([[10, 10, 50, 50]], dtype=np.float32),
+        (200, 200), (200, 200),
+    )])
+    assert roi_auroc["auroc"] == 1.0
+    gs = head.gate_summary()
+    assert gs["arch"] == "epiroi_match_v3"
+    verd = build_architect_verdict(
+        {
+            "bridge_on": {"froc_mean": 0.65, "ap50": 0.34, "select_score": 0.5415},
+            "bridge_off": {"froc_mean": 0.63, "ap50": 0.32, "select_score": 0.5215},
+            "shuffled_companion": {"froc_mean": 0.61, "ap50": 0.31, "select_score": 0.5050},
+            "delta_logit_abs_mean": 0.12,
+            "delta_s_spatial_p4": {"auroc": 0.78},
+        },
+        gs,
+    )
+    assert verd["status"] == "READY_FOR_TEST"

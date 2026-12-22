@@ -422,8 +422,43 @@ def _block_index_from_name(name: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
-def build_ec_cross_se_optimizer(model: SiameseECCrossSEDetector, cfg_dict: Dict[str, Any]) -> torch.optim.AdamW:
-    """Construit AdamW avec LR dédiés (`ec_bridge`, `bridge_scalars` ×10, `head`, `backbone` LoRA + LLRD) et `no_decay` complet."""
+def build_siamese_detector(
+    cfg_dict: Dict[str, Any],
+    use_grad_checkpoint_override: Optional[bool] = None,
+):
+    """Construit le détecteur siamois (`epiroi_match_v3` ou `ec_cross_se_v2`) + `d2_cfg`."""
+    eff_cfg = dict(cfg_dict)
+    if use_grad_checkpoint_override is not None:
+        eff_cfg["use_grad_checkpoint"] = bool(use_grad_checkpoint_override)
+
+    base_det, d2_cfg = build_08f_v3_base_detector(eff_cfg)
+    arch = str(eff_cfg.get("model_arch", "ec_cross_se_v2")).lower()
+    if arch == "epiroi_match_v3":
+        from src.multiview_4v.epiroi_match import SiameseEpiRoIMatchDetector
+
+        model = SiameseEpiRoIMatchDetector(
+            base_detector=base_det,
+            comp_top_k=int(eff_cfg.get("epiroi_comp_top_k", 128)),
+            drop_view_prob=float(eff_cfg.get("drop_view_prob", 0.15)),
+        )
+    else:
+        model = SiameseECCrossSEDetector(
+            base_detector=base_det,
+            fpn_channels=256,
+            num_heads=int(eff_cfg.get("num_heads", 4)),
+            head_dim=int(eff_cfg.get("head_dim", 64)),
+            gamma_init=float(eff_cfg.get("gamma_init", 0.70)),
+            alpha_init=float(eff_cfg.get("alpha_init", 1.0)),
+            use_out_of_band_contrast=bool(eff_cfg.get("use_out_of_band_contrast", True)),
+            use_grad_checkpoint=bool(eff_cfg.get("use_grad_checkpoint", True)),
+            max_kv_tokens=int(eff_cfg.get("max_kv_tokens", 2048)),
+            bridge_dropout=float(eff_cfg.get("bridge_dropout", 0.10)),
+        )
+    return model.to(torch.device("cuda" if torch.cuda.is_available() else "cpu")), d2_cfg
+
+
+def build_ec_cross_se_optimizer(model: nn.Module, cfg_dict: Dict[str, Any]) -> torch.optim.AdamW:
+    """Construit AdamW avec LR dédiés (`ec_bridge`/`epiroi_match`, `bridge_scalars` ×10, `head`, `backbone` LoRA + LLRD) et `no_decay` complet."""
     lr_bridge = float(cfg_dict.get("lr_bridge", 3.0e-4))
     lr_bridge_scalars = float(cfg_dict.get("lr_bridge_scalars", lr_bridge * 10.0))
     lr_head = float(cfg_dict.get("lr_head", 1.5e-4))
@@ -437,7 +472,7 @@ def build_ec_cross_se_optimizer(model: SiameseECCrossSEDetector, cfg_dict: Dict[
     for name, p in model.named_parameters():
         if name.startswith("ec_bridge.") and any(tok in name for tok in scalar_tokens):
             lr_g, role = lr_bridge_scalars, "bridge_scalars"
-        elif name.startswith("ec_bridge."):
+        elif name.startswith("ec_bridge.") or "epiroi_match." in name:
             lr_g, role = lr_bridge, "bridge"
         elif "backbone.vit_net.model.blocks." in name:
             bidx = _block_index_from_name(name)
@@ -888,19 +923,11 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     total_opt_steps = int(round(total_epochs * est_steps_per_ep))
     warmup_steps = max(1, int(round(float(cfg_dict.get("warmup_length", 0.08)) * total_opt_steps)))
 
-    base_det, _ = build_08f_v3_base_detector(cfg_dict)
-    model = SiameseECCrossSEDetector(
-        base_detector=base_det,
-        fpn_channels=256,
-        num_heads=int(cfg_dict.get("num_heads", 4)),
-        head_dim=int(cfg_dict.get("head_dim", 64)),
-        gamma_init=float(cfg_dict.get("gamma_init", 0.70)),
-        alpha_init=float(cfg_dict.get("alpha_init", 1.0)),
-        use_out_of_band_contrast=bool(cfg_dict.get("use_out_of_band_contrast", True)),
-        use_grad_checkpoint=bool(cfg_dict.get("use_grad_checkpoint", True)),
-        max_kv_tokens=int(cfg_dict.get("max_kv_tokens", 2048)),
-        bridge_dropout=float(cfg_dict.get("bridge_dropout", 0.10)),
-    ).to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+    model, d2_cfg = build_siamese_detector(cfg_dict)
+    min_train_d2 = tuple(int(s) for s in d2_cfg.INPUT.MIN_SIZE_TRAIN)
+    max_train_d2 = int(d2_cfg.INPUT.MAX_SIZE_TRAIN)
+    min_test_d2 = int(d2_cfg.INPUT.MIN_SIZE_TEST)
+    max_test_d2 = int(d2_cfg.INPUT.MAX_SIZE_TEST)
 
     optimizer = build_ec_cross_se_optimizer(model, cfg_dict)
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if use_scaler else None
@@ -908,14 +935,14 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
 
     val_ds = IpsilateralPairDataset16Bit(
         val_pairs, search_dirs, is_train=False,
-        min_sizes=(int(cfg_dict.get("min_size_test", 800)),),
-        max_size=int(cfg_dict.get("max_size_test", 1333)),
+        min_sizes=(min_test_d2,),
+        max_size=max_test_d2,
         skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
     )
     test_ds = IpsilateralPairDataset16Bit(
         test_pairs, search_dirs, is_train=False,
-        min_sizes=(int(cfg_dict.get("min_size_test", 800)),),
-        max_size=int(cfg_dict.get("max_size_test", 1333)),
+        min_sizes=(min_test_d2,),
+        max_size=max_test_d2,
         skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
     )
     num_workers = int(cfg_dict.get("num_workers", min(4, os.cpu_count() or 2)))
@@ -1028,8 +1055,8 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                 sampler = EpochResumableSampler(len(train_pairs), seed=seed, epoch=ep, start_index=p_start)
                 tr_ds = IpsilateralPairDataset16Bit(
                     train_pairs, search_dirs, is_train=True,
-                    min_sizes=tuple(int(s) for s in cfg_dict.get("min_size_train", (640, 672, 704, 736, 768, 800))),
-                    max_size=int(cfg_dict.get("max_size_train", 1333)),
+                    min_sizes=min_train_d2,
+                    max_size=max_train_d2,
                     flip_prob=0.5 if cfg_dict.get("use_horizontal_flip", True) else 0.0,
                     photometric_prob=float(cfg_dict.get("photometric_aug_prob", 0.0)),
                     skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),

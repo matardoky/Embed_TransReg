@@ -633,7 +633,24 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
     cfg.MODEL.ANCHOR_GENERATOR.ASPECT_RATIOS = [[0.5, 1.0, 2.0]]
 
     cascade_ious = tuple(float(v) for v in params_cfg.get("cascade_ious", (0.45, 0.58, 0.70)))
-    cfg.MODEL.ROI_HEADS.NAME = "CascadeROIHeads"
+    model_arch = str(params_cfg.get("model_arch", "ec_cross_se_v2")).lower()
+    if model_arch == "epiroi_match_v3":
+        from src.multiview_4v.epiroi_match import register_epiroi_cascade_roi_heads
+
+        register_epiroi_cascade_roi_heads()
+        cfg.MODEL.ROI_HEADS.NAME = "EpiRoICascadeROIHeads"
+        cfg.MODEL.EPIROI = CN()
+        cfg.MODEL.EPIROI.PROJ_DIM = int(params_cfg.get("epiroi_proj_dim", 128))
+        cfg.MODEL.EPIROI.BAND_IN = float(params_cfg.get("epiroi_band_in", 0.12))
+        cfg.MODEL.EPIROI.BAND_OUT = float(params_cfg.get("epiroi_band_out", 0.25))
+        cfg.MODEL.EPIROI.GAMMA = float(params_cfg.get("epiroi_gamma", 0.70))
+        cfg.MODEL.EPIROI.TAU_IN = float(params_cfg.get("epiroi_tau_in", 10.0))
+        cfg.MODEL.EPIROI.TAU_OUT = float(params_cfg.get("epiroi_tau_out", 4.0))
+        cfg.MODEL.EPIROI.AUX_LOSS_WEIGHT = float(params_cfg.get("epiroi_aux_loss_weight", 0.10))
+        reg_type = str(params_cfg.get("bbox_reg_loss_type", "giou"))
+        cfg.MODEL.RPN.BBOX_REG_LOSS_TYPE = reg_type
+    else:
+        cfg.MODEL.ROI_HEADS.NAME = "CascadeROIHeads"
     cfg.MODEL.ROI_HEADS.IN_FEATURES = ["p2", "p3", "p4", "p5"]
     cfg.MODEL.ROI_HEADS.NUM_CLASSES = int(params_cfg.get("num_classes", 1))
     cfg.MODEL.ROI_HEADS.IOU_THRESHOLDS = [cascade_ious[0]]
@@ -658,10 +675,14 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
 
     cfg.INPUT.FORMAT = "RGB"
     cfg.INPUT.RANDOM_FLIP = "none"  # Géré explicitement en synchro avec les cartes PNL/mamelon
-    cfg.INPUT.MIN_SIZE_TRAIN = tuple(int(s) for s in params_cfg.get("min_size_train", (640, 672, 704, 736, 768, 800)))
-    cfg.INPUT.MAX_SIZE_TRAIN = int(params_cfg.get("max_size_train", 1333))
-    cfg.INPUT.MIN_SIZE_TEST = int(params_cfg.get("min_size_test", 800))
-    cfg.INPUT.MAX_SIZE_TEST = int(params_cfg.get("max_size_test", 1333))
+    if "min_size_train" in params_cfg:
+        cfg.INPUT.MIN_SIZE_TRAIN = tuple(int(s) for s in params_cfg["min_size_train"])
+    if "max_size_train" in params_cfg:
+        cfg.INPUT.MAX_SIZE_TRAIN = int(params_cfg["max_size_train"])
+    if "min_size_test" in params_cfg:
+        cfg.INPUT.MIN_SIZE_TEST = int(params_cfg["min_size_test"])
+    if "max_size_test" in params_cfg:
+        cfg.INPUT.MAX_SIZE_TEST = int(params_cfg["max_size_test"])
     cfg.DATALOADER.FILTER_EMPTY_ANNOTATIONS = False
     cfg.SEED = int(params_cfg.get("seed", 42))
     return cfg

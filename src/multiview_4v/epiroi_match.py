@@ -1,0 +1,475 @@
+"""`EpiRoI-Match` (`v3`) — Vérification épipolaire `RoI <-> RoI` 100 % dans `CascadeROIHeads`.
+
+Principes de conception :
+- **Backbone (`DINOv2 + SPM v3`), `FPN` et `RPN` 100 % intacts** (zéro modification pré-RPN).
+- **Ultra-léger (`~65.7k` paramètres au total, `÷27` vs `EC-CrossSE v2`)** : une seule projection
+  partagée `512 -> 128` + une tête `ZeroLinear(131 -> 1)` strictement nulle à `step 0`.
+- **Découplage strict `BBox` / `Cls`** : la régression de boîte reste **100 % mono-vue** (protège `AP50`
+  et bénéficie de la `GIoU Loss` native Detectron2), tandis que le contraste épipolaire (`|Δd_PNL| <= 0.12`
+  vs `>= 0.25`) ajuste **uniquement `cls_score`** aux étages `2` et `3` du Cascade R-CNN (`p2..p5` natifs).
+- **Supervision directe & robustesse** : perte auxiliaire BCE équilibrée sur `ΔS_epi(RoI)` et
+  `Drop-View` (`15 %`) en entraînement.
+"""
+
+from __future__ import annotations
+
+import random
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+def sample_boxes_d_pnl_and_mask(
+    boxes_xyxy: torch.Tensor,
+    resized_hw: Tuple[int, int],
+    anat: Dict[str, Any],
+    use_kv_mask: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Échantillonne `d_pnl_map` (et optionnellement `kv_eroded_mask` / `parenchyma_mask`) aux centres des boîtes."""
+    device = boxes_xyxy.device
+    n_boxes = int(boxes_xyxy.shape[0])
+    if n_boxes == 0:
+        return (
+            torch.zeros((0,), dtype=torch.float32, device=device),
+            torch.zeros((0,), dtype=torch.bool, device=device),
+        )
+
+    d_map = np.asarray(anat["d_pnl_map"], dtype=np.float32)
+    mask_key = "kv_eroded_mask" if use_kv_mask else "parenchyma_mask"
+    m_map = np.asarray(anat[mask_key], dtype=np.float32)
+    sh, sw = d_map.shape[:2]
+    nh, nw = max(int(resized_hw[0]), 1), max(int(resized_hw[1]), 1)
+
+    b_np = boxes_xyxy.detach().float().cpu().numpy()
+    cx = 0.5 * (b_np[:, 0] + b_np[:, 2]) * (float(sw) / float(nw))
+    cy = 0.5 * (b_np[:, 1] + b_np[:, 3]) * (float(sh) / float(nh))
+    ix = np.clip(np.rint(cx).astype(np.int64), 0, sw - 1)
+    iy = np.clip(np.rint(cy).astype(np.int64), 0, sh - 1)
+
+    d_vals = torch.from_numpy(d_map[iy, ix].copy()).to(device=device, dtype=torch.float32)
+    valid = torch.from_numpy((m_map[iy, ix] >= 0.5).copy()).to(device=device, dtype=torch.bool)
+    return d_vals, valid
+
+
+class EpiRoIMatchHead(nn.Module):
+    """Module compact `RoI <-> RoI` (~65.7k params) opérant dans l'espace FC-512 de `CascadeROIHeads`."""
+
+    def __init__(
+        self,
+        in_dim: int = 512,
+        proj_dim: int = 128,
+        band_in: float = 0.12,
+        band_out: float = 0.25,
+        gamma: float = 0.70,
+        tau_in: float = 10.0,
+        tau_out: float = 4.0,
+    ):
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.proj_dim = int(proj_dim)
+        self.band_in = float(band_in)
+        self.band_out = float(band_out)
+        self.gamma = float(gamma)
+        self.tau_in = float(tau_in)
+        self.tau_out = float(tau_out)
+        self.eval_alpha_scale: float = 1.0
+
+        self.proj = nn.Linear(self.in_dim, self.proj_dim, bias=False)
+        self.zero_cls = nn.Linear(self.proj_dim + 3, 1, bias=True)
+        nn.init.zeros_(self.zero_cls.weight)
+        nn.init.zeros_(self.zero_cls.bias)
+
+    def forward(
+        self,
+        h_t: torch.Tensor,
+        d_t: torch.Tensor,
+        h_c: Optional[torch.Tensor],
+        d_c: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        scale = 1.0 if self.training else float(self.eval_alpha_scale)
+        n_t = int(h_t.shape[0])
+        if n_t == 0 or h_c is None or int(h_c.shape[0]) == 0 or d_c is None or scale == 0.0:
+            zeros = torch.zeros((n_t,), dtype=h_t.dtype, device=h_t.device)
+            return zeros, {"empty": True}
+
+        # Noyau critique exécuté en fp32 pour une stabilité parfaite en AMP fp16/bf16
+        q = F.normalize(self.proj(h_t.float()), dim=-1, eps=1e-4)  # (N_t, D)
+        k = F.normalize(self.proj(h_c.float()), dim=-1, eps=1e-4)  # (N_c, D)
+        sim = torch.matmul(q, k.transpose(0, 1))                    # (N_t, N_c) in [-1, 1]
+        diff_d = (d_t.float().unsqueeze(1) - d_c.float().unsqueeze(0)).abs()
+
+        m_in = diff_d <= self.band_in
+        has_in = m_in.any(dim=-1)                                   # (N_t,)
+        # Évite tout NaN dans softmax sur les lignes sans voisin in-band
+        logits_in = (self.tau_in * sim).masked_fill(~m_in, -1e4)
+        w_in = torch.softmax(logits_in, dim=-1)
+        w_in = w_in * m_in.float()
+        w_in = w_in / w_in.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        s_in = (w_in * sim).sum(dim=-1)                             # (N_t,)
+        v_in = torch.matmul(w_in, k)                                # (N_t, D)
+
+        m_out = diff_d >= self.band_out
+        has_out = m_out.any(dim=-1)
+        logits_out = (self.tau_out * sim).masked_fill(~m_out, -1e4)
+        w_out = torch.softmax(logits_out, dim=-1)
+        w_out = w_out * m_out.float()
+        w_out = w_out / w_out.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        s_out = (w_out * sim).sum(dim=-1) * has_out.float()
+        v_out = torch.matmul(w_out, k) * has_out.float().unsqueeze(-1)
+
+        has_in_f = has_in.float()
+        delta_s = (s_in - s_out) * has_in_f
+        v_diff = (v_in - self.gamma * v_out) * has_in_f.unsqueeze(-1)
+
+        feat_cat = torch.cat([v_diff, s_in.unsqueeze(-1), s_out.unsqueeze(-1), delta_s.unsqueeze(-1)], dim=-1)
+        # Cast vers le dtype des poids de zero_cls (fp32 sauf si module casté)
+        delta_logit = self.zero_cls(feat_cat.to(self.zero_cls.weight.dtype)).squeeze(-1).float()
+        delta_logit = delta_logit * has_in_f * scale
+
+        return delta_logit.to(h_t.dtype), {
+            "empty": False,
+            "delta_s": delta_s,
+            "s_in": s_in * has_in_f,
+            "s_out": s_out,
+            "has_in": has_in,
+            "delta_logit_abs_mean": float(delta_logit.detach().abs().mean().item()),
+        }
+
+    @staticmethod
+    def balanced_aux_bce_loss(
+        delta_s: torch.Tensor,
+        has_in: torch.Tensor,
+        y_fg: torch.Tensor,
+        scale: float = 4.0,
+    ) -> Optional[torch.Tensor]:
+        """BCE équilibrée pos/neg sur `ΔS_epi(RoI)` (supervision directe douce du contraste épipolaire)."""
+        if not bool(has_in.any().item()):
+            return None
+        logits = float(scale) * delta_s[has_in].float()
+        targets = y_fg[has_in].float()
+        pos_m = targets > 0.5
+        neg_m = ~pos_m
+        if bool(pos_m.any().item()) and bool(neg_m.any().item()):
+            loss_pos = F.binary_cross_entropy_with_logits(logits[pos_m], targets[pos_m])
+            loss_neg = F.binary_cross_entropy_with_logits(logits[neg_m], targets[neg_m])
+            return 0.5 * (loss_pos + loss_neg)
+        return F.binary_cross_entropy_with_logits(logits, targets)
+
+    def gate_summary(self) -> Dict[str, Any]:
+        z_norm = float(self.zero_cls.weight.detach().float().norm().item())
+        p_norm = float(self.proj.weight.detach().float().norm().item())
+        return {
+            "arch": "epiroi_match_v3",
+            "w_norm_p4": round(z_norm, 5),
+            "w_norm_p5": round(p_norm, 5),
+            "w_norm_zero_cls": round(z_norm, 5),
+            "w_norm_proj": round(p_norm, 5),
+            "gamma_p4": round(self.gamma, 4),
+            "gamma_p5": round(self.gamma, 4),
+            "band_in": round(self.band_in, 4),
+            "band_out": round(self.band_out, 4),
+        }
+
+
+def register_epiroi_cascade_roi_heads() -> None:
+    """Enregistre `EpiRoICascadeROIHeads` une seule fois dans le registre Detectron2."""
+    from detectron2.modeling import ROI_HEADS_REGISTRY
+    from detectron2.modeling.roi_heads.cascade_rcnn import CascadeROIHeads
+
+    if "EpiRoICascadeROIHeads" in ROI_HEADS_REGISTRY:
+        return
+
+    @ROI_HEADS_REGISTRY.register()
+    class EpiRoICascadeROIHeads(CascadeROIHeads):
+        """Extension minimale de `CascadeROIHeads` : `BBox` 100 % mono-vue, `Cls` enrichi par `EpiRoI-Match`."""
+
+        def __init__(self, cfg, input_shape):
+            super().__init__(cfg, input_shape)
+            ec_cfg = getattr(cfg.MODEL, "EPIROI", None)
+            fc_dim = int(cfg.MODEL.ROI_BOX_HEAD.FC_DIM)
+            self.epiroi_match = EpiRoIMatchHead(
+                in_dim=fc_dim,
+                proj_dim=int(getattr(ec_cfg, "PROJ_DIM", 128)),
+                band_in=float(getattr(ec_cfg, "BAND_IN", 0.12)),
+                band_out=float(getattr(ec_cfg, "BAND_OUT", 0.25)),
+                gamma=float(getattr(ec_cfg, "GAMMA", 0.70)),
+                tau_in=float(getattr(ec_cfg, "TAU_IN", 10.0)),
+                tau_out=float(getattr(ec_cfg, "TAU_OUT", 4.0)),
+            )
+            self.epiroi_aux_loss_weight = float(getattr(ec_cfg, "AUX_LOSS_WEIGHT", 0.10))
+            self._epiroi_ctx: Optional[Dict[str, Any]] = None
+            self._epiroi_aux_losses: List[torch.Tensor] = []
+            self._last_eval_diag: Optional[Dict[str, Any]] = None
+
+        def _forward_box(self, features, proposals):
+            self._epiroi_aux_losses = []
+            self._last_eval_diag = None
+            out = super()._forward_box(features, proposals)
+            if self.training and isinstance(out, dict) and self._epiroi_aux_losses and self.epiroi_aux_loss_weight > 0.0:
+                out["loss_epiroi_aux"] = self.epiroi_aux_loss_weight * (
+                    sum(self._epiroi_aux_losses) / float(len(self._epiroi_aux_losses))
+                )
+            return out
+
+        def _run_stage(self, features, proposals, stage):
+            from detectron2.structures import Boxes
+
+            box_features = self.box_pooler(features, [x.proposal_boxes for x in proposals])
+            box_features = self.box_head[stage](box_features)
+            scores, proposal_deltas = self.box_predictor[stage](box_features)
+
+            ctx = self._epiroi_ctx
+            if stage >= 1 and ctx is not None and len(proposals) == 1:
+                comp_boxes_t: torch.Tensor = ctx["comp_boxes"]
+                comp_d_pnl: torch.Tensor = ctx["comp_d_pnl"]
+                comp_feats_dict: Dict[str, torch.Tensor] = ctx["comp_features"]
+                comp_no_grad: bool = bool(ctx.get("comp_no_grad", False))
+
+                if comp_boxes_t.shape[0] > 0 and box_features.shape[0] > 0:
+                    comp_feat_list = [comp_feats_dict[f] for f in self.box_in_features]
+                    if comp_no_grad:
+                        with torch.no_grad():
+                            h_c = self.box_pooler(comp_feat_list, [Boxes(comp_boxes_t)])
+                            h_c = self.box_head[stage](h_c)
+                    else:
+                        h_c = self.box_pooler(comp_feat_list, [Boxes(comp_boxes_t)])
+                        h_c = self.box_head[stage](h_c)
+
+                    t_boxes = proposals[0].proposal_boxes.tensor
+                    d_t, _ = sample_boxes_d_pnl_and_mask(
+                        t_boxes, ctx["target_resized_hw"], ctx["target_anatomy"], use_kv_mask=False
+                    )
+                    delta_logit, aux = self.epiroi_match(box_features, d_t, h_c, comp_d_pnl)
+                    if not aux.get("empty", True):
+                        scores = scores.clone()
+                        scores[:, 0] = scores[:, 0] + delta_logit
+                        if self.training and hasattr(proposals[0], "gt_classes"):
+                            y_fg = proposals[0].gt_classes < self.num_classes
+                            aux_l = self.epiroi_match.balanced_aux_bce_loss(
+                                aux["delta_s"], aux["has_in"], y_fg
+                            )
+                            if aux_l is not None:
+                                self._epiroi_aux_losses.append(aux_l)
+                        elif (not self.training) and bool(ctx.get("collect_diag", False)) and stage == (self.num_cascade_stages - 1):
+                            self._last_eval_diag = {
+                                "roi_boxes_rs": t_boxes.detach().float().cpu(),
+                                "delta_s": aux["delta_s"].detach().float().cpu(),
+                                "has_in": aux["has_in"].detach().cpu(),
+                                "delta_logit_abs_mean": float(aux["delta_logit_abs_mean"]),
+                                "resized_hw": tuple(int(v) for v in ctx["target_resized_hw"]),
+                            }
+
+            return scores, proposal_deltas
+
+
+class SiameseEpiRoIMatchDetector(nn.Module):
+    """Wrapper siamois `EpiRoI-Match v3` : Backbone/FPN/RPN `08f v3` intacts -> `EpiRoICascadeROIHeads`."""
+
+    def __init__(
+        self,
+        base_detector: nn.Module,
+        comp_top_k: int = 128,
+        drop_view_prob: float = 0.15,
+    ):
+        super().__init__()
+        self.base_detector = base_detector
+        self.comp_top_k = max(1, int(comp_top_k))
+        self.drop_view_prob = float(drop_view_prob)
+        self.current_stage_idx = 1
+
+    @property
+    def ec_bridge(self) -> EpiRoIMatchHead:
+        """Alias uniforme avec `SiameseECCrossSEDetector.ec_bridge` pour loggers/diagnostics."""
+        return self.base_detector.roi_heads.epiroi_match
+
+    @property
+    def device(self) -> torch.device:
+        return next(self.ec_bridge.parameters()).device
+
+    def configure_training_stage(self, stage_idx: int) -> Dict[str, int]:
+        """Protocole LP-FT en 2 phases (miroir exact de `08f v3` et `EC-CrossSE v2`)."""
+        assert stage_idx in (1, 2), f"stage_idx invalide : {stage_idx} (attendu 1=LP ou 2=FT)"
+        self.current_stage_idx = stage_idx
+
+        bb = self.base_detector.backbone
+        for mod in (bb.spm, bb.lat2, bb.lat3, bb.lat4, bb.lat5_pre, bb.lat5_down, bb.ref2, bb.ref3, bb.ref4, bb.ref5, bb.vit_net.level_norms):
+            if mod is not None:
+                for p in mod.parameters():
+                    p.requires_grad = True
+        for gn in ("td_gate2", "td_gate3", "td_gate4"):
+            if hasattr(bb, gn):
+                getattr(bb, gn).requires_grad = True
+        for mod in (self.base_detector.proposal_generator, self.base_detector.roi_heads):
+            for p in mod.parameters():
+                p.requires_grad = True
+        bb.set_progressive_freeze_stage(None if stage_idx == 1 else 5)
+
+        n_train = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        n_total = sum(p.numel() for p in self.parameters())
+        return {"trainable": int(n_train), "total": int(n_total)}
+
+    def _run_backbone_single(self, view: Dict[str, Any], no_grad: bool = False):
+        inp = {"image": view["image"].to(self.device), "height": view["height"], "width": view["width"]}
+        if no_grad:
+            with torch.no_grad():
+                images = self.base_detector.preprocess_image([inp])
+                feats = self.base_detector.backbone(images.tensor)
+        else:
+            images = self.base_detector.preprocess_image([inp])
+            feats = self.base_detector.backbone(images.tensor)
+        return images, feats
+
+    def _split_dict_tensor(self, feat_cat: Dict[str, torch.Tensor]) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+        return (
+            {k: v[0:1] for k, v in feat_cat.items()},
+            {k: v[1:2] for k, v in feat_cat.items()},
+        )
+
+    def _extract_comp_ctx(
+        self,
+        comp_proposals,
+        comp_features: Dict[str, torch.Tensor],
+        comp_view: Dict[str, Any],
+        target_view: Dict[str, Any],
+        comp_no_grad: bool,
+        collect_diag: bool = False,
+    ) -> Dict[str, Any]:
+        inst = comp_proposals[0]
+        boxes = inst.proposal_boxes.tensor.detach()
+        if boxes.shape[0] > 0:
+            _, valid_kv = sample_boxes_d_pnl_and_mask(
+                boxes, comp_view["resized_hw"], comp_view["anatomy"], use_kv_mask=True
+            )
+            if bool(valid_kv.any().item()):
+                boxes = boxes[valid_kv]
+                scores_obj = inst.objectness_logits.detach()[valid_kv] if hasattr(inst, "objectness_logits") else None
+            else:
+                boxes = boxes[:0]
+                scores_obj = None
+            if boxes.shape[0] > self.comp_top_k:
+                if scores_obj is not None:
+                    top_idx = torch.topk(scores_obj, k=self.comp_top_k).indices
+                    boxes = boxes[top_idx]
+                else:
+                    boxes = boxes[: self.comp_top_k]
+        d_c, _ = sample_boxes_d_pnl_and_mask(
+            boxes, comp_view["resized_hw"], comp_view["anatomy"], use_kv_mask=False
+        )
+        return {
+            "comp_boxes": boxes,
+            "comp_d_pnl": d_c,
+            "comp_features": comp_features,
+            "comp_no_grad": bool(comp_no_grad),
+            "target_anatomy": target_view["anatomy"],
+            "target_resized_hw": target_view["resized_hw"],
+            "collect_diag": bool(collect_diag),
+        }
+
+    def _run_roi_heads_with_ctx(self, images, features, proposals, gt_dev, ctx: Optional[Dict[str, Any]]):
+        rh = self.base_detector.roi_heads
+        rh._epiroi_ctx = ctx
+        try:
+            if self.training:
+                _, det_losses = rh(images, features, proposals, gt_dev)
+                return det_losses, None
+            res_rs, _ = rh(images, features, proposals, None)
+            return res_rs[0], rh._last_eval_diag
+        finally:
+            rh._epiroi_ctx = None
+
+    def _infer_view_with_ctx(self, images, features, proposals, orig_h: int, orig_w: int, ctx: Optional[Dict[str, Any]]):
+        from detectron2.modeling.postprocessing import detector_postprocess
+
+        inst_rs, diag = self._run_roi_heads_with_ctx(images, features, proposals, None, ctx)
+        return detector_postprocess(inst_rs, orig_h, orig_w), diag
+
+    def forward_pair(
+        self,
+        view_a: Dict[str, Any],
+        view_b: Optional[Dict[str, Any]] = None,
+        return_attention: bool = False,
+    ):
+        """Passe siamoise complète (`CC <-> MLO`) avec RPN intact et `EpiRoI-Match` dans `CascadeROIHeads`."""
+        sup_a = bool(view_a.get("supervise", True))
+        sup_b = bool(view_b is not None and view_b.get("supervise", False))
+
+        if self.training:
+            drop_comp = (view_b is not None) and (self.drop_view_prob > 0.0) and (random.random() < self.drop_view_prob)
+
+            if view_b is None:
+                img_a, feat_a = self._run_backbone_single(view_a, no_grad=False)
+                gt_a = [view_a["instances"].to(self.device)]
+                prop_a, rpn_la = self.base_detector.proposal_generator(img_a, feat_a, gt_a)
+                det_la, _ = self._run_roi_heads_with_ctx(img_a, feat_a, prop_a, gt_a, None)
+                return {**rpn_la, **det_la}, 1
+
+            if sup_a and sup_b:
+                if view_a["image"].shape[-2:] == view_b["image"].shape[-2:]:
+                    inps = [
+                        {"image": view_a["image"].to(self.device), "height": view_a["height"], "width": view_a["width"]},
+                        {"image": view_b["image"].to(self.device), "height": view_b["height"], "width": view_b["width"]},
+                    ]
+                    images_ab = self.base_detector.preprocess_image(inps)
+                    feats_ab = self.base_detector.backbone(images_ab.tensor)
+                    feat_a, feat_b = self._split_dict_tensor(feats_ab)
+                    img_a = type(images_ab)(images_ab.tensor[0:1], [images_ab.image_sizes[0]])
+                    img_b = type(images_ab)(images_ab.tensor[1:2], [images_ab.image_sizes[1]])
+                else:
+                    img_a, feat_a = self._run_backbone_single(view_a, no_grad=False)
+                    img_b, feat_b = self._run_backbone_single(view_b, no_grad=False)
+
+                gt_a = [view_a["instances"].to(self.device)]
+                gt_b = [view_b["instances"].to(self.device)]
+                prop_a, rpn_la = self.base_detector.proposal_generator(img_a, feat_a, gt_a)
+                prop_b, rpn_lb = self.base_detector.proposal_generator(img_b, feat_b, gt_b)
+
+                ctx_a = None if drop_comp else self._extract_comp_ctx(prop_b, feat_b, view_b, view_a, comp_no_grad=False)
+                ctx_b = None if drop_comp else self._extract_comp_ctx(prop_a, feat_a, view_a, view_b, comp_no_grad=False)
+                det_la, _ = self._run_roi_heads_with_ctx(img_a, feat_a, prop_a, gt_a, ctx_a)
+                det_lb, _ = self._run_roi_heads_with_ctx(img_b, feat_b, prop_b, gt_b, ctx_b)
+
+                la = {**rpn_la, **det_la}
+                lb = {**rpn_lb, **det_lb}
+                losses = {k: la.get(k, 0.0) + lb.get(k, 0.0) for k in set(la) | set(lb)}
+                return losses, 2
+
+            tgt, cmp_v = (view_a, view_b) if sup_a else (view_b, view_a)
+            img_t, feat_t = self._run_backbone_single(tgt, no_grad=False)
+            gt_t = [tgt["instances"].to(self.device)]
+            prop_t, rpn_lt = self.base_detector.proposal_generator(img_t, feat_t, gt_t)
+            if drop_comp:
+                ctx_t = None
+            else:
+                img_c, feat_c = self._run_backbone_single(cmp_v, no_grad=True)
+                with torch.no_grad():
+                    prop_c, _ = self.base_detector.proposal_generator(img_c, feat_c, None)
+                ctx_t = self._extract_comp_ctx(prop_c, feat_c, cmp_v, tgt, comp_no_grad=True)
+            det_lt, _ = self._run_roi_heads_with_ctx(img_t, feat_t, prop_t, gt_t, ctx_t)
+            return {**rpn_lt, **det_lt}, 1
+
+        # Mode inférence (Val / Test / Visualisation)
+        outputs: List[Dict[str, Any]] = []
+        img_a, feat_a = self._run_backbone_single(view_a, no_grad=True)
+        prop_a, _ = self.base_detector.proposal_generator(img_a, feat_a, None)
+        if view_b is None:
+            if sup_a:
+                inst_a, _ = self._infer_view_with_ctx(img_a, feat_a, prop_a, view_a["height"], view_a["width"], None)
+                outputs.append({"image_id": int(view_a["image_id"]), "instances": inst_a, "attention": None})
+            return outputs
+
+        img_b, feat_b = self._run_backbone_single(view_b, no_grad=True)
+        prop_b, _ = self.base_detector.proposal_generator(img_b, feat_b, None)
+        if sup_a:
+            ctx_a = self._extract_comp_ctx(prop_b, feat_b, view_b, view_a, comp_no_grad=True, collect_diag=return_attention)
+            inst_a, diag_a = self._infer_view_with_ctx(img_a, feat_a, prop_a, view_a["height"], view_a["width"], ctx_a)
+            att_a = {"epiroi": diag_a, "delta_logit_abs_mean": diag_a["delta_logit_abs_mean"]} if diag_a is not None else None
+            outputs.append({"image_id": int(view_a["image_id"]), "instances": inst_a, "attention": att_a})
+        if sup_b:
+            ctx_b = self._extract_comp_ctx(prop_a, feat_a, view_a, view_b, comp_no_grad=True, collect_diag=return_attention)
+            inst_b, diag_b = self._infer_view_with_ctx(img_b, feat_b, prop_b, view_b["height"], view_b["width"], ctx_b)
+            att_b = {"epiroi": diag_b, "delta_logit_abs_mean": diag_b["delta_logit_abs_mean"]} if diag_b is not None else None
+            outputs.append({"image_id": int(view_b["image_id"]), "instances": inst_b, "attention": att_b})
+        return outputs

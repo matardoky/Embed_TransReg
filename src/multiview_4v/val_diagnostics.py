@@ -268,6 +268,50 @@ def compute_spatial_delta_s_auroc(
     }
 
 
+def compute_roi_delta_s_auroc(
+    roi_samples: Sequence[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Tuple[int, int], Tuple[int, int]]],
+    iou_pos: float = 0.20,
+    iou_neg: float = 0.10,
+) -> Dict[str, Any]:
+    """AUROC spatial de `ΔS_epi(RoI)` pour `EpiRoI-Match v3` (RoIs `IoU >= 0.20` vs `< 0.10`)."""
+    pos_list: List[np.ndarray] = []
+    neg_list: List[np.ndarray] = []
+    for boxes_rs, ds_arr, has_in_arr, gt_boxes, (nh, nw), (oh, ow) in roi_samples:
+        if len(gt_boxes) == 0 or len(boxes_rs) == 0:
+            continue
+        b_rs = np.asarray(boxes_rs, dtype=np.float32).reshape(-1, 4).copy()
+        ds_v = np.asarray(ds_arr, dtype=np.float32).reshape(-1)
+        hin = np.asarray(has_in_arr, dtype=bool).reshape(-1)
+        if not np.any(hin):
+            continue
+        b_rs[:, [0, 2]] *= float(ow) / max(float(nw), 1.0)
+        b_rs[:, [1, 3]] *= float(oh) / max(float(nh), 1.0)
+        g_b = np.asarray(gt_boxes, dtype=np.float32).reshape(-1, 4)
+        max_iou = _box_iou_matrix(b_rs, g_b).max(axis=1)
+        pos_m = hin & (max_iou >= float(iou_pos))
+        neg_m = hin & (max_iou < float(iou_neg))
+        if np.any(pos_m):
+            pos_list.append(ds_v[pos_m])
+        if np.any(neg_m):
+            neg_list.append(ds_v[neg_m])
+
+    if not pos_list or not neg_list:
+        return {"auroc": None, "mean_gt": None, "mean_bg": None, "delta_mean": None, "n_gt_rois": 0, "n_bg_rois": 0}
+    pos_all = np.concatenate(pos_list)
+    neg_all = np.concatenate(neg_list)
+    auroc = _rank_auroc_np(pos_all, neg_all)
+    m_gt = float(pos_all.mean())
+    m_bg = float(neg_all.mean())
+    return {
+        "auroc": None if math.isnan(auroc) else round(auroc, 4),
+        "mean_gt": round(m_gt, 4),
+        "mean_bg": round(m_bg, 4),
+        "delta_mean": round(m_gt - m_bg, 4),
+        "n_gt_rois": int(pos_all.size),
+        "n_bg_rois": int(neg_all.size),
+    }
+
+
 def _find_tau_for_fppi(preds: List[Dict[str, Any]], tgts: List[Dict[str, Any]], target_fppi: float, iou_froc: float = 0.20) -> Tuple[float, float]:
     """Trouve le seuil exact sur un sous-ensemble atteignant `target_fppi` + la sensibilité réalisée."""
     n_imgs = max(len(tgts), 1)
@@ -595,8 +639,10 @@ def build_architect_verdict(causal: Dict[str, Any], gates: Dict[str, Any]) -> Di
     shuf = causal["shuffled_companion"]
     res_p4 = causal.get("residual_ratio_p4_mean") or 0.0
     auroc_ds = (causal.get("delta_s_spatial_p4") or {}).get("auroc")
-    wn4 = float(gates.get("w_norm_p4", 0.0))
-    wn5 = float(gates.get("w_norm_p5", 0.0))
+    is_epiroi = str(gates.get("arch", "")) == "epiroi_match_v3"
+    wn4 = float(gates.get("w_norm_zero_cls", gates.get("w_norm_p4", 0.0))) if is_epiroi else float(gates.get("w_norm_p4", 0.0))
+    wn5 = float(gates.get("w_norm_proj", gates.get("w_norm_p5", 0.0))) if is_epiroi else float(gates.get("w_norm_p5", 0.0))
+    d_logit_abs = float(causal.get("delta_logit_abs_mean") or 0.0)
 
     d_froc_off = float(on["froc_mean"]) - float(off["froc_mean"])
     d_ap50_off = float(on["ap50"]) - float(off["ap50"])
@@ -606,14 +652,19 @@ def build_architect_verdict(causal: Dict[str, Any], gates: Dict[str, Any]) -> Di
     notes: List[str] = []
     status = "READY_FOR_TEST"
 
-    if max(wn4, wn5) < 0.05 or res_p4 < 0.02:
+    if is_epiroi:
+        if wn4 < 0.01 or (d_logit_abs > 0.0 and d_logit_abs < 1e-3):
+            status = "ITERATE_ARCHITECTURE"
+            notes.append(f"⚠️ Tête EpiRoI-Match encore timide (||W_zero_cls||={wn4:.4f}, |Δlogit|={d_logit_abs:.4f}) -> vérifiez lr_bridge ou la perte auxiliaire.")
+    elif max(wn4, wn5) < 0.05 or res_p4 < 0.02:
         status = "ITERATE_ARCHITECTURE"
         notes.append(f"⚠️ Pont encore très timide (w_norm={max(wn4, wn5):.3f}, ||ΔF||/||F_T||={100*res_p4:.1f}%) -> envisagez LR_BRIDGE=6e-4 ou Phase 1 (LP) plus longue.")
-    elif d_sel_shuf <= 0.001:
-        status = "WARN_CHECK_BEFORE_TEST"
-        notes.append(f"⚠️ Bridge ON ({100*on['select_score']:.2f}%) ≈ Shuffled ({100*shuf['select_score']:.2f}%) : vérifiez si la géométrie PNL (Étape 3.5) est exploitée ou resserrez σ_d/σ_r.")
-    else:
-        notes.append(f"✅ Signal causal multi-vues confirmé : ON ({100*on['select_score']:.2f}%) > Shuffled ({100*shuf['select_score']:.2f}%) [+{100*d_sel_shuf:.2f} pt].")
+    if status != "ITERATE_ARCHITECTURE":
+        if d_sel_shuf <= 0.001:
+            status = "WARN_CHECK_BEFORE_TEST"
+            notes.append(f"⚠️ Bridge ON ({100*on['select_score']:.2f}%) ≈ Shuffled ({100*shuf['select_score']:.2f}%) : vérifiez si la géométrie PNL (Étape 3.5) est exploitée ou ajustez band_in/band_out.")
+        else:
+            notes.append(f"✅ Signal causal multi-vues confirmé : ON ({100*on['select_score']:.2f}%) > Shuffled ({100*shuf['select_score']:.2f}%) [+{100*d_sel_shuf:.2f} pt].")
 
     if d_froc_off > 0.005 and d_ap50_off < -0.008:
         if status == "READY_FOR_TEST":
@@ -635,7 +686,11 @@ def build_architect_verdict(causal: Dict[str, Any], gates: Dict[str, Any]) -> Di
 # 2. ORCHESTRATEURS VAL (ÉTAPE 5.5) & TEST VIERGE VERROUILLÉ (ÉTAPE 6)
 # ==============================================================================
 def _build_eval_model_and_loaders(cfg_dict: Dict[str, Any]):
-    from src.multiview_4v.train_ec_cross_se import IpsilateralPairDataset16Bit, pair_collate_fn
+    from src.multiview_4v.train_ec_cross_se import (
+        IpsilateralPairDataset16Bit,
+        build_siamese_detector,
+        pair_collate_fn,
+    )
 
     search_dirs = [Path(d) for d in cfg_dict["image_search_dirs"]]
     val_pairs = collect_ipsilateral_pairs(cfg_dict["val_exams_json"])
@@ -645,21 +700,9 @@ def _build_eval_model_and_loaders(cfg_dict: Dict[str, Any]):
         n_s = max(4, int(smoke_pairs) // 2)
         val_pairs, test_pairs = val_pairs[:n_s], test_pairs[:n_s]
 
-    base_det, _ = build_08f_v3_base_detector(cfg_dict)
-    model = SiameseECCrossSEDetector(
-        base_detector=base_det,
-        fpn_channels=256,
-        num_heads=int(cfg_dict.get("num_heads", 4)),
-        head_dim=int(cfg_dict.get("head_dim", 64)),
-        gamma_init=float(cfg_dict.get("gamma_init", 0.70)),
-        alpha_init=float(cfg_dict.get("alpha_init", 1.0)),
-        use_out_of_band_contrast=bool(cfg_dict.get("use_out_of_band_contrast", True)),
-        use_grad_checkpoint=False,
-        max_kv_tokens=int(cfg_dict.get("max_kv_tokens", 2048)),
-    ).to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
-
-    min_t = (int(cfg_dict.get("min_size_test", 800)),)
-    max_t = int(cfg_dict.get("max_size_test", 1333))
+    model, d2_cfg = build_siamese_detector(cfg_dict, use_grad_checkpoint_override=False)
+    min_t = (int(d2_cfg.INPUT.MIN_SIZE_TEST),)
+    max_t = int(d2_cfg.INPUT.MAX_SIZE_TEST)
     erode = float(cfg_dict.get("skin_erosion_frac", 0.03))
     nw = int(cfg_dict.get("num_workers", min(4, os.cpu_count() or 2)))
 
@@ -693,8 +736,9 @@ def _eval_with_internal_metrics(
     tgts_all = _collect_supervised_targets_from_pairs(pairs)
     gt_by_id = {int(t["image_id"]): t for t in tgts_all}
 
-    r4_list, r5_list = [], []
+    r4_list, r5_list, dlogit_list = [], [], []
     ds_samples = []
+    roi_samples = []
     t0 = time.perf_counter()
     total_pairs = len(loader)
     step_log = max(1, int(log_every_pairs))
@@ -715,18 +759,28 @@ def _eval_with_internal_metrics(
                     r4_list.append(float(att["delta_ratio_p4"]))
                 if "delta_ratio_p5" in att:
                     r5_list.append(float(att["delta_ratio_p5"]))
+                if "delta_logit_abs_mean" in att:
+                    dlogit_list.append(float(att["delta_logit_abs_mean"]))
                 p4a = att.get("p4")
-                if p4a and not p4a.get("empty", True):
-                    # Retrouve la vue correspondante pour le masque & orig_hw
-                    v_match = batch["view_a"] if int(batch["view_a"]["image_id"]) == iid else batch["view_b"]
-                    tg = gt_by_id.get(iid)
-                    if v_match is not None and tg is not None and len(tg["boxes"]) > 0:
-                        ds_samples.append((
-                            p4a["delta_s_map"].numpy(),
-                            v_match["anatomy"]["parenchyma_mask"],
-                            tg["boxes"],
-                            (int(v_match["height"]), int(v_match["width"])),
-                        ))
+                v_match = batch["view_a"] if int(batch["view_a"]["image_id"]) == iid else batch["view_b"]
+                tg = gt_by_id.get(iid)
+                if p4a and not p4a.get("empty", True) and v_match is not None and tg is not None and len(tg["boxes"]) > 0:
+                    ds_samples.append((
+                        p4a["delta_s_map"].numpy(),
+                        v_match["anatomy"]["parenchyma_mask"],
+                        tg["boxes"],
+                        (int(v_match["height"]), int(v_match["width"])),
+                    ))
+                ep_d = att.get("epiroi")
+                if ep_d is not None and v_match is not None and tg is not None and len(tg["boxes"]) > 0:
+                    roi_samples.append((
+                        ep_d["roi_boxes_rs"].numpy(),
+                        ep_d["delta_s"].numpy(),
+                        ep_d["has_in"].numpy(),
+                        tg["boxes"],
+                        tuple(ep_d["resized_hw"]),
+                        (int(v_match["height"]), int(v_match["width"])),
+                    ))
 
         if idx % step_log == 0 or idx == total_pairs:
             elapsed = time.perf_counter() - t0
@@ -738,10 +792,16 @@ def _eval_with_internal_metrics(
                 print(f"[{desc}] {idx}/{total_pairs} | {sec_per_pair:.2f}s/pair | ETA: {_format_eta(eta_s)}", flush=True)
 
     eval_res = evaluate_predictions_clinical(tgts_all, preds_by_id)
+    delta_s_diag = (
+        compute_roi_delta_s_auroc(roi_samples)
+        if roi_samples
+        else (compute_spatial_delta_s_auroc(ds_samples) if collect_internal else None)
+    )
     internal = {
         "residual_ratio_p4_mean": round(float(np.mean(r4_list)), 4) if r4_list else None,
         "residual_ratio_p5_mean": round(float(np.mean(r5_list)), 4) if r5_list else None,
-        "delta_s_spatial_p4": compute_spatial_delta_s_auroc(ds_samples) if collect_internal else None,
+        "delta_logit_abs_mean": round(float(np.mean(dlogit_list)), 4) if dlogit_list else None,
+        "delta_s_spatial_p4": delta_s_diag,
     }
     return eval_res, preds_by_id, tgts_all, internal
 
@@ -830,6 +890,7 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         "shuffled_companion": ev_shuf["clinical"],
         "residual_ratio_p4_mean": internal_on["residual_ratio_p4_mean"],
         "residual_ratio_p5_mean": internal_on["residual_ratio_p5_mean"],
+        "delta_logit_abs_mean": internal_on["delta_logit_abs_mean"],
         "delta_s_spatial_p4": internal_on["delta_s_spatial_p4"],
         "gates": gates,
     }
@@ -1497,18 +1558,9 @@ def run_tta_val_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
             f"| scales={scales} | hflip={hflip} | pre_nms={pre_nms:.2f}",
             flush=True,
         )
-        base_det, _ = build_08f_v3_base_detector(cfg_dict)
-        model = SiameseECCrossSEDetector(
-            base_detector=base_det,
-            fpn_channels=256,
-            num_heads=int(cfg_dict.get("num_heads", 4)),
-            head_dim=int(cfg_dict.get("head_dim", 64)),
-            gamma_init=float(cfg_dict.get("gamma_init", 0.70)),
-            alpha_init=float(cfg_dict.get("alpha_init", 1.0)),
-            use_out_of_band_contrast=bool(cfg_dict.get("use_out_of_band_contrast", True)),
-            use_grad_checkpoint=False,
-            max_kv_tokens=int(cfg_dict.get("max_kv_tokens", 2048)),
-        ).to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+        from src.multiview_4v.train_ec_cross_se import build_siamese_detector
+
+        model, _ = build_siamese_detector(cfg_dict, use_grad_checkpoint_override=False)
         ck = torch.load(str(out_dir / ckpt_name), map_location="cpu", weights_only=False)
         _load_trainable_state_dict(model, ck["model"])
         model.ec_bridge.eval_alpha_scale = locked_alpha_scale
@@ -1671,18 +1723,9 @@ def run_tta_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
             f"| scales={scales} | hflip={hflip} | pre_nms={pre_nms:.2f} | WBF_IoU={locked_wbf:.2f}",
             flush=True,
         )
-        base_det, _ = build_08f_v3_base_detector(cfg_dict)
-        model = SiameseECCrossSEDetector(
-            base_detector=base_det,
-            fpn_channels=256,
-            num_heads=int(cfg_dict.get("num_heads", 4)),
-            head_dim=int(cfg_dict.get("head_dim", 64)),
-            gamma_init=float(cfg_dict.get("gamma_init", 0.70)),
-            alpha_init=float(cfg_dict.get("alpha_init", 1.0)),
-            use_out_of_band_contrast=bool(cfg_dict.get("use_out_of_band_contrast", True)),
-            use_grad_checkpoint=False,
-            max_kv_tokens=int(cfg_dict.get("max_kv_tokens", 2048)),
-        ).to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+        from src.multiview_4v.train_ec_cross_se import build_siamese_detector
+
+        model, _ = build_siamese_detector(cfg_dict, use_grad_checkpoint_override=False)
         ck = torch.load(str(out_dir / ckpt_name), map_location="cpu", weights_only=False)
         _load_trainable_state_dict(model, ck["model"])
         model.ec_bridge.eval_alpha_scale = locked_alpha_scale
