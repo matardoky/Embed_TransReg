@@ -162,19 +162,20 @@ def test_sym_roi_xattn_identity_gradients_no_monoview_leak_and_null_token():
     head = br.heads[0]
     h_t, h_c = torch.randn(5, 32, requires_grad=True), torch.randn(16, 32)
     d_t, d_c = torch.rand(5), torch.rand(16)
+    r_t, r_c = torch.rand(5), torch.rand(16)
 
     # 1. Identité exacte à step 0 + masse équilibrée du jeton null grâce à null_bias
-    delta, aux = br.forward_stage(0, h_t, d_t, h_c, d_c)
+    delta, aux = br.forward_stage(0, h_t, d_t, r_t, h_c, d_c, r_c)
     assert torch.count_nonzero(delta) == 0
     assert ((aux["match_prob"] > 0.05) & (aux["match_prob"] < 0.95)).all()
 
-    # 2. Flux de gradients complet dès step 2 (qk_proj, v_proj, null_key, null_bias, gamma_d)
+    # 2. Flux de gradients complet dès step 2 (qk_proj, v_proj, null_key, null_bias, gamma_d, gamma_r)
     opt = torch.optim.SGD(br.parameters(), lr=0.5)
     for _ in range(2):
         opt.zero_grad()
-        br.forward_stage(0, h_t, d_t, h_c, d_c)[0].sub(1.0).pow(2).mean().backward()
+        br.forward_stage(0, h_t, d_t, r_t, h_c, d_c, r_c)[0].sub(1.0).pow(2).mean().backward()
         opt.step()
-    for p in (head.qk_proj.weight, head.v_proj.weight, head.null_key, head.null_bias, head.gamma_d):
+    for p in (head.qk_proj.weight, head.v_proj.weight, head.null_key, head.null_bias, head.gamma_d, head.gamma_r):
         assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
 
     # 3. Zéro fuite mono-vue : quand null_bias >> logits (p_match -> 0), la sortie est constante quelle que soit h_t
@@ -183,31 +184,36 @@ def test_sym_roi_xattn_identity_gradients_no_monoview_leak_and_null_token():
         head.zero_cls.weight.normal_(0.0, 0.5)
         head.zero_cls.bias.fill_(0.2)
         head.null_bias.fill_(50.0)
-        d1, _ = head(torch.randn(4, 32), torch.rand(4), h_c, d_c)
-        d2, _ = head(torch.randn(4, 32) * 10.0, torch.rand(4), h_c, d_c)
+        d1, _ = head(torch.randn(4, 32), torch.rand(4), torch.rand(4), h_c, d_c, r_c)
+        d2, _ = head(torch.randn(4, 32) * 10.0, torch.rand(4), torch.rand(4), h_c, d_c, r_c)
     assert torch.allclose(d1, d2, atol=1e-5)
 
     # 4. Bypass eval_alpha_scale = 0.0 & compagnon vide & gate_summary
     br.eval()
     br.eval_alpha_scale = 0.0
-    assert torch.count_nonzero(br.forward_stage(0, h_t, d_t, h_c, d_c)[0]) == 0
+    assert torch.count_nonzero(br.forward_stage(0, h_t, d_t, r_t, h_c, d_c, r_c)[0]) == 0
     br.eval_alpha_scale = 1.0
-    assert br.forward_stage(0, h_t, d_t, h_c[:0], d_c[:0])[1]["empty"]
+    assert br.forward_stage(0, h_t, d_t, r_t, h_c[:0], d_c[:0], r_c[:0])[1]["empty"]
     gs = br.gate_summary()
-    assert gs["arch"] == ARCH_NAME and "lambda_s2" in gs and "null_bias_s2" in gs
+    assert gs["arch"] == ARCH_NAME and "lambda_d_s2" in gs and "lambda_r_s2" in gs and "null_bias_s2" in gs
 
-    # 5. no_decay couvre gamma_d, null_key et null_bias (pas les projections linéaires)
+    # 5. no_decay couvre gamma_d, gamma_r, null_key et null_bias (pas les projections linéaires)
     assert _is_no_decay_param("base_detector.roi_heads.roi_xattn.heads.0.gamma_d") is True
+    assert _is_no_decay_param("base_detector.roi_heads.roi_xattn.heads.0.gamma_r") is True
     assert _is_no_decay_param("base_detector.roi_heads.roi_xattn.heads.0.null_key") is True
     assert _is_no_decay_param("base_detector.roi_heads.roi_xattn.heads.0.null_bias") is True
     assert _is_no_decay_param("base_detector.roi_heads.roi_xattn.heads.0.qk_proj.weight") is False
 
 
 def test_sym_roi_xattn_distance_bias_and_correspondence_hits():
-    head = RoIXAttnHead(in_dim=32, proj_dim=16, num_heads=4, lambda_init=50.0)
+    # Préfère la même profondeur d_PNL à r_nipple égal
+    head = RoIXAttnHead(in_dim=32, proj_dim=16, num_heads=4, lambda_d_init=50.0, lambda_r_init=50.0)
     h_c = torch.randn(1, 32).repeat(2, 1)
-    _, aux = head(torch.randn(3, 32), torch.full((3,), 0.8), h_c, torch.tensor([0.1, 0.8]))
-    assert aux["top_comp_idx"].tolist() == [1, 1, 1]
+    _, aux_d = head(torch.randn(3, 32), torch.full((3,), 0.8), torch.full((3,), 0.5), h_c, torch.tensor([0.1, 0.8]), torch.tensor([0.5, 0.5]))
+    assert aux_d["top_comp_idx"].tolist() == [1, 1, 1]
+    # Préfère le même rayon r_nipple à d_PNL égal
+    _, aux_r = head(torch.randn(3, 32), torch.full((3,), 0.5), torch.full((3,), 0.2), h_c, torch.tensor([0.5, 0.5]), torch.tensor([0.9, 0.2]))
+    assert aux_r["top_comp_idx"].tolist() == [1, 1, 1]
 
     rois = np.array([[0, 0, 10, 10], [50, 50, 60, 60]], dtype=np.float32)
     comp = np.array([[0, 0, 10, 10], [20, 20, 30, 30]], dtype=np.float32)

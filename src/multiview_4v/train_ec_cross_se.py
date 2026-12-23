@@ -1142,7 +1142,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                                 default=0.0,
                             )
                             g = model.ec_bridge.gate_summary()
-                            gate_str = f"w_s2/s3: {g['w_norm_s2']:.3f}/{g['w_norm_s3']:.3f} | λ: {g['lambda_s2']:.1f}/{g['lambda_s3']:.1f}"
+                            gate_str = f"w_s2/s3: {g['w_norm_s2']:.3f}/{g['w_norm_s3']:.3f} | λd: {g['lambda_d_s2']:.1f}/{g['lambda_d_s3']:.1f} | λr: {g['lambda_r_s2']:.1f}/{g['lambda_r_s3']:.1f}"
                             print(
                                 f"[ep {ep_now:.2f}/{total_epochs} | step {global_opt_step}/{total_opt_steps} | pair {pairs_seen}/{len(train_pairs)}] "
                                 f"eta_ep: {_format_eta(eta_ep)} | st={cur_stage} | loss: {step_loss:.3f} (med20: {med_loss:.3f}) | "
@@ -1170,7 +1170,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             rec = {"epoch": ep_tag, "stage": cur_stage, "global_opt_step": global_opt_step, **cl, "gates": gates}
                             val_history.append(rec)
                             _atomic_write_json(rep_dir / "ec_cross_se_val_history.json", val_history)
-                            val_gate_str = f"w_s2/s3={gates['w_norm_s2']:.3f}/{gates['w_norm_s3']:.3f} | λ={gates['lambda_s2']:.1f}/{gates['lambda_s3']:.1f}"
+                            val_gate_str = f"w_s2/s3={gates['w_norm_s2']:.3f}/{gates['w_norm_s3']:.3f} | λd={gates['lambda_d_s2']:.1f}/{gates['lambda_d_s3']:.1f} | λr={gates['lambda_r_s2']:.1f}/{gates['lambda_r_s3']:.1f}"
                             print(
                                 f"📊 [Val @ ep {ep_tag:.2f} | Phase {cur_stage}/2] FROC={100*cl['froc_mean']:.2f}% "
                                 f"| AP50={100*cl['ap50']:.2f}% | Select={100*cl['select_score']:.2f}% "
