@@ -648,7 +648,7 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
 
     cascade_ious = tuple(float(v) for v in params_cfg.get("cascade_ious", (0.45, 0.58, 0.70)))
     model_arch = str(params_cfg.get("model_arch", "ec_cross_se_v2")).lower()
-    if model_arch in ("mono", "epiroi_match_v3", "roi_xattn_v4"):
+    if model_arch in ("epiroi_match_v3", "roi_xattn_v4"):
         from src.multiview_4v.epiroi_match import register_epiroi_cascade_roi_heads
 
         register_epiroi_cascade_roi_heads()

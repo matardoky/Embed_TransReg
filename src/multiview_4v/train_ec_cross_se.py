@@ -433,14 +433,13 @@ def build_siamese_detector(
 
     base_det, d2_cfg = build_08f_v3_base_detector(eff_cfg)
     arch = str(eff_cfg.get("model_arch", "ec_cross_se_v2")).lower()
-    if arch in ("mono", "epiroi_match_v3", "roi_xattn_v4"):
+    if arch in ("epiroi_match_v3", "roi_xattn_v4"):
         from src.multiview_4v.epiroi_match import SiameseEpiRoIMatchDetector
 
         model = SiameseEpiRoIMatchDetector(
             base_detector=base_det,
             comp_top_k=int(eff_cfg.get("epiroi_comp_top_k", 64)),
             drop_view_prob=float(eff_cfg.get("drop_view_prob", 0.15)),
-            mono_only=arch == "mono",
         )
     else:
         model = SiameseECCrossSEDetector(

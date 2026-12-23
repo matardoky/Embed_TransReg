@@ -351,11 +351,8 @@ class SiameseEpiRoIMatchDetector(nn.Module):
         base_detector: nn.Module,
         comp_top_k: int = 64,
         drop_view_prob: float = 0.15,
-        mono_only: bool = False,
     ):
         super().__init__()
-        # Référence mono-vue : même pipeline, mais aucune information de la vue compagne.
-        self.mono_only = bool(mono_only)
         self.base_detector = base_detector
         self.comp_top_k = max(1, int(comp_top_k))
         self.drop_view_prob = float(drop_view_prob)
@@ -476,9 +473,7 @@ class SiameseEpiRoIMatchDetector(nn.Module):
         sup_b = bool(view_b is not None and view_b.get("supervise", False))
 
         if self.training:
-            drop_comp = self.mono_only or (
-                (view_b is not None) and (self.drop_view_prob > 0.0) and (random.random() < self.drop_view_prob)
-            )
+            drop_comp = (view_b is not None) and (self.drop_view_prob > 0.0) and (random.random() < self.drop_view_prob)
 
             if view_b is None:
                 img_a, feat_a = self._run_backbone_single(view_a, no_grad=False)
@@ -550,16 +545,12 @@ class SiameseEpiRoIMatchDetector(nn.Module):
         img_b, feat_b = self._run_backbone_single(view_b, no_grad=True)
         prop_b, _ = self.base_detector.proposal_generator(img_b, feat_b, None)
         if sup_a:
-            ctx_a = None if self.mono_only else self._extract_comp_ctx(
-                prop_b, feat_b, view_b, view_a, collect_diag=return_attention
-            )
+            ctx_a = self._extract_comp_ctx(prop_b, feat_b, view_b, view_a, collect_diag=return_attention)
             inst_a, diag_a = self._infer_view_with_ctx(img_a, feat_a, prop_a, view_a["height"], view_a["width"], ctx_a)
             att_a = {"epiroi": diag_a, "delta_logit_abs_mean": diag_a["delta_logit_abs_mean"]} if diag_a is not None else None
             outputs.append({"image_id": int(view_a["image_id"]), "instances": inst_a, "attention": att_a})
         if sup_b:
-            ctx_b = None if self.mono_only else self._extract_comp_ctx(
-                prop_a, feat_a, view_a, view_b, collect_diag=return_attention
-            )
+            ctx_b = self._extract_comp_ctx(prop_a, feat_a, view_a, view_b, collect_diag=return_attention)
             inst_b, diag_b = self._infer_view_with_ctx(img_b, feat_b, prop_b, view_b["height"], view_b["width"], ctx_b)
             att_b = {"epiroi": diag_b, "delta_logit_abs_mean": diag_b["delta_logit_abs_mean"]} if diag_b is not None else None
             outputs.append({"image_id": int(view_b["image_id"]), "instances": inst_b, "attention": att_b})
