@@ -1134,3 +1134,54 @@ def test_training_entry_point_never_evaluates_test_split():
 
     src = inspect.getsource(run_ec_cross_se_training)
     assert "model, test_pairs, test_loader" not in src
+
+
+def test_roi_xattn_v4_identity_gradients_bypass_and_null_token():
+    from src.multiview_4v.roi_xattn import RoIXAttnCascadeBridge
+
+    torch.manual_seed(0)
+    br = RoIXAttnCascadeBridge(num_active_stages=2, in_dim=32, proj_dim=16, num_heads=4)
+    br.train()
+    head = br.heads[0]
+    h_t, h_c = torch.randn(5, 32, requires_grad=True), torch.randn(7, 32)
+    d_t, d_c = torch.rand(5), torch.rand(7)
+
+    delta, aux = br.forward_stage(0, h_t, d_t, h_c, d_c)
+    assert torch.count_nonzero(delta) == 0  # identité mono-vue à step 0
+    assert head.pairwise_ranking_loss(aux["delta_s"], aux["has_in"], torch.ones(5, dtype=torch.bool)) is None
+    assert ((aux["match_prob"] > 0) & (aux["match_prob"] < 1)).all()  # le jeton « aucune » garde une masse
+
+    opt = torch.optim.SGD(br.parameters(), lr=0.5)
+    for _ in range(2):
+        opt.zero_grad()
+        br.forward_stage(0, h_t, d_t, h_c, d_c)[0].sub(1.0).pow(2).mean().backward()
+        opt.step()
+    for p in (head.q_proj.weight, head.k_proj.weight, head.v_proj.weight, head.null_key, head.gamma_d):
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
+
+    br.eval()
+    br.eval_alpha_scale = 0.0
+    assert torch.count_nonzero(br.forward_stage(0, h_t, d_t, h_c, d_c)[0]) == 0
+    br.eval_alpha_scale = 1.0
+    assert br.forward_stage(0, h_t, d_t, h_c[:0], d_c[:0])[1]["empty"]
+    assert br.gate_summary()["arch"] == "roi_xattn_v4"
+
+
+def test_roi_xattn_v4_distance_bias_prefers_same_depth():
+    from src.multiview_4v.roi_xattn import RoIXAttnHead
+
+    head = RoIXAttnHead(in_dim=32, proj_dim=16, num_heads=4, lambda_init=50.0)
+    h_c = torch.randn(1, 32).repeat(2, 1)  # apparence identique : seule la profondeur départage
+    _, aux = head(torch.randn(3, 32), torch.full((3,), 0.8), h_c, torch.tensor([0.1, 0.8]))
+    assert aux["top_comp_idx"].tolist() == [1, 1, 1]
+
+
+def test_roi_xattn_v4_correspondence_hits():
+    from src.multiview_4v.roi_xattn import correspondence_hits
+
+    rois = np.array([[0, 0, 10, 10], [50, 50, 60, 60]], dtype=np.float32)
+    comp = np.array([[0, 0, 10, 10], [20, 20, 30, 30]], dtype=np.float32)
+    gt_t, gt_c = rois[:1], comp[1:]
+    assert correspondence_hits(rois, np.array([1, 0]), comp, gt_t, gt_c) == (1, 0.5, 1)
+    assert correspondence_hits(rois, np.array([0, 0]), comp, gt_t, gt_c) == (0, 0.5, 1)
+    assert correspondence_hits(rois, np.array([0, 0]), comp[:1], gt_t, gt_c) == (0, 0.0, 0)

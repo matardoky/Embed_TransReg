@@ -433,7 +433,7 @@ def build_siamese_detector(
 
     base_det, d2_cfg = build_08f_v3_base_detector(eff_cfg)
     arch = str(eff_cfg.get("model_arch", "ec_cross_se_v2")).lower()
-    if arch == "epiroi_match_v3":
+    if arch in ("epiroi_match_v3", "roi_xattn_v4"):
         from src.multiview_4v.epiroi_match import SiameseEpiRoIMatchDetector
 
         model = SiameseEpiRoIMatchDetector(
@@ -1176,7 +1176,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                                 default=0.0,
                             )
                             g = model.ec_bridge.gate_summary()
-                            if g.get("arch") == "epiroi_match_v3":
+                            if g.get("arch") in ("epiroi_match_v3", "roi_xattn_v4"):
                                 gate_str = f"w_s2/s3: {g['w_norm_s2']:.3f}/{g['w_norm_s3']:.3f}"
                             else:
                                 gate_str = f"γ4/γ5: {g['gamma_p4']:+.3f}/{g['gamma_p5']:+.3f} | w4: {g['w_norm_p4']:.3f}"
@@ -1207,7 +1207,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             rec = {"epoch": ep_tag, "stage": cur_stage, "global_opt_step": global_opt_step, **cl, "gates": gates}
                             val_history.append(rec)
                             _atomic_write_json(rep_dir / "ec_cross_se_val_history.json", val_history)
-                            if gates.get("arch") == "epiroi_match_v3":
+                            if gates.get("arch") in ("epiroi_match_v3", "roi_xattn_v4"):
                                 val_gate_str = f"w_s2/s3={gates['w_norm_s2']:.3f}/{gates['w_norm_s3']:.3f}"
                             else:
                                 val_gate_str = f"γ4={gates['gamma_p4']:.3f} | w4={gates['w_norm_p4']:.3f}"

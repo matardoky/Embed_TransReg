@@ -252,15 +252,26 @@ def register_epiroi_cascade_roi_heads() -> None:
             super().__init__(cfg, input_shape)
             ec_cfg = getattr(cfg.MODEL, "EPIROI", None)
             fc_dim = int(cfg.MODEL.ROI_BOX_HEAD.FC_DIM)
-            self.epiroi_match = EpiRoIMatchCascadeBridge(
-                num_active_stages=max(1, self.num_cascade_stages - 1),
-                in_dim=fc_dim,
-                proj_dim=int(getattr(ec_cfg, "PROJ_DIM", 128)),
-                band_in=float(getattr(ec_cfg, "BAND_IN", 0.12)),
-                band_out=float(getattr(ec_cfg, "BAND_OUT", 0.25)),
-                tau_in=float(getattr(ec_cfg, "TAU_IN", 10.0)),
-                tau_out=float(getattr(ec_cfg, "TAU_OUT", 4.0)),
-            )
+            if str(getattr(ec_cfg, "MATCH_TYPE", "contrast")) == "xattn":
+                from src.multiview_4v.roi_xattn import RoIXAttnCascadeBridge
+
+                self.epiroi_match = RoIXAttnCascadeBridge(
+                    num_active_stages=max(1, self.num_cascade_stages - 1),
+                    in_dim=fc_dim,
+                    proj_dim=int(getattr(ec_cfg, "PROJ_DIM", 128)),
+                    num_heads=int(getattr(ec_cfg, "NUM_HEADS", 4)),
+                    lambda_init=float(getattr(ec_cfg, "LAMBDA_INIT", 8.0)),
+                )
+            else:
+                self.epiroi_match = EpiRoIMatchCascadeBridge(
+                    num_active_stages=max(1, self.num_cascade_stages - 1),
+                    in_dim=fc_dim,
+                    proj_dim=int(getattr(ec_cfg, "PROJ_DIM", 128)),
+                    band_in=float(getattr(ec_cfg, "BAND_IN", 0.12)),
+                    band_out=float(getattr(ec_cfg, "BAND_OUT", 0.25)),
+                    tau_in=float(getattr(ec_cfg, "TAU_IN", 10.0)),
+                    tau_out=float(getattr(ec_cfg, "TAU_OUT", 4.0)),
+                )
             self.epiroi_aux_loss_weight = float(getattr(ec_cfg, "AUX_LOSS_WEIGHT", 0.10))
             self._epiroi_ctx: Optional[Dict[str, Any]] = None
             self._epiroi_aux_losses: List[torch.Tensor] = []
@@ -322,6 +333,12 @@ def register_epiroi_cascade_roi_heads() -> None:
                                 "delta_logit_abs_mean": float(aux["delta_logit_abs_mean"]),
                                 "resized_hw": tuple(int(v) for v in ctx["target_resized_hw"]),
                             }
+                            if "top_comp_idx" in aux:
+                                self._last_eval_diag.update(
+                                    top_comp_idx=aux["top_comp_idx"].cpu(),
+                                    match_prob=aux["match_prob"].float().cpu(),
+                                    comp_boxes_rs=comp_boxes_t.detach().float().cpu(),
+                                )
 
             return scores, proposal_deltas
 

@@ -639,7 +639,7 @@ def build_architect_verdict(causal: Dict[str, Any], gates: Dict[str, Any]) -> Di
     shuf = causal["shuffled_companion"]
     res_p4 = causal.get("residual_ratio_p4_mean") or 0.0
     auroc_ds = (causal.get("delta_s_spatial_p4") or {}).get("auroc")
-    is_epiroi = str(gates.get("arch", "")) == "epiroi_match_v3"
+    is_epiroi = str(gates.get("arch", "")) in ("epiroi_match_v3", "roi_xattn_v4")
     wn4 = float(gates.get("w_norm_zero_cls", gates.get("w_norm_p4", 0.0))) if is_epiroi else float(gates.get("w_norm_p4", 0.0))
     wn5 = float(gates.get("w_norm_proj", gates.get("w_norm_p5", 0.0))) if is_epiroi else float(gates.get("w_norm_p5", 0.0))
     d_logit_abs = float(causal.get("delta_logit_abs_mean") or 0.0)

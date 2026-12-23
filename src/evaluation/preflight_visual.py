@@ -257,7 +257,7 @@ def plot_training_curves_300dpi(
     if hist:
         eps = [r["epoch"] for r in hist]
         g0 = hist[-1].get("gates") or {}
-        is_epiroi = g0.get("arch") == "epiroi_match_v3"
+        is_epiroi = g0.get("arch") in ("epiroi_match_v3", "roi_xattn_v4")
         fig, axes = plt.subplots(1, 3, figsize=(16, 4.5), dpi=150)
 
         axes[0].plot(eps, [100 * r["froc_mean"] for r in hist], "o-", label="FROC Mean")

@@ -640,12 +640,15 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
 
     cascade_ious = tuple(float(v) for v in params_cfg.get("cascade_ious", (0.45, 0.58, 0.70)))
     model_arch = str(params_cfg.get("model_arch", "ec_cross_se_v2")).lower()
-    if model_arch == "epiroi_match_v3":
+    if model_arch in ("epiroi_match_v3", "roi_xattn_v4"):
         from src.multiview_4v.epiroi_match import register_epiroi_cascade_roi_heads
 
         register_epiroi_cascade_roi_heads()
         cfg.MODEL.ROI_HEADS.NAME = "EpiRoICascadeROIHeads"
         cfg.MODEL.EPIROI = CN()
+        cfg.MODEL.EPIROI.MATCH_TYPE = "xattn" if model_arch == "roi_xattn_v4" else "contrast"
+        cfg.MODEL.EPIROI.NUM_HEADS = int(params_cfg.get("xattn_num_heads", 4))
+        cfg.MODEL.EPIROI.LAMBDA_INIT = float(params_cfg.get("xattn_lambda_init", 8.0))
         cfg.MODEL.EPIROI.PROJ_DIM = int(params_cfg.get("epiroi_proj_dim", 128))
         cfg.MODEL.EPIROI.BAND_IN = float(params_cfg.get("epiroi_band_in", 0.12))
         cfg.MODEL.EPIROI.BAND_OUT = float(params_cfg.get("epiroi_band_out", 0.25))
