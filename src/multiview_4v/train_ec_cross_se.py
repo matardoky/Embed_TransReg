@@ -826,11 +826,21 @@ def _extract_trainable_state_dict(model: SiameseECCrossSEDetector) -> Dict[str, 
 
 
 def _load_trainable_state_dict(model: SiameseECCrossSEDetector, sd: Dict[str, torch.Tensor]) -> None:
+    """Chargement strict : refuse un checkpoint dont les poids ne correspondent pas au modèle."""
     params_map = dict(model.named_parameters())
+    expected = set(_extract_trainable_state_dict(model))
+    missing = sorted(expected - set(sd))
+    unexpected = sorted(set(sd) - set(params_map))
+    bad_shape = sorted(n for n, t in sd.items() if n in params_map and params_map[n].shape != t.shape)
+    if missing or unexpected or bad_shape:
+        raise RuntimeError(
+            "Checkpoint incompatible avec le modèle (architecture ou version de code différente) : "
+            f"{len(missing)} manquants {missing[:5]}, {len(unexpected)} inconnus {unexpected[:5]}, "
+            f"{len(bad_shape)} de forme différente {bad_shape[:5]}"
+        )
     with torch.no_grad():
         for name, ten in sd.items():
-            if name in params_map:
-                params_map[name].copy_(ten.to(device=params_map[name].device, dtype=params_map[name].dtype))
+            params_map[name].copy_(ten.to(device=params_map[name].device, dtype=params_map[name].dtype))
 
 
 # ==============================================================================
@@ -1255,7 +1265,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     except Exception:
         pass
 
-    # Évaluation finale CLAIM : Val (verrouillage seuils) -> Test Vierge (1 seule passe)
+    # Modes `auto` / `eval_only` : évaluation Val uniquement (verrouillage des seuils)
     if run_mode == "train_only":
         return {"status": "train_completed", "best_state": best_state}
 
@@ -1273,36 +1283,9 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     _save_preds_json(val_preds, rep_dir / "ec_cross_se_val_predictions.json", {"split": "val", "ckpt": eval_ckpt.name})
     _atomic_write_json(rep_dir / "ec_cross_se_val_operating_thresholds.json", val_res["operating_thresholds"])
 
-    test_res, test_preds = evaluate_model_on_pairs(
-        model, test_pairs, test_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
-        locked_val_thresholds=val_res["operating_thresholds"],
-        log_every_pairs=eval_log_every_pairs, desc="Eval Test Vierge",
-    )
-    _save_preds_json(test_preds, rep_dir / "ec_cross_se_test_predictions.json", {"split": "test", "ckpt": eval_ckpt.name})
-
-    summary = {
-        "schema": "ec_cross_se_test_summary_v1",
-        "exp_tag": cfg_dict.get("exp_tag", out_dir.name),
-        "dataset_variant": cfg_dict.get("dataset_variant", "1class_focal"),
-        "stage_epochs": list(stage_epochs),
-        "use_out_of_band_contrast": bool(cfg_dict.get("use_out_of_band_contrast", True)),
-        "eval_ckpt": eval_ckpt.name,
-        "gates": model.ec_bridge.gate_summary(),
-        "val_clinical": val_res["clinical"],
-        "test_clinical": test_res["clinical"],
-        "locked_test_eval": test_res["locked_test_eval"],
-        "audits": test_res["audits"],
-    }
-    _atomic_write_json(rep_dir / "ec_cross_se_test_summary.json", summary)
-    for k, rows in test_res["audits"].items():
-        if rows:
-            _atomic_write_csv(pd.DataFrame(rows), rep_dir / f"ec_cross_se_test_{k}_audit.csv")
-    if test_res["locked_test_eval"]:
-        _atomic_write_csv(pd.DataFrame(test_res["locked_test_eval"]), rep_dir / "ec_cross_se_test_locked_eval.csv")
-
-    _write_run_state(out_dir, "eval_completed", total_epochs, 0, total_epochs, global_opt_step, 3, eval_ckpt.name, best_state)
-    print("\n✅ TEST VIERGE EC-CrossSE :", json.dumps(test_res["clinical"], indent=2))
-    return summary
+    # Le Test Vierge n'est jamais évalué ici : uniquement via `eval_test_locked` / `eval_tta_test`.
+    print("🔒 Évaluation Val terminée — Test Vierge non évalué.")
+    return {"status": "val_evaluated", "best_state": best_state, "val_clinical": val_res["clinical"]}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:

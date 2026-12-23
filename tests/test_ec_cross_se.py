@@ -7,6 +7,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 import torch
 import torch.nn as nn
 
@@ -1110,3 +1111,26 @@ def test_epiroi_match_v3_no_out_of_band_candidate_is_neutral():
     assert torch.count_nonzero(aux["delta_s"]) == 0
     assert not aux["has_in"].any()
     assert head.pairwise_ranking_loss(aux["delta_s"], aux["has_in"], torch.tensor([True, False, False])) is None
+
+
+def test_checkpoint_loading_is_strict():
+    from src.multiview_4v.train_ec_cross_se import _extract_trainable_state_dict, _load_trainable_state_dict
+
+    model = nn.ModuleDict({"a": nn.Linear(4, 2), "b": nn.Linear(2, 1)})
+    good = {k: v.clone() for k, v in _extract_trainable_state_dict(model).items()}
+    _load_trainable_state_dict(model, good)
+
+    renamed = dict(good)
+    renamed["a.old_weight"] = renamed.pop("a.weight")
+    wrong_shape = dict(good, **{"a.weight": torch.zeros(3, 4)})
+    for bad in (renamed, wrong_shape, {k: v for k, v in good.items() if k != "b.bias"}):
+        with pytest.raises(RuntimeError, match="incompatible"):
+            _load_trainable_state_dict(model, bad)
+
+
+def test_training_entry_point_never_evaluates_test_split():
+    import inspect
+    from src.multiview_4v.train_ec_cross_se import run_ec_cross_se_training
+
+    src = inspect.getsource(run_ec_cross_se_training)
+    assert "model, test_pairs, test_loader" not in src
