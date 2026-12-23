@@ -1094,3 +1094,19 @@ def test_epiroi_detectron2_contracts_forward_box_and_companion_rpn():
     assert n_sup == 1 and "loss_cls" in losses and "loss_rpn_cls" in losses
     assert det.base_detector.proposal_generator.seen_modes == [(True, True), (False, False)]
     assert det.base_detector.proposal_generator.training is True
+
+
+def test_epiroi_match_v3_no_out_of_band_candidate_is_neutral():
+    from src.multiview_4v.epiroi_match import EpiRoIMatchHead
+
+    torch.manual_seed(0)
+    head = EpiRoIMatchHead()
+    with torch.no_grad():
+        head.zero_cls.weight.fill_(0.05)
+        head.zero_cls.bias.fill_(0.3)
+    # Tous les candidats compagnons sont dans la bande : aucun contraste possible.
+    delta_logit, aux = head(torch.randn(3, 512), torch.full((3,), 0.5), torch.randn(8, 512), torch.full((8,), 0.5))
+    assert torch.count_nonzero(delta_logit) == 0
+    assert torch.count_nonzero(aux["delta_s"]) == 0
+    assert not aux["has_in"].any()
+    assert head.pairwise_ranking_loss(aux["delta_s"], aux["has_in"], torch.tensor([True, False, False])) is None

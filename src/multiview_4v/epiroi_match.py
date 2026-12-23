@@ -123,22 +123,25 @@ class EpiRoIMatchHead(nn.Module):
         s_out = (w_out * sim).sum(dim=-1) * has_out.float()
         v_out = torch.matmul(w_out, k) * has_out.float().unsqueeze(-1)
 
-        has_in_f = has_in.float()
-        delta_s = (s_in - s_out) * has_in_f
+        # Contraste défini seulement si la RoI a des candidats in-band ET hors-bande
+        # (sinon s_out = 0 et ΔS = S_in fabriquerait un contraste inexistant).
+        valid = has_in & has_out
+        valid_f = valid.float()
+        delta_s = (s_in - s_out) * valid_f
         # Hadamard cible <-> contraste compagnon pur (zéro gamma, annulation exacte sur tissu dense uniforme)
-        q_match = (q * (v_in - v_out)) * has_in_f.unsqueeze(-1)
+        q_match = (q * (v_in - v_out)) * valid_f.unsqueeze(-1)
 
         feat_cat = torch.cat([q_match, s_in.unsqueeze(-1), s_out.unsqueeze(-1), delta_s.unsqueeze(-1)], dim=-1)
         # Cast vers le dtype des poids de zero_cls (fp32 sauf si module casté)
         delta_logit = self.zero_cls(feat_cat.to(self.zero_cls.weight.dtype)).squeeze(-1).float()
-        delta_logit = delta_logit * has_in_f * scale
+        delta_logit = delta_logit * valid_f * scale
 
         return delta_logit.to(h_t.dtype), {
             "empty": False,
             "delta_s": delta_s,
-            "s_in": s_in * has_in_f,
+            "s_in": s_in * has_in.float(),
             "s_out": s_out,
-            "has_in": has_in,
+            "has_in": valid,  # RoI avec contraste défini (perte de ranking, AUROC)
             "delta_logit_abs_mean": float(delta_logit.detach().abs().mean().item()),
         }
 
