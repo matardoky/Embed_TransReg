@@ -1,19 +1,19 @@
-"""Diagnostic Causal EC-CrossSE, Calibration Val-only & Évaluation Finale Verrouillée Test Vierge (CLAIM).
+"""Diagnostic Causal `SymRoI-XAttn`, Calibration Val-only & Évaluation Finale Verrouillée Test Vierge (CLAIM).
 
 Protocole strict en 2 phases post-entraînement :
 1. `run_val_causal_and_calibration(cfg_dict)` (Val uniquement — Test Vierge 100 % scellé) :
    - compare `model_best.pth` vs `model_final.pth` sur Val ;
    - exécute le test causal 3 conditions (`Bridge ON` vs `Bridge OFF` vs `Shuffled Companion`) ;
-   - mesure `||ΔF|| / ||F_T||` (p4/p5) et l'AUROC spatial de `ΔS_epi` (boîtes GT vs parenchyme sain) ;
+   - mesure `|Δlogit|`, l'AUROC de `Δlogit` (boîtes GT vs fond) et le taux d'appariement `CC <-> MLO` ;
    - émet un verdict d'architecte actionnable avant de consommer le Test Vierge ;
    - balaie `alpha_scale ∈ {0.5, 0.75, 1.0, 1.25}` (garde != 1.0 uniquement si gain Val >= +0.3 pt)
      et `NMS_THRESH_TEST ∈ {0.25, 0.30, 0.35, 0.40, 0.45}` sur CPU ;
    - verrouille seuils globaux `tau_Val`, seuils adaptatifs densité (`A/B` vs `C/D`) et Platt scaling
-     dans `rapports/ec_cross_se_val_locked_config.json`.
+     dans `rapports/sym_roi_xattn_val_locked_config.json`.
 2. `run_locked_test_vierge_eval(cfg_dict)` (1 seule passe officielle Test Vierge) :
-   - recharge `ec_cross_se_val_locked_config.json` ;
+   - recharge `sym_roi_xattn_val_locked_config.json` ;
    - applique exactement checkpoint + `alpha_scale` + `nms_thresh` + seuils verrouillés ;
-   - exporte `ec_cross_se_test_summary.json`, prédictions et tous les CSV d'audit CLAIM.
+   - exporte `sym_roi_xattn_test_summary.json`, prédictions et tous les CSV d'audit CLAIM.
 """
 
 from __future__ import annotations
@@ -640,8 +640,13 @@ def build_architect_verdict(causal: Dict[str, Any], gates: Dict[str, Any]) -> Di
 # ==============================================================================
 # 2. ORCHESTRATEURS VAL (ÉTAPE 5.5) & TEST VIERGE VERROUILLÉ (ÉTAPE 6)
 # ==============================================================================
+def _pick_report_file(rep_dir: Path, primary: str, legacy: str) -> Path:
+    p = rep_dir / primary
+    return p if p.is_file() else (rep_dir / legacy if (rep_dir / legacy).is_file() else p)
+
+
 def _build_eval_model_and_loaders(cfg_dict: Dict[str, Any]):
-    from src.multiview_4v.train_ec_cross_se import (
+    from src.multiview_4v.train_sym_roi_xattn import (
         IpsilateralPairDataset16Bit,
         build_siamese_detector,
         pair_collate_fn,
@@ -679,7 +684,7 @@ def _eval_with_internal_metrics(
     log_every_pairs: int = 50,
     desc: str = "Val Diag SymRoI-XAttn",
 ):
-    from src.multiview_4v.train_ec_cross_se import (
+    from src.multiview_4v.train_sym_roi_xattn import (
         _collect_supervised_targets_from_pairs,
         _format_eta,
         evaluate_predictions_clinical,
@@ -753,11 +758,12 @@ def _eval_with_internal_metrics(
 
 
 def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
-    """Étape 5.5 — Diagnostic causal EC-CrossSE + Calibration hyperparamètres sur `Val` uniquement (zéro fuite Test)."""
-    from src.multiview_4v.train_ec_cross_se import (
+    """Étape 5.5 — Diagnostic causal SymRoI-XAttn + Calibration hyperparamètres sur `Val` uniquement (zéro fuite Test)."""
+    from src.multiview_4v.train_sym_roi_xattn import (
         IpsilateralPairDataset16Bit,
         _atomic_write_json,
         _load_trainable_state_dict,
+        _resolve_amp_dtype,
         _save_preds_json,
         evaluate_predictions_clinical,
         pair_collate_fn,
@@ -767,8 +773,6 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     rep_dir = out_dir / "rapports"
     rep_dir.mkdir(parents=True, exist_ok=True)
     amp_enabled = bool(cfg_dict.get("amp_enabled", True)) and torch.cuda.is_available()
-    from src.multiview_4v.train_ec_cross_se import _resolve_amp_dtype
-
     amp_dtype = _resolve_amp_dtype(str(cfg_dict.get("amp_dtype", "bf16")))
 
     model, val_pairs, _, val_loader, _, search_dirs = _build_eval_model_and_loaders(cfg_dict)
@@ -785,7 +789,7 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     for cname in ckpt_candidates:
         ck = torch.load(str(out_dir / cname), map_location="cpu", weights_only=False)
         _load_trainable_state_dict(model, ck["model"])
-        model.ec_bridge.eval_alpha_scale = 1.0
+        model.bridge.eval_alpha_scale = 1.0
         ev_c, _, tgts_c, int_c = _eval_with_internal_metrics(
             model, val_pairs, val_loader, amp_enabled, amp_dtype,
             collect_internal=True, log_every_pairs=eval_log_every, desc=f"Val Ckpt {cname}",
@@ -799,20 +803,20 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     # Recharge le checkpoint gagnant (réutilise directement son résultat Bridge ON + appariement)
     ck_win = torch.load(str(out_dir / best_ckpt_name), map_location="cpu", weights_only=False)
     _load_trainable_state_dict(model, ck_win["model"])
-    gates = model.ec_bridge.gate_summary()
+    gates = model.bridge.gate_summary()
     print(f"🏆 Checkpoint Val retenu : {best_ckpt_name} (Select={100*best_ckpt_sel:.2f}%)")
 
     # 2. Diagnostic causal 3 conditions sur Val : Bridge ON (réutilisé), Bridge OFF (0.0), Shuffled (même résolution exacte)
     ev_on, tgts_val, internal_on = ckpt_runs[best_ckpt_name]
     corr_val = internal_on["correspondence_val"]
 
-    model.ec_bridge.eval_alpha_scale = 0.0
+    model.bridge.eval_alpha_scale = 0.0
     ev_off, _, _, _ = _eval_with_internal_metrics(
         model, val_pairs, val_loader, amp_enabled, amp_dtype,
         collect_internal=False, log_every_pairs=eval_log_every, desc="Val Diag OFF",
     )
 
-    model.ec_bridge.eval_alpha_scale = 1.0
+    model.bridge.eval_alpha_scale = 1.0
     shuf_pairs = make_shuffled_companion_pairs(val_pairs, seed=int(cfg_dict.get("seed", 42)))
     shuf_ds = IpsilateralPairDataset16Bit(
         shuf_pairs, search_dirs, is_train=False,
@@ -846,7 +850,7 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     for asc in alpha_grid:
         if abs(asc - 1.0) < 1e-6:
             continue
-        model.ec_bridge.eval_alpha_scale = asc
+        model.bridge.eval_alpha_scale = asc
         ev_a, _, _, _ = _eval_with_internal_metrics(
             model, val_pairs, val_loader, amp_enabled, amp_dtype,
             collect_internal=False, log_every_pairs=eval_log_every, desc=f"Val Alpha={asc}",
@@ -859,7 +863,7 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     for k_str, cl_a in alpha_sweep.items():
         if float(cl_a["select_score"]) >= base_sel + min_gain and float(cl_a["select_score"]) > float(alpha_sweep[str(locked_alpha_scale)]["select_score"]):
             locked_alpha_scale = float(k_str)
-    model.ec_bridge.eval_alpha_scale = locked_alpha_scale
+    model.bridge.eval_alpha_scale = locked_alpha_scale
 
     # 4. Balayage NMS rapide sur CPU (1 seule passe Val à NMS=0.50, topk=300 anti-troncature, puis balayage 0.25..0.45)
     nms_grid = [float(v) for v in cfg_dict.get("val_nms_grid", (0.25, 0.30, 0.35, 0.40, 0.45))]
@@ -894,7 +898,7 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     locked_cfg = {
-        "schema": "ec_cross_se_val_locked_config_v1",
+        "schema": "sym_roi_xattn_val_locked_config_v1",
         "exp_tag": cfg_dict.get("exp_tag", out_dir.name),
         "locked_checkpoint": best_ckpt_name,
         "locked_alpha_scale": locked_alpha_scale,
@@ -907,10 +911,10 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         "architect_verdict": causal_doc["architect_verdict"],
     }
 
-    _atomic_write_json(rep_dir / "ec_cross_se_val_causal_diagnostic.json", causal_doc)
-    _atomic_write_json(rep_dir / "ec_cross_se_val_locked_config.json", locked_cfg)
-    _atomic_write_json(rep_dir / "ec_cross_se_val_operating_thresholds.json", locked_val_eval["operating_thresholds"])
-    _save_preds_json(locked_val_preds, rep_dir / "ec_cross_se_val_predictions.json", {"split": "val", "ckpt": best_ckpt_name, "alpha_scale": locked_alpha_scale, "nms": locked_nms})
+    _atomic_write_json(rep_dir / "sym_roi_xattn_val_causal_diagnostic.json", causal_doc)
+    _atomic_write_json(rep_dir / "sym_roi_xattn_val_locked_config.json", locked_cfg)
+    _atomic_write_json(rep_dir / "sym_roi_xattn_val_operating_thresholds.json", locked_val_eval["operating_thresholds"])
+    _save_preds_json(locked_val_preds, rep_dir / "sym_roi_xattn_val_predictions.json", {"split": "val", "ckpt": best_ckpt_name, "alpha_scale": locked_alpha_scale, "nms": locked_nms})
 
     print("\n=== DIAGNOSTIC CAUSAL VAL (TEST VIERGE SCELLÉ) ===")
     print(f"  • Bridge ON  (réel)     : FROC={100*ev_on['clinical']['froc_mean']:.2f}% | AP50={100*ev_on['clinical']['ap50']:.2f}% | Select={100*ev_on['clinical']['select_score']:.2f}%")
@@ -938,10 +942,12 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
 
 def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     """Étape 6 — Évaluation finale UNIQUE sur Test Vierge avec hyperparamètres verrouillés sur Val."""
-    from src.multiview_4v.train_ec_cross_se import (
+    from src.multiview_4v.train_sym_roi_xattn import (
         _atomic_write_csv,
         _atomic_write_json,
+        _collect_supervised_targets_from_pairs,
         _load_trainable_state_dict,
+        _resolve_amp_dtype,
         _save_preds_json,
         _write_run_state,
         evaluate_model_on_pairs,
@@ -952,14 +958,13 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     rep_dir = out_dir / "rapports"
     rep_dir.mkdir(parents=True, exist_ok=True)
     amp_enabled = bool(cfg_dict.get("amp_enabled", True)) and torch.cuda.is_available()
-    from src.multiview_4v.train_ec_cross_se import _resolve_amp_dtype
-
     amp_dtype = _resolve_amp_dtype(str(cfg_dict.get("amp_dtype", "bf16")))
 
-    locked_p = rep_dir / "ec_cross_se_val_locked_config.json"
+    locked_p = _pick_report_file(rep_dir, "sym_roi_xattn_val_locked_config.json", "ec_cross_se_val_locked_config.json")
     if not locked_p.is_file():
-        print("ℹ️ ec_cross_se_val_locked_config.json absent -> exécution préalable de la calibration Val (Étape 5.5)...")
+        print("ℹ️ sym_roi_xattn_val_locked_config.json absent -> exécution préalable de la calibration Val (Étape 5.5)...")
         run_val_causal_and_calibration(cfg_dict)
+        locked_p = rep_dir / "sym_roi_xattn_val_locked_config.json"
     locked_cfg = json.loads(locked_p.read_text(encoding="utf-8"))
 
     model, _, test_pairs, _, test_loader, _ = _build_eval_model_and_loaders(cfg_dict)
@@ -968,7 +973,7 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     ck_eval = torch.load(str(eval_ckpt), map_location="cpu", weights_only=False)
     _load_trainable_state_dict(model, ck_eval["model"])
 
-    model.ec_bridge.eval_alpha_scale = float(locked_cfg.get("locked_alpha_scale", 1.0))
+    model.bridge.eval_alpha_scale = float(locked_cfg.get("locked_alpha_scale", 1.0))
     locked_nms = float(locked_cfg.get("locked_nms_thresh", cfg_dict.get("nms_thresh_test", 0.35)))
     prev_nms = set_detector_nms_thresh(model, locked_nms)
     eval_log_every = max(1, int(cfg_dict.get("eval_log_every_pairs", 50)))
@@ -978,8 +983,6 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         log_every_pairs=eval_log_every, desc="Test Vierge Locked",
     )
     restore_detector_nms_thresh(prev_nms)
-
-    from src.multiview_4v.train_ec_cross_se import _collect_supervised_targets_from_pairs
 
     tgts_test = _collect_supervised_targets_from_pairs(test_pairs)
     den_cal = locked_cfg.get("density_calibration") or {}
@@ -994,22 +997,21 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         preds_platt = apply_platt_by_density(test_preds, tgts_test, den_cal["platt"])
         platt_test_clinical = evaluate_predictions_clinical(tgts_test, preds_platt)["clinical"]
 
-    _save_preds_json(test_preds, rep_dir / "ec_cross_se_test_predictions.json", {
+    _save_preds_json(test_preds, rep_dir / "sym_roi_xattn_test_predictions.json", {
         "split": "test", "ckpt": eval_ckpt.name,
         "alpha_scale": float(locked_cfg.get("locked_alpha_scale", 1.0)), "nms": locked_nms,
     })
 
     summary = {
-        "schema": "ec_cross_se_test_summary_v2",
+        "schema": "sym_roi_xattn_test_summary_v1",
         "exp_tag": cfg_dict.get("exp_tag", out_dir.name),
         "dataset_variant": cfg_dict.get("dataset_variant", "1class_focal"),
         "stage_epochs": cfg_dict.get("stage_epochs", [2.0, 12.0]),
-        "use_out_of_band_contrast": bool(cfg_dict.get("use_out_of_band_contrast", True)),
         "eval_ckpt": eval_ckpt.name,
         "locked_alpha_scale": float(locked_cfg.get("locked_alpha_scale", 1.0)),
         "locked_nms_thresh": locked_nms,
         "locked_dense_logit_shift": round(locked_delta_cd, 4),
-        "gates": model.ec_bridge.gate_summary(),
+        "gates": model.bridge.gate_summary(),
         "val_clinical": locked_cfg.get("val_clinical_locked"),
         "test_clinical": test_res["clinical"],
         "test_clinical_dense_shift": dense_shift_test_clinical,
@@ -1018,14 +1020,14 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         "density_adaptive_test_eval": density_adaptive_rows,
         "audits": test_res["audits"],
     }
-    _atomic_write_json(rep_dir / "ec_cross_se_test_summary.json", summary)
+    _atomic_write_json(rep_dir / "sym_roi_xattn_test_summary.json", summary)
     for k, rows in test_res["audits"].items():
         if rows:
-            _atomic_write_csv(pd.DataFrame(rows), rep_dir / f"ec_cross_se_test_{k}_audit.csv")
+            _atomic_write_csv(pd.DataFrame(rows), rep_dir / f"sym_roi_xattn_test_{k}_audit.csv")
     if test_res["locked_test_eval"]:
-        _atomic_write_csv(pd.DataFrame(test_res["locked_test_eval"]), rep_dir / "ec_cross_se_test_locked_eval.csv")
+        _atomic_write_csv(pd.DataFrame(test_res["locked_test_eval"]), rep_dir / "sym_roi_xattn_test_locked_eval.csv")
     if density_adaptive_rows:
-        _atomic_write_csv(pd.DataFrame(density_adaptive_rows), rep_dir / "ec_cross_se_test_density_adaptive_eval.csv")
+        _atomic_write_csv(pd.DataFrame(density_adaptive_rows), rep_dir / "sym_roi_xattn_test_density_adaptive_eval.csv")
 
     rs_path = out_dir / "run_state.json"
     rs_old = json.loads(rs_path.read_text(encoding="utf-8")) if rs_path.is_file() else {}
@@ -1035,7 +1037,7 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         int(rs_old.get("global_opt_step", 0)), 2, eval_ckpt.name, rs_old.get("best_state", {}),
         early_stopped=bool(rs_old.get("early_stopped", False)),
     )
-    print("\n✅ TEST VIERGE EC-CrossSE (VERROUILLÉ VAL) :", json.dumps(test_res["clinical"], indent=2))
+    print("\n✅ TEST VIERGE SymRoI-XAttn (VERROUILLÉ VAL) :", json.dumps(test_res["clinical"], indent=2))
     if dense_shift_test_clinical:
         print(
             f"🎛️ Alignement logit C/D (δ_CD={locked_delta_cd:.2f}) Test Vierge : "
@@ -1048,7 +1050,7 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ==============================================================================
-# 3. TTA + WBF NATIF BI-VUE (ISOLÉ : PRÉFIXE ec_cross_se_tta_*)
+# 3. TTA + WBF NATIF BI-VUE (ISOLÉ : PRÉFIXE sym_roi_xattn_tta_*)
 # ==============================================================================
 def weighted_boxes_fusion_1class(
     boxes_list: Sequence[Any],
@@ -1188,7 +1190,7 @@ def _prepare_raw_view_for_tta(
 ) -> Optional[Dict[str, Any]]:
     """Lit un cliché 16-bit une seule fois et précalcule canaux `dual_16bit` pleine rés. + anatomie/flip."""
     from src.multiview_4v.anatomy_pnl import compute_anatomical_pnl_maps, flip_anatomy_maps_horizontal
-    from src.multiview_4v.train_ec_cross_se import _resolve_image_path
+    from src.multiview_4v.train_sym_roi_xattn import _resolve_image_path
 
     if vmeta is None:
         return None
@@ -1265,7 +1267,7 @@ class _TTAPairDataset16Bit(Dataset):
         return len(self.pairs)
 
     def _build_scaled_tensor(self, prep: Dict[str, Any], min_s: int, max_s: int) -> Tuple[torch.Tensor, Tuple[int, int]]:
-        from src.multiview_4v.train_ec_cross_se import _compute_resize_hw
+        from src.multiview_4v.train_sym_roi_xattn import _compute_resize_hw
 
         nh, nw = _compute_resize_hw(prep["height"], prep["width"], int(min_s), int(max_s))
         ch_r_rs = cv2.resize(prep["ch_r"], (nw, nh), interpolation=cv2.INTER_LINEAR)
@@ -1352,7 +1354,7 @@ def _resolve_tta_ckpt_and_alpha(
     rep_dir: Path,
     fallback_ckpt: str = "model_best.pth",
 ) -> Tuple[str, float]:
-    lcfg_p = rep_dir / "ec_cross_se_val_locked_config.json"
+    lcfg_p = _pick_report_file(rep_dir, "sym_roi_xattn_val_locked_config.json", "ec_cross_se_val_locked_config.json")
     cands: List[str] = []
     alpha_scale = 1.0
     if lcfg_p.is_file():
@@ -1386,9 +1388,9 @@ def _collect_tta_views_for_pairs(
     base_min_size: Optional[int] = None,
     base_max_size: Optional[int] = None,
     log_every_pairs: int = 25,
-    desc: str = "TTA EC-CrossSE",
+    desc: str = "TTA SymRoI-XAttn",
 ) -> Dict[str, List[Dict[str, Any]]]:
-    from src.multiview_4v.train_ec_cross_se import _format_eta, pair_collate_fn
+    from src.multiview_4v.train_sym_roi_xattn import _format_eta, pair_collate_fn
 
     model.eval()
     device = model.device
@@ -1455,8 +1457,8 @@ def _collect_tta_views_for_pairs(
 
 
 def run_tta_val_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
-    """Étape 6B (1/2) — Calibration `6× TTA-WBF` bi-vue sur `Val` uniquement (namespace isolé `ec_cross_se_tta_*`)."""
-    from src.multiview_4v.train_ec_cross_se import (
+    """Étape 6B (1/2) — Calibration `6× TTA-WBF` bi-vue sur `Val` uniquement (namespace isolé `sym_roi_xattn_tta_*`)."""
+    from src.multiview_4v.train_sym_roi_xattn import (
         _atomic_write_json,
         _collect_supervised_targets_from_pairs,
         _load_trainable_state_dict,
@@ -1493,7 +1495,7 @@ def run_tta_val_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     tgts_val = _collect_supervised_targets_from_pairs(val_pairs)
     img_ids = [int(t["image_id"]) for t in tgts_val]
 
-    cache_path = rep_dir / "ec_cross_se_tta_val_views_cache.json"
+    cache_path = rep_dir / "sym_roi_xattn_tta_val_views_cache.json"
     views_by_id: Optional[Dict[str, List[Dict[str, Any]]]] = None
     if reuse_cache and cache_path.is_file():
         try:
@@ -1506,16 +1508,16 @@ def run_tta_val_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
 
     if views_by_id is None:
         print(
-            f"🚀 TTA Val natif EC-CrossSE ({n_views}v) : ckpt={ckpt_name} | alpha_scale={locked_alpha_scale} "
+            f"🚀 TTA Val natif SymRoI-XAttn ({n_views}v) : ckpt={ckpt_name} | alpha_scale={locked_alpha_scale} "
             f"| scales={scales} | hflip={hflip} | pre_nms={pre_nms:.2f}",
             flush=True,
         )
-        from src.multiview_4v.train_ec_cross_se import build_siamese_detector
+        from src.multiview_4v.train_sym_roi_xattn import build_siamese_detector
 
         model, d2_cfg = build_siamese_detector(cfg_dict, use_grad_checkpoint_override=False)
         ck = torch.load(str(out_dir / ckpt_name), map_location="cpu", weights_only=False)
         _load_trainable_state_dict(model, ck["model"])
-        model.ec_bridge.eval_alpha_scale = locked_alpha_scale
+        model.bridge.eval_alpha_scale = locked_alpha_scale
 
         views_by_id = _collect_tta_views_for_pairs(
             model, val_pairs, search_dirs, cfg_dict,
@@ -1570,7 +1572,7 @@ def run_tta_val_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     locked_cfg = {
-        "schema": "ec_cross_se_tta_val_locked_config_v1",
+        "schema": "sym_roi_xattn_tta_val_locked_config_v1",
         "exp_tag": cfg_dict.get("exp_tag", out_dir.name),
         "locked_checkpoint": ckpt_name,
         "locked_alpha_scale": locked_alpha_scale,
@@ -1585,11 +1587,11 @@ def run_tta_val_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         "operating_thresholds": locked_val_ev.get("operating_thresholds", {"operating_points": {}}),
         "density_calibration": density_cal,
     }
-    _atomic_write_json(rep_dir / "ec_cross_se_tta_val_locked_config.json", locked_cfg)
-    _atomic_write_json(rep_dir / "ec_cross_se_tta_val_operating_thresholds.json", locked_cfg["operating_thresholds"])
+    _atomic_write_json(rep_dir / "sym_roi_xattn_tta_val_locked_config.json", locked_cfg)
+    _atomic_write_json(rep_dir / "sym_roi_xattn_tta_val_operating_thresholds.json", locked_cfg["operating_thresholds"])
     _save_preds_json(
         locked_preds_by_id,
-        rep_dir / "ec_cross_se_tta_val_predictions.json",
+        rep_dir / "sym_roi_xattn_tta_val_predictions.json",
         {
             "split": "val", "ckpt": ckpt_name, "alpha_scale": locked_alpha_scale,
             "tta_scales": scales, "tta_hflip": hflip, "n_views": n_views, "wbf_iou": locked_wbf,
@@ -1618,7 +1620,7 @@ def run_tta_val_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
 
 def run_tta_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     """Étape 6B (2/2) — Évaluation finale `6× TTA-WBF` sur `Test Vierge` (verrouillée Val, zéro écrasement Single-Pass)."""
-    from src.multiview_4v.train_ec_cross_se import (
+    from src.multiview_4v.train_sym_roi_xattn import (
         _atomic_write_csv,
         _atomic_write_json,
         _collect_supervised_targets_from_pairs,
@@ -1631,7 +1633,7 @@ def run_tta_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     out_dir = Path(cfg_dict["out_dir"])
     rep_dir = out_dir / "rapports"
     rep_dir.mkdir(parents=True, exist_ok=True)
-    lcfg_p = rep_dir / "ec_cross_se_tta_val_locked_config.json"
+    lcfg_p = _pick_report_file(rep_dir, "sym_roi_xattn_tta_val_locked_config.json", "ec_cross_se_tta_val_locked_config.json")
     assert lcfg_p.is_file(), (
         f"❌ Verrou TTA Val manquant : {lcfg_p}\n"
         "   → Exécutez d'abord `--mode eval_tta_val`."
@@ -1660,7 +1662,7 @@ def run_tta_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     tgts_test = _collect_supervised_targets_from_pairs(test_pairs)
     img_ids = [int(t["image_id"]) for t in tgts_test]
 
-    cache_path = rep_dir / "ec_cross_se_tta_test_views_cache.json"
+    cache_path = rep_dir / "sym_roi_xattn_tta_test_views_cache.json"
     views_by_id: Optional[Dict[str, List[Dict[str, Any]]]] = None
     if reuse_cache and cache_path.is_file():
         try:
@@ -1673,16 +1675,16 @@ def run_tta_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
 
     if views_by_id is None:
         print(
-            f"🚀 TTA Test Vierge natif EC-CrossSE ({n_views}v) : ckpt={ckpt_name} | alpha_scale={locked_alpha_scale} "
+            f"🚀 TTA Test Vierge natif SymRoI-XAttn ({n_views}v) : ckpt={ckpt_name} | alpha_scale={locked_alpha_scale} "
             f"| scales={scales} | hflip={hflip} | pre_nms={pre_nms:.2f} | WBF_IoU={locked_wbf:.2f}",
             flush=True,
         )
-        from src.multiview_4v.train_ec_cross_se import build_siamese_detector
+        from src.multiview_4v.train_sym_roi_xattn import build_siamese_detector
 
         model, d2_cfg = build_siamese_detector(cfg_dict, use_grad_checkpoint_override=False)
         ck = torch.load(str(out_dir / ckpt_name), map_location="cpu", weights_only=False)
         _load_trainable_state_dict(model, ck["model"])
-        model.ec_bridge.eval_alpha_scale = locked_alpha_scale
+        model.bridge.eval_alpha_scale = locked_alpha_scale
 
         views_by_id = _collect_tta_views_for_pairs(
             model, test_pairs, search_dirs, cfg_dict,
@@ -1730,14 +1732,14 @@ def run_tta_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
 
     _save_preds_json(
         fused_te,
-        rep_dir / "ec_cross_se_tta_test_predictions.json",
+        rep_dir / "sym_roi_xattn_tta_test_predictions.json",
         {
             "split": "test", "ckpt": ckpt_name, "alpha_scale": locked_alpha_scale,
             "tta_scales": scales, "tta_hflip": hflip, "n_views": n_views, "wbf_iou": locked_wbf,
         },
     )
 
-    sp_sum_p = rep_dir / "ec_cross_se_test_summary.json"
+    sp_sum_p = _pick_report_file(rep_dir, "sym_roi_xattn_test_summary.json", "ec_cross_se_test_summary.json")
     single_cmp = None
     if sp_sum_p.is_file():
         try:
@@ -1754,7 +1756,7 @@ def run_tta_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
             single_cmp = None
 
     summary = {
-        "schema": "ec_cross_se_tta_test_summary_v1",
+        "schema": "sym_roi_xattn_tta_test_summary_v1",
         "exp_tag": cfg_dict.get("exp_tag", out_dir.name),
         "eval_ckpt": ckpt_name,
         "locked_alpha_scale": locked_alpha_scale,
@@ -1775,17 +1777,17 @@ def run_tta_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         "audits": te_ev["audits"],
         "single_pass_comparison": single_cmp,
     }
-    _atomic_write_json(rep_dir / "ec_cross_se_tta_test_summary.json", summary)
+    _atomic_write_json(rep_dir / "sym_roi_xattn_tta_test_summary.json", summary)
     for k, rows in te_ev["audits"].items():
         if rows:
-            _atomic_write_csv(pd.DataFrame(rows), rep_dir / f"ec_cross_se_tta_test_{k}_audit.csv")
+            _atomic_write_csv(pd.DataFrame(rows), rep_dir / f"sym_roi_xattn_tta_test_{k}_audit.csv")
     if te_ev["locked_test_eval"]:
-        _atomic_write_csv(pd.DataFrame(te_ev["locked_test_eval"]), rep_dir / "ec_cross_se_tta_test_locked_eval.csv")
+        _atomic_write_csv(pd.DataFrame(te_ev["locked_test_eval"]), rep_dir / "sym_roi_xattn_tta_test_locked_eval.csv")
     if density_adaptive_rows:
-        _atomic_write_csv(pd.DataFrame(density_adaptive_rows), rep_dir / "ec_cross_se_tta_test_density_adaptive_eval.csv")
+        _atomic_write_csv(pd.DataFrame(density_adaptive_rows), rep_dir / "sym_roi_xattn_tta_test_density_adaptive_eval.csv")
 
     print(
-        f"\n🏆 [EC-CrossSE + {n_views}x TTA-WBF TEST VIERGE] "
+        f"\n🏆 [SymRoI-XAttn + {n_views}x TTA-WBF TEST VIERGE] "
         f"Sel={100*cl_te['select_score']:.2f}% | FROC={100*cl_te['froc_mean']:.2f}% "
         f"(0.5/1/2FP={100*cl_te['sens_0.5fp']:.1f}/{100*cl_te['sens_1.0fp']:.1f}/{100*cl_te['sens_2.0fp']:.1f}%) | "
         f"CanFROC={100*cl_te['cancer_froc_mean']:.2f}% | Can@1FP={100*cl_te['cancer_sens_1.0fp']:.2f}% | "

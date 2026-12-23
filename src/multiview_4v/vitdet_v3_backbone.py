@@ -624,11 +624,11 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
 
     cfg.MODEL.RPN.IN_FEATURES = ["p2", "p3", "p4", "p5", "p6"]
     cfg.MODEL.RPN.CONV_DIMS = [-1, -1]
-    # RPN toujours aligné sur 08f v3 / EC-CrossSE v2 (smooth_l1, poids 1.0)
+    # RPN toujours aligné sur 08f v3 / SymRoI-XAttn (smooth_l1, poids 1.0)
     cfg.MODEL.RPN.BBOX_REG_LOSS_TYPE = "smooth_l1"
     cfg.MODEL.RPN.BBOX_REG_LOSS_WEIGHT = 1.0
 
-    # Parité stricte 08f v3 / EC-CrossSE v2 : smooth_l1 (1.0) par défaut ; si giou/diou/ciou demandé, poids auto 10.0
+    # Parité stricte 08f v3 : smooth_l1 (1.0) par défaut ; si giou/diou/ciou demandé, poids auto 10.0
     reg_type = str(params_cfg.get("bbox_reg_loss_type", "smooth_l1")).lower()
     if "bbox_reg_loss_weight" in params_cfg:
         reg_w = float(params_cfg["bbox_reg_loss_weight"])

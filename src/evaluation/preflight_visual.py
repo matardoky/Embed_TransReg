@@ -33,7 +33,7 @@ def run_preflight_visual_check(
 
     from src.data.build_4view_manifest import collect_ipsilateral_pairs
     from src.multiview_4v.anatomy_pnl import compute_anatomical_pnl_maps
-    from src.multiview_4v.train_ec_cross_se import (
+    from src.multiview_4v.train_sym_roi_xattn import (
         _compute_resize_hw,
         _resolve_image_path,
         build_dual_16bit_view_and_anatomy,
@@ -252,7 +252,9 @@ def plot_training_curves_300dpi(
     fig_dir.mkdir(parents=True, exist_ok=True)
     saved_fig = fig_dir / "training_curves_300dpi.png"
 
-    hist_path = rep_dir / "ec_cross_se_val_history.json"
+    hist_path = rep_dir / "sym_roi_xattn_val_history.json"
+    if not hist_path.is_file():
+        hist_path = rep_dir / "ec_cross_se_val_history.json"
     hist: List[Dict[str, Any]] = json.loads(hist_path.read_text(encoding="utf-8")) if hist_path.is_file() else []
     if hist:
         eps = [r["epoch"] for r in hist]
@@ -308,12 +310,12 @@ def plot_training_curves_300dpi(
             if hits:
                 c0 = json.loads(Path(hits[0]).read_text(encoding="utf-8")).get("clinical", {})
                 rows.append({"Modèle": lbl, "FROC": c0.get("froc_mean"), "AP50": c0.get("ap50"), "AP25": c0.get("ap25"), "Select": c0.get("select_score"), "Can@1FP": c0.get("cancer_sens_1.0fp"), "CanFROC": c0.get("cancer_froc_mean")})
-    for fname, lbl in (
-        ("ec_cross_se_test_summary.json", f"{out_p.name} Single"),
-        ("ec_cross_se_tta_test_summary.json", f"{out_p.name} 6x TTA"),
+    for names, lbl in (
+        (("sym_roi_xattn_test_summary.json", "ec_cross_se_test_summary.json"), f"{out_p.name} Single"),
+        (("sym_roi_xattn_tta_test_summary.json", "ec_cross_se_tta_test_summary.json"), f"{out_p.name} 6x TTA"),
     ):
-        fp = rep_dir / fname
-        if fp.is_file():
+        fp = next((rep_dir / nm for nm in names if (rep_dir / nm).is_file()), None)
+        if fp is not None:
             cl = json.loads(fp.read_text(encoding="utf-8")).get("test_clinical", {})
             rows.append({"Modèle": lbl, "FROC": cl.get("froc_mean"), "AP50": cl.get("ap50"), "AP25": cl.get("ap25"), "Select": cl.get("select_score"), "Can@1FP": cl.get("cancer_sens_1.0fp"), "CanFROC": cl.get("cancer_froc_mean")})
 

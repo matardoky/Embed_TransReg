@@ -278,7 +278,7 @@ def build_split_exams_4view(
 
 
 def _pack_view_record_for_pair(view: Optional[Dict[str, Any]], slot_name: str) -> Optional[Dict[str, Any]]:
-    """Convertit une entrée vue de `exams_4view_{split}.json` en enregistrement prêt pour `EC-CrossSE`."""
+    """Convertit une entrée vue de `exams_4view_{split}.json` en enregistrement prêt pour `SymRoI-XAttn`."""
     if view is None:
         return None
     supervise = bool(view.get("supervise", False))

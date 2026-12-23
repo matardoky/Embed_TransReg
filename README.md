@@ -1,46 +1,88 @@
-# Embed_TransReg — Architecture Ipsilatérale `EC-CrossSE` (`CC ↔ MLO`)
+# Embed_TransReg — Détection Bi-Vue Ipsilatérale `SymRoI-XAttn` (`CC ↔ MLO`)
 
-Dépôt dédié à l'architecture multi-vues ipsilatérale **`EC-CrossSE`** (*Epipolar Contrastive Cross-SE*) sur **`1class_focal` (`NB 08b`)**, sans altération d'image, sans contraste bilatéral `L ↔ R`, et sans `LesionCrop`.
+[![Tests CPU](https://github.com/matardoky/Embed_TransReg/actions/workflows/tests.yml/badge.svg)](https://github.com/matardoky/Embed_TransReg/actions/workflows/tests.yml)
 
-## Architecture Canonique
+Dépôt de détection mammographique **100 % bi-vue ipsilatérale (`CC ↔ MLO`)** sur **EMBED `1class_focal` (`NB 08b`)**, bâti sur **Detectron2 natif** (`DINOv2 ViT-L/14 + LoRA + SPM v3 + FPN p2..p6 + Cascade R-CNN ×3`) sans `LesionCrop`, sans altération radiométrique 16-bit et sans contraste bilatéral `L ↔ R`.
+
+---
+
+## Architecture Canonique : `SymRoI-XAttn`
 
 ```text
-Image CC  (800×1333, intacte) ──┐                                              ┌──► [ Détecteur partagé : RPN + Cascade ] ──► Détections CC
-                                ├──► [ Encodeur/FPN partagé : 08f v3 ] ────────┤      (poids partagés 08f v3)
-                                │              p2..p6 (CC & MLO)               │    [ Pont EC-CrossSE (CC ↔ MLO) ]
-Image MLO (800×1333, intacte) ──┘                                              └──► [ Détecteur partagé : RPN + Cascade ] ──► Détections MLO
+Image CC  (16-bit 6ch) ──┐                                              ┌──► RPN ──► Cascade s1 ──► s2 (+SymRoI-XAttn) ──► s3 (+SymRoI-XAttn) ──► Détections CC
+                         ├──► [ Backbone partagé : DINOv2 + LoRA ] ─────┤                             ▲                    ▲
+                         │      + SPM v3 + FPN (p2..p6, batch B=2)      │                     [ SymRoI-XAttn (~134k params) ]
+Image MLO (16-bit 6ch) ──┘                                              └──► RPN ──► Cascade s1 ──► s2 (+SymRoI-XAttn) ──► s3 (+SymRoI-XAttn) ──► Détections MLO
 ```
 
-* **Encodeur/FPN partagé** ([vitdet_v3_backbone.py](src/multiview_4v/vitdet_v3_backbone.py)) : `DINOv2 ViT-L/14 (NB 04) + LoRA hybride + SPM v3 + Unpack-then-Align MultiScaleFPN`, avec dégel progressif en 3 paliers (`LP → LoRA 16..23 → LoRA 5..23`).
-* **Pont `EC-CrossSE`** ([ec_cross_se.py](src/multiview_4v/ec_cross_se.py)) :
-  * Géométrie `(d_PNL, r_nipple)` avec exclusion sécurisée du muscle pectoral `MLO` (`[12°, 55°]`, `≤ 18 %`, **uniquement sur `kv_eroded_mask` et `L_PNL`**, jamais sur les *queries* cibles) + érosion cutanée `3 %`.
-  * Attention annulaire multi-têtes (`H=4`, `σ_d/σ_r` appris) sous `gradient_checkpointing` + soupape `max_kv_tokens = 2048`.
-  * Contraste *In-Band vs Out-of-Band* avec garde-bande stricte $D_{\text{geo}} \ge 2\sigma$ et température hors-bande apprise $\tau_{\text{out}}$ (`v_contrast = v_in - γ v_out`, `ΔS_epi = S_in - S_out`) + Hadamard Cross-SE stable + `ZeroConv` (`alpha_init = 1.0`, `lr_bridge = 3e-4`).
-* **Entraînement crash-safe & protocole CLAIM** ([train_ec_cross_se.py](src/multiview_4v/train_ec_cross_se.py), [val_diagnostics.py](src/multiview_4v/val_diagnostics.py)) : sans `LesionCrop`, radiométrie 16-bit pure (`PHOTOMETRIC_AUG_PROB = 0.0`), accumulation exacte à **`16` vues supervisées/step**, `EMA 0.995`, **Early Stopping *Stage-Aware***, sélection `0.65 × FROC + 0.35 × AP50`, diagnostic causal `Val` (`ON / OFF / Shuffled`) + calibration verrouillée (`NMS`, `alpha_scale`, densité `A/B vs C/D`, Platt) avant `Test Vierge`.
+* **Backbone & FPN partagés** ([vitdet_v3_backbone.py](src/multiview_4v/vitdet_v3_backbone.py)) : `DINOv2 ViT-L/14 (NB 04)` + LoRA hybride (`attn 5..23` + `MLP 16..23`) + `SPM v3` (canaux `CLAHE16 / Dense16 / Glob16`) + `MultiScaleFPN (p2..p6)`, évalué en batch `B=2` (entraînement & inférence).
+* **Tête Detectron2 `mamm_cascade`** : `FastRCNNConvFCHead` allégée (`2 conv 3×3 + 1 FC 256 + LN`, `13,2M` params — ÷2 vs `08f_v3`) avec ancres mammographiques `[[24,32], [48,64], [96,128], [192,256], [384,512]]` et résolution `896×1536` (`08f_v3` toujours disponible via `DETECTOR_PRESET`).
+* **Module `SymRoI-XAttn` (~134k params)** ([roi_xattn.py](src/multiview_4v/roi_xattn.py)) :
+  * Injecté uniquement dans les étages **`s2` et `s3`** du `CascadeROIHeads` natif (correction résiduelle `Δlogit` sur le score foreground ; boîtes 100 % natives `smooth_l1`).
+  * **Projection `qk_proj` symétrique partagée** (`CC ↔ MLO`) + **a priori géométrique anatomique combiné** `−λ_d·|Δd_PNL| − λ_r·|Δr_nipple|` (`λ_d`, `λ_r` appris par tête, hors *weight decay*).
+  * **Jeton `null` calibré** (`null_key + null_bias = log(8)`) et **zéro fuite mono-vue** (`zero_cls([ctx, q ⊙ ctx, p_match, E[|Δd|], E[|Δr|]])` initialisé à zéro).
+  * Calcul forcé en **`fp32`** sous AMP (`bf16` sur L4 / `fp16` sur T4).
+* **Géométrie `PNL` à la volée** ([anatomy_pnl.py](src/multiview_4v/anatomy_pnl.py)) : calcul CPU `< 3 ms` de `d_PNL` (distance orthogonale au mamelon normalisée par $L_{\text{PNL}}$) et `r_nipple`, exclusion sécurisée du pectoral `MLO` (`[12°, 55°]`, `≤ 18 %`) + érosion cutanée `3 %` uniquement sur les clés/valeurs compagnes (`kv_eroded_mask`).
+* **Entraînement crash-safe & protocole CLAIM** ([train_sym_roi_xattn.py](src/multiview_4v/train_sym_roi_xattn.py), [val_diagnostics.py](src/multiview_4v/val_diagnostics.py)) :
+  * Protocole **LP-FT 2 phases** (`2` ép. `LP` DINOv2 gelé → `12` ép. `FT` LoRA 5..23 + MLP 16..23), accumulation exacte à `16` vues supervisées/step, `EMA 0.995`, reprise intra-époque atomique + `SIGTERM`.
+  * **Pare-feu Test Vierge strict** : `train_only` → `val_calibrate` (test causal `ON / OFF / Shuffled`, taux d'appariement `CC ↔ MLO`, `AUROC(Δlogit)`, sweeps `alpha_scale` & `NMS`, calibration densité `A/B vs C/D`, Platt) → `eval_test_locked` / `eval_tta_test`.
 
-## Documentation Technique
+---
 
-* **[Guide Technique de Lancement des Notebooks](docs/GUIDE_LANCEMENT_NOTEBOOKS.md)** : tous les modes de lancement (`NB 04`, `NB 05`, `NB 06`), les 6 scénarios Colab (`smoke-test`, `LP-FT 2+12` depuis `DINOv2 NB 04`, ablation, reprise crash-safe, `eval_only` 1-clic, `Test Vierge` verrouillé CLAIM), options CLI `--mode`, lecture du diagnostic causal et dépannage.
+## Démarrage Rapide
+
+```bash
+# 1. Exécuter la suite de tests unitaires CPU (sans GPU ni Detectron2 requis)
+pytest -v
+
+# 2. Entraînement / Calibration / Test via CLI
+python -m src.multiview_4v.train_sym_roi_xattn path/to/sym_roi_xattn_params.json --mode train_only
+python -m src.multiview_4v.train_sym_roi_xattn path/to/sym_roi_xattn_params.json --mode val_calibrate
+python -m src.multiview_4v.train_sym_roi_xattn path/to/sym_roi_xattn_params.json --mode eval_test_locked
+python -m src.multiview_4v.train_sym_roi_xattn path/to/sym_roi_xattn_params.json --mode eval_tta_val
+python -m src.multiview_4v.train_sym_roi_xattn path/to/sym_roi_xattn_params.json --mode eval_tta_test
+```
+
+---
+
+## Documentation
+
+* **[Guide Technique de Lancement des Notebooks](docs/GUIDE_LANCEMENT_NOTEBOOKS.md)** : procédures Colab (`NB 04`, `NB 05`), scénarios (`smoke-test`, `LP-FT 2+12`, reprise crash-safe, `eval_only`, `Test Vierge` + `6× TTA-WBF`), options CLI et dépannage.
+* **[Archive — Rapport technique `EC-CrossSE` v2](docs/article_architecture_ec_cross_se.md)** : documentation et résultats complets de la baseline précédente au niveau FPN (`EC-CrossSE` v2, conservée comme référence comparative).
+
+---
 
 ## Structure du Dépôt
 
 ```text
 Embed_TransReg/
+├── .github/workflows/
+│   └── tests.yml                                # CI GitHub Actions (pytest sur push/PR)
 ├── docs/
-│   └── GUIDE_LANCEMENT_NOTEBOOKS.md             # Guide technique complet des modes de lancement
-├── src/
-│   ├── data/          # companion_index.py, decode_missing_companions.py, build_4view_manifest.py
-│   ├── evaluation/    # clinical_froc.py (parité stricte 08d/08f)
-│   └── multiview_4v/  # vitdet_v3_backbone.py, ec_cross_se.py, train_ec_cross_se.py, val_diagnostics.py
+│   ├── GUIDE_LANCEMENT_NOTEBOOKS.md             # Guide technique complet des notebooks & CLI
+│   ├── article_architecture_ec_cross_se.md      # Archive baseline EC-CrossSE v2
+│   └── figures/ec_cross_se_architecture.jpg
 ├── notebooks/
 │   ├── 04_build_4view_manifest_16bit.ipynb      # Manifeste 1class_focal CC <-> MLO (< 10 s CPU)
-│   ├── 05_train_eval_ec_cross_se.ipynb          # Pré-vol / Train / Early Stop / Val Causal / Test CLAIM
-│   └── 06_visualize_ec_cross_se_attention.ipynb # Galerie continue 6 paires/bloc RAM O(1)
-└── tests/             # Suite pytest CPU (14/14 tests)
-```
-
-## Tests Unitaires
-
-```bash
-pytest -v
+│   └── 05_train_eval_sym_roi_xattn.ipynb        # Pré-vol / Train / Courbes / Val Causal / Test / TTA / Galerie
+├── src/
+│   ├── data/
+│   │   ├── build_4view_manifest.py              # Construction manifeste 0 fuite patiente + invariant 1:1
+│   │   ├── companion_index.py                   # Indexation des vues compagnes ipsilatérales
+│   │   └── decode_missing_companions.py         # Décodage incrémental DICOM 16-bit
+│   ├── evaluation/
+│   │   ├── clinical_froc.py                     # FROC / AP50 / AP25 / seuils verrouillés CLAIM
+│   │   ├── preflight_visual.py                  # Audit pré-vol PNL + courbes 300 DPI
+│   │   └── gallery_viewer.py                    # Galerie continue 08h-style (6 images/bloc, RAM O(1))
+│   └── multiview_4v/
+│       ├── anatomy_pnl.py                       # Cartes d_PNL, r_nipple, pectoral MLO & érosion cutanée
+│       ├── roi_xattn.py                         # SymRoI-XAttn + RoIXAttnCascadeROIHeads + appariement Val
+│       ├── vitdet_v3_backbone.py                # DINOv2 ViT-L/14 + LoRA + SPM v3 + FPN + presets Detectron2
+│       ├── train_sym_roi_xattn.py               # Boucle LP-FT crash-safe, EMA, LLRD & CLI
+│       └── val_diagnostics.py                   # Diagnostic causal Val, verrous CLAIM & 6× TTA-WBF
+└── tests/
+    ├── test_sym_roi_xattn.py                    # Tests unitaires architecture, géométrie, reprise, TTA, galerie
+    ├── test_clinical_froc.py                    # Parité métriques FROC / AP
+    ├── test_decode_companions.py                # Décodage compagnons 16-bit
+    └── test_notebooks_valid.py                  # Validation nbformat v4, sorties vides & AST des notebooks
 ```

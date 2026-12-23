@@ -1,16 +1,16 @@
-"""Entraîneur crash-safe & Évaluateur Clinique pour `EC-CrossSE` (`CC <-> MLO`, sans `LesionCrop`).
+"""Entraîneur crash-safe & Évaluateur Clinique pour `SymRoI-XAttn` (`CC <-> MLO`, sans `LesionCrop`).
 
 Fonctionnalités clés :
 - Dataset de paires ipsilatérales `IpsilateralPairDataset16Bit` (dual 16-bit 6 ch, **zéro `LesionCrop`**,
-  `ResizeShortestEdge` standard `(640..800)x1333` Train / `800x1333` Test, `FlipH` synchro avec cartes PNL).
+  `ResizeShortestEdge` natif Detectron2, `FlipH` synchro avec cartes PNL).
 - Protocole LP-FT en 2 phases (miroir exact de `08f v3`) : `2` ép. `LP` (`DINOv2 NB 04` gelé) → `12` ép. `FT` (`LoRA attn 5..23 + MLP 16..23`, eval toutes les `0.5` ép.).
 - **Accumulation exacte au nombre de vues supervisées (`target_supervised_views_per_step = 16`)** :
   perte de chaque vue supervisée divisée par `16.0` (poids rigoureusement égal entre paires doubles et simples).
-- Optimiseur `AdamW` avec groupes `ec_bridge` (`lr_bridge = 3e-4`), `head` (`1.5e-4`), `backbone` LoRA + LLRD (`0.90`),
-  `no_decay` (`gamma`, `alpha`, `log_sigma`, `log_tau`, `td_gate`, `spm.g2..g4`, `norm`, `bias`) et `TrainableModelEMA`.
+- Optimiseur `AdamW` avec groupes `bridge` (`lr_bridge = 3e-4`), `head` (`1.5e-4`), `backbone` LoRA + LLRD (`0.90`),
+  `no_decay` (`gamma_d/r`, `null_key/bias`, `td_gate`, `spm.g2..g4`, `norm`, `bias`) et `TrainableModelEMA`.
 - Reprise intra-époque atomique crash-safe sur Drive (`run_state.json`, `keep=2`, `SIGTERM`, fallback anti-corruption).
 - Sélection `model_best.pth` sur `0.65 * froc_mean + 0.35 * ap50`, seuils verrouillés CLAIM `tau_Val`,
-  évaluation unique `Test Vierge` + audits stratifiés et export `ec_cross_se_{val,test}_predictions.json`.
+  évaluation unique `Test Vierge` + audits stratifiés et export `sym_roi_xattn_{val,test}_predictions.json`.
 """
 
 from __future__ import annotations
@@ -138,11 +138,12 @@ def _prune_old_checkpoints(out_dir: Path, max_to_keep: int, protected: Sequence[
     keep_n = max(1, int(max_to_keep))
     prot = set(protected or ())
     cands: List[Tuple[int, Path, str]] = []
-    for fp_str in glob.glob(str(Path(out_dir) / "ckpt_ec_step_*.pth")):
-        fp = Path(fp_str)
-        m = re.fullmatch(r"ckpt_ec_step_(\d+)\.pth", fp.name)
-        if m:
-            cands.append((int(m.group(1)), fp, fp.name))
+    for pat in ("ckpt_step_*.pth", "ckpt_ec_step_*.pth"):
+        for fp_str in glob.glob(str(Path(out_dir) / pat)):
+            fp = Path(fp_str)
+            m = re.fullmatch(r"ckpt(?:_ec)?_step_(\d+)\.pth", fp.name)
+            if m:
+                cands.append((int(m.group(1)), fp, fp.name))
     cands.sort(key=lambda x: x[0], reverse=True)
     for _, fp, bn in cands[keep_n:]:
         if bn in prot:
@@ -166,7 +167,7 @@ def _write_run_state(
     early_stopped: bool = False,
 ) -> None:
     doc = {
-        "schema": "ec_cross_se_run_state_v1",
+        "schema": "sym_roi_xattn_run_state_v1",
         "status": str(status),
         "epoch": int(epoch),
         "pairs_seen_in_epoch": int(pairs_seen_in_epoch),
@@ -444,7 +445,7 @@ def build_siamese_detector(
     return model.to(torch.device("cuda" if torch.cuda.is_available() else "cpu")), d2_cfg
 
 
-def build_ec_cross_se_optimizer(model: nn.Module, cfg_dict: Dict[str, Any]) -> torch.optim.AdamW:
+def build_sym_roi_xattn_optimizer(model: nn.Module, cfg_dict: Dict[str, Any]) -> torch.optim.AdamW:
     """Construit AdamW avec LR dédiés (`roi_xattn`, `head`, `backbone` LoRA + LLRD) et `no_decay`."""
     lr_bridge = float(cfg_dict.get("lr_bridge", 3.0e-4))
     lr_head = float(cfg_dict.get("lr_head", 1.5e-4))
@@ -756,7 +757,7 @@ def evaluate_model_on_pairs(
     amp_dtype: torch.dtype = torch.bfloat16,
     locked_val_thresholds: Optional[Dict[str, Any]] = None,
     log_every_pairs: int = 50,
-    desc: str = "Eval EC-CrossSE",
+    desc: str = "Eval SymRoI-XAttn",
 ) -> Tuple[Dict[str, Any], Dict[int, Dict[str, Any]]]:
     model.eval()
     device = model.device
@@ -865,14 +866,14 @@ def _make_event_storage(start_iter: int = 0):
         return _NoOpEventStorage(int(start_iter))
 
 
-def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
+def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     seed = int(cfg_dict.get("seed", 42))
     seed_everything(seed)
 
     out_dir = Path(cfg_dict["out_dir"])
     rep_dir = out_dir / "rapports"
     rep_dir.mkdir(parents=True, exist_ok=True)
-    _atomic_write_json(out_dir / "ec_cross_se_params.json", cfg_dict)
+    _atomic_write_json(out_dir / "sym_roi_xattn_params.json", cfg_dict)
 
     stage_epochs = tuple(float(x) for x in cfg_dict.get("stage_epochs", (2.0, 12.0)))
     assert len(stage_epochs) == 2, f"stage_epochs doit contenir 2 phases (LP, FT), reçu : {stage_epochs}"
@@ -921,7 +922,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     min_test_d2 = int(d2_cfg.INPUT.MIN_SIZE_TEST)
     max_test_d2 = int(d2_cfg.INPUT.MAX_SIZE_TEST)
 
-    optimizer = build_ec_cross_se_optimizer(model, cfg_dict)
+    optimizer = build_sym_roi_xattn_optimizer(model, cfg_dict)
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if use_scaler else None
     ema = TrainableModelEMA(model, decay=float(cfg_dict.get("ema_decay", 0.995)))
 
@@ -971,7 +972,11 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
             pass
 
     if (not train_done) and run_mode != "eval_only":
-        ck_cands = sorted(glob.glob(str(out_dir / "ckpt_ec_step_*.pth")), key=os.path.getmtime, reverse=True)
+        ck_cands = sorted(
+            glob.glob(str(out_dir / "ckpt_step_*.pth")) + glob.glob(str(out_dir / "ckpt_ec_step_*.pth")),
+            key=os.path.getmtime,
+            reverse=True,
+        )
         for cp in ck_cands:
             try:
                 ck = torch.load(cp, map_location="cpu", weights_only=False)
@@ -1010,7 +1015,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
 
     def _save_ckpt(name: str, ep: int, p_seen: int, st_idx: int, status: str = "training") -> None:
         _atomic_torch_save({
-            "schema": "ec_cross_se_ckpt_v1",
+            "schema": "sym_roi_xattn_ckpt_v1",
             "epoch": ep,
             "pairs_seen_in_epoch": p_seen,
             "global_opt_step": global_opt_step,
@@ -1146,7 +1151,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                                 (float(pg["lr"]) for pg in optimizer.param_groups if any(p.requires_grad for p in pg["params"])),
                                 default=0.0,
                             )
-                            g = model.ec_bridge.gate_summary()
+                            g = model.bridge.gate_summary()
                             gate_str = f"w_s2/s3: {g['w_norm_s2']:.3f}/{g['w_norm_s3']:.3f} | λd: {g['lambda_d_s2']:.1f}/{g['lambda_d_s3']:.1f} | λr: {g['lambda_r_s2']:.1f}/{g['lambda_r_s3']:.1f}"
                             print(
                                 f"[ep {ep_now:.2f}/{total_epochs} | step {global_opt_step}/{total_opt_steps} | pair {pairs_seen}/{len(train_pairs)}] "
@@ -1169,12 +1174,12 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                                 model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
                                 log_every_pairs=eval_log_every_pairs, desc="Eval Val",
                             )
-                            gates = model.ec_bridge.gate_summary()
+                            gates = model.bridge.gate_summary()
                             ema.restore(model)
                             cl = ev_val["clinical"]
                             rec = {"epoch": ep_tag, "stage": cur_stage, "global_opt_step": global_opt_step, **cl, "gates": gates}
                             val_history.append(rec)
-                            _atomic_write_json(rep_dir / "ec_cross_se_val_history.json", val_history)
+                            _atomic_write_json(rep_dir / "sym_roi_xattn_val_history.json", val_history)
                             val_gate_str = f"w_s2/s3={gates['w_norm_s2']:.3f}/{gates['w_norm_s3']:.3f} | λd={gates['lambda_d_s2']:.1f}/{gates['lambda_d_s3']:.1f} | λr={gates['lambda_r_s2']:.1f}/{gates['lambda_r_s3']:.1f}"
                             print(
                                 f"📊 [Val @ ep {ep_tag:.2f} | Phase {cur_stage}/2] FROC={100*cl['froc_mean']:.2f}% "
@@ -1203,17 +1208,17 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             t_step_start = time.perf_counter()
 
                         if stop_flag["requested"]:
-                            _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
+                            _save_ckpt(f"ckpt_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
                             print("🛑 SIGTERM reçu — checkpoint atomique sauvegardé proprement.", flush=True)
                             raise SystemExit(0)
 
                         if global_opt_step % ckpt_period == 0:
-                            _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
+                            _save_ckpt(f"ckpt_step_{global_opt_step:06d}.pth", ep, pairs_seen, cur_stage, status="training")
                             t_step_start = time.perf_counter()
 
                 if early_stopper.triggered:
                     break
-                _save_ckpt(f"ckpt_ec_step_{global_opt_step:06d}.pth", ep + 1, 0, cur_stage, status="training")
+                _save_ckpt(f"ckpt_step_{global_opt_step:06d}.pth", ep + 1, 0, cur_stage, status="training")
 
         ema.apply_to(model)
         _atomic_torch_save({"model": _extract_trainable_state_dict(model), "best_state": best_state}, out_dir / "model_final.pth")
@@ -1245,8 +1250,8 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
         log_every_pairs=eval_log_every_pairs, desc="Eval Val Final",
     )
-    _save_preds_json(val_preds, rep_dir / "ec_cross_se_val_predictions.json", {"split": "val", "ckpt": eval_ckpt.name})
-    _atomic_write_json(rep_dir / "ec_cross_se_val_operating_thresholds.json", val_res["operating_thresholds"])
+    _save_preds_json(val_preds, rep_dir / "sym_roi_xattn_val_predictions.json", {"split": "val", "ckpt": eval_ckpt.name})
+    _atomic_write_json(rep_dir / "sym_roi_xattn_val_operating_thresholds.json", val_res["operating_thresholds"])
 
     # Le Test Vierge n'est jamais évalué ici : uniquement via `eval_test_locked` / `eval_tta_test`.
     print("🔒 Évaluation Val terminée — Test Vierge non évalué.")
@@ -1254,8 +1259,8 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
-    p = argparse.ArgumentParser(description="Entraîne, calibre (Val) et évalue EC-CrossSE (CC <-> MLO, sans LesionCrop).")
-    p.add_argument("params_json", type=str, help="Chemin vers ec_cross_se_params.json")
+    p = argparse.ArgumentParser(description="Entraîne, calibre (Val) et évalue SymRoI-XAttn (CC <-> MLO, sans LesionCrop).")
+    p.add_argument("params_json", type=str, help="Chemin vers sym_roi_xattn_params.json")
     p.add_argument(
         "--mode",
         type=str,
@@ -1282,7 +1287,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         cfg["tta_reuse_cache"] = False
     elif args.tta_reuse_cache:
         cfg["tta_reuse_cache"] = True
-    run_ec_cross_se_training(cfg)
+    run_sym_roi_xattn_training(cfg)
 
 
 if __name__ == "__main__":

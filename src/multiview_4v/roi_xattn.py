@@ -296,12 +296,12 @@ class SiameseRoIXAttnDetector(nn.Module):
         self.current_stage_idx = 1
 
     @property
-    def ec_bridge(self) -> RoIXAttnCascadeBridge:
+    def bridge(self) -> RoIXAttnCascadeBridge:
         return self.base_detector.roi_heads.roi_xattn
 
     @property
     def device(self) -> torch.device:
-        return next(self.ec_bridge.parameters()).device
+        return next(self.bridge.parameters()).device
 
     def configure_training_stage(self, stage_idx: int) -> Dict[str, int]:
         """Protocole LP-FT en 2 phases : Phase 1 = DINOv2 gelé, Phase 2 = LoRA 5..23 + MLP 16..23."""
@@ -609,7 +609,7 @@ def correspondence_hit_rate_on_model(
 
 def correspondence_hit_rate(cfg_dict: Dict[str, Any], checkpoint: str) -> Dict[str, Any]:
     """Charge un checkpoint et mesure le taux d'appariement sur **Val** (ne lit jamais le test)."""
-    from src.multiview_4v.train_ec_cross_se import _load_trainable_state_dict, _resolve_amp_dtype
+    from src.multiview_4v.train_sym_roi_xattn import _load_trainable_state_dict, _resolve_amp_dtype
     from src.multiview_4v.val_diagnostics import _build_eval_model_and_loaders
 
     model, val_pairs, _, val_loader, _, _ = _build_eval_model_and_loaders(cfg_dict)

@@ -24,7 +24,7 @@ from src.multiview_4v.roi_xattn import (
     correspondence_hit_rate_on_model,
     correspondence_hits,
 )
-from src.multiview_4v.train_ec_cross_se import (
+from src.multiview_4v.train_sym_roi_xattn import (
     EpochResumableSampler,
     StageAwareEarlyStopper,
     TrainableModelEMA,
@@ -40,7 +40,7 @@ from src.multiview_4v.train_ec_cross_se import (
     build_dual_16bit_view_and_anatomy,
     compute_step_lr_multiplier,
     resolve_stage_for_epoch,
-    run_ec_cross_se_training,
+    run_sym_roi_xattn_training,
 )
 from src.multiview_4v.vitdet_v3_backbone import DINOv2MultiScaleFPN, DINOv2TimmMultiLevel
 
@@ -490,12 +490,12 @@ def test_checkpoint_loading_strict_and_test_firewall():
         with pytest.raises(RuntimeError, match="incompatible"):
             _load_trainable_state_dict(model, bad)
 
-    src = inspect.getsource(run_ec_cross_se_training)
+    src = inspect.getsource(run_sym_roi_xattn_training)
     assert "test_loader" not in src and "test_exams_json" not in src
 
 
 def test_bi_view_tta_wbf_unflip_cache_and_isolation(tmp_path: Path):
-    from src.multiview_4v.train_ec_cross_se import main as _train_main
+    from src.multiview_4v.train_sym_roi_xattn import main as _train_main
     from src.multiview_4v.val_diagnostics import (
         _TTAPairDataset16Bit,
         _tta_cache_matches,
@@ -558,7 +558,7 @@ def test_gallery_viewer_08h_style_streaming_matching_and_filters(tmp_path: Path)
         filter_and_sort_gallery_records,
         match_preds_to_gt_froc,
         resolve_gallery_predictions_and_thresholds,
-        stream_ec_cross_se_gallery,
+        stream_multiview_gallery,
     )
 
     img_dir = tmp_path / "imgs"
@@ -596,10 +596,10 @@ def test_gallery_viewer_08h_style_streaming_matching_and_filters(tmp_path: Path)
         "operating_thresholds": {"operating_points": {"balanced_1.0fp": {"target_fppi": 1.0, "score_threshold": 0.25}}},
         "density_calibration": {"adaptive_modes": {"adaptive_balanced_1.0fp": {"tau_ab": 0.30, "tau_cd": 0.15}}},
     }
-    (rep_dir / "ec_cross_se_val_locked_config.json").write_text(json.dumps(lcfg), encoding="utf-8")
-    (rep_dir / "ec_cross_se_tta_val_locked_config.json").write_text(json.dumps(lcfg), encoding="utf-8")
-    (rep_dir / "ec_cross_se_test_predictions.json").write_text(json.dumps({"preds_by_id": {"1": {"boxes": [[22, 32, 82, 102]], "scores": [0.85]}, "2": {"boxes": [[120, 120, 160, 160]], "scores": [0.40]}, "3": {"boxes": [[15, 15, 55, 55]], "scores": [0.35]}, "4": {"boxes": [], "scores": []}}}), encoding="utf-8")
-    (rep_dir / "ec_cross_se_tta_test_predictions.json").write_text(json.dumps({"preds_by_id": {"1": {"boxes": [[21, 31, 81, 101]], "scores": [0.91]}, "2": {"boxes": [[120, 120, 160, 160]], "scores": [0.42]}, "3": {"boxes": [[15, 15, 55, 55]], "scores": [0.28]}, "4": {"boxes": [], "scores": []}}}), encoding="utf-8")
+    (rep_dir / "sym_roi_xattn_val_locked_config.json").write_text(json.dumps(lcfg), encoding="utf-8")
+    (rep_dir / "sym_roi_xattn_tta_val_locked_config.json").write_text(json.dumps(lcfg), encoding="utf-8")
+    (rep_dir / "sym_roi_xattn_test_predictions.json").write_text(json.dumps({"preds_by_id": {"1": {"boxes": [[22, 32, 82, 102]], "scores": [0.85]}, "2": {"boxes": [[120, 120, 160, 160]], "scores": [0.40]}, "3": {"boxes": [[15, 15, 55, 55]], "scores": [0.35]}, "4": {"boxes": [], "scores": []}}}), encoding="utf-8")
+    (rep_dir / "sym_roi_xattn_tta_test_predictions.json").write_text(json.dumps({"preds_by_id": {"1": {"boxes": [[21, 31, 81, 101]], "scores": [0.91]}, "2": {"boxes": [[120, 120, 160, 160]], "scores": [0.42]}, "3": {"boxes": [[15, 15, 55, 55]], "scores": [0.28]}, "4": {"boxes": [], "scores": []}}}), encoding="utf-8")
 
     r_auto = resolve_gallery_predictions_and_thresholds(tmp_path, split="test", pred_source="auto")
     assert r_auto["pred_source_used"] == "tta" and r_auto["tau_global"] == 0.25
@@ -610,7 +610,7 @@ def test_gallery_viewer_08h_style_streaming_matching_and_filters(tmp_path: Path)
     assert sorted(r["image_id"] for r in filter_and_sort_gallery_records(recs, filter_mode="dense_cd")) == [1, 2]
 
     save_ov = tmp_path / "gal_ov"
-    st_ov = stream_ec_cross_se_gallery(
+    st_ov = stream_multiview_gallery(
         out_dir=tmp_path, exams_json_path=exams_p, search_dirs=[img_dir],
         split="test", pred_source="auto", display_mode="overlay",
         filter_mode="all", sort_mode="fn_first", images_per_block=6, grid_cols=3,

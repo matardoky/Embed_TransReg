@@ -1,5 +1,7 @@
-# Architecture `EC-CrossSE` v2 + `08f v3` : Détection Bi-Vues Ipsilatérale (`CC ↔ MLO`) de Lésions Mammaires par Contraste Épipolaire en Mammographie 16-bit
+# [Archive] Architecture `EC-CrossSE` v2 + `08f v3` : Détection Bi-Vues Ipsilatérale (`CC ↔ MLO`) de Lésions Mammaires par Contraste Épipolaire en Mammographie 16-bit
 
+> **Archive de référence :** Ce document décrit la baseline précédente **`EC-CrossSE` v2** (couplage au niveau FPN `p4/p5`) et conserve ses résultats complets sur *Test Vierge* pour comparabilité. La branche `main` implémente désormais l'architecture successeure **`SymRoI-XAttn`** (cross-attention symétrique au niveau RoI `s2/s3` sur `CascadeROIHeads` natif Detectron2 ; voir [`README.md`](../README.md)).
+>
 > **Version technique :** `Embed_TransReg` — commit [`a8793d1`](..) · **Protocole :** `LP-FT 2+12` (14 époques, comparaison 1:1 avec `08f v3`) · **Dataset :** EMBED `1class_focal` (`NB 08b` + `NB 04`) · **Conformité :** CLAIM 2020/2024 (*Test Vierge* scellé).  
 > **Note de lecture :** Chaque brique est présentée en **double niveau** — *(i)* l’**intuition clinique et visuelle** (compréhensible sans bagage mathématique), suivie *(ii)* de la **formulation exacte et des dimensions des tenseurs** (reproductibilité totale).  
 > **Statut des résultats :** **COMPLET** — tous les tableaux de la Section 7 intègrent les résultats définitifs du run `LP-FT 2+12` (`model_best.pth @ ep 12.50`, `step 3090`), incluant le diagnostic causal `Val`, le *Test Vierge* `Single-Pass`, le **`6× TTA-WBF`**, l’alignement logit `δ_CD` et la calibration `Platt` par densité.

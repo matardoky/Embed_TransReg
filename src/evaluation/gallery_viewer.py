@@ -1,9 +1,9 @@
-"""Galerie visuelle continue style `08h` pour `EC-CrossSE` (`6 images / bloc`, sans pagination, RAM `O(1)`).
+"""Galerie visuelle continue style `08h` pour `SymRoI-XAttn` (`6 images / bloc`, sans pagination, RAM `O(1)`).
 
 Pure CPU (OpenCV + NumPy) : zéro `matplotlib`, zéro `detectron2`, zéro `GPU` requis.
 Charge un cliché 16-bit à la fois, superpose ou juxtapose les boîtes **Vérité Terrain (`GT`)**
-et les prédictions **`EC-CrossSE`** (`6× TTA-WBF`, `Single-Pass` ou `gt_only`) avec matching
-glouton 1:1 **`TP / FP / FN`** au seuil opératoire verrouillé sur `Val`.
+et les prédictions **`SymRoI-XAttn`** (`6× TTA-WBF`, `Single-Pass` ou `gt_only`, compatible avec
+les anciens runs `EC-CrossSE`) avec matching glouton 1:1 **`TP / FP / FN`** au seuil opératoire verrouillé sur `Val`.
 """
 
 from __future__ import annotations
@@ -172,8 +172,16 @@ def resolve_gallery_predictions_and_thresholds(
     """Résout automatiquement le fichier de prédictions (`tta` / `single` / `gt_only`) et ses seuils Val verrouillés."""
     assert pred_source in _VALID_PRED_SOURCES, f"pred_source invalide : {pred_source}"
     rep_dir = Path(out_dir) / "rapports"
-    tta_p = rep_dir / f"ec_cross_se_tta_{split}_predictions.json"
-    single_p = rep_dir / f"ec_cross_se_{split}_predictions.json"
+
+    def _pick_first(*names: str) -> Path:
+        for nm in names:
+            cand = rep_dir / nm
+            if cand.is_file():
+                return cand
+        return rep_dir / names[0]
+
+    tta_p = _pick_first(f"sym_roi_xattn_tta_{split}_predictions.json", f"ec_cross_se_tta_{split}_predictions.json")
+    single_p = _pick_first(f"sym_roi_xattn_{split}_predictions.json", f"ec_cross_se_{split}_predictions.json")
 
     pred_path: Optional[Path] = None
     if pred_source == "auto":
@@ -194,10 +202,13 @@ def resolve_gallery_predictions_and_thresholds(
 
     preds_by_id = _load_preds_json(pred_path) if pred_path is not None else {}
 
-    # Chargement des seuils verrouillés sur Val (spécifique à la source TTA ou Single)
-    prefix = "ec_cross_se_tta" if pred_source_used == "tta" else "ec_cross_se"
-    lcfg_p = rep_dir / f"{prefix}_val_locked_config.json"
-    op_p = rep_dir / f"{prefix}_val_operating_thresholds.json"
+    # Chargement des seuils verrouillés sur Val (spécifique à la source TTA ou Single, fallback legacy EC-CrossSE)
+    if pred_source_used == "tta":
+        lcfg_p = _pick_first("sym_roi_xattn_tta_val_locked_config.json", "ec_cross_se_tta_val_locked_config.json")
+        op_p = _pick_first("sym_roi_xattn_tta_val_operating_thresholds.json", "ec_cross_se_tta_val_operating_thresholds.json")
+    else:
+        lcfg_p = _pick_first("sym_roi_xattn_val_locked_config.json", "ec_cross_se_val_locked_config.json")
+        op_p = _pick_first("sym_roi_xattn_val_operating_thresholds.json", "ec_cross_se_val_operating_thresholds.json")
     lcfg = json.loads(lcfg_p.read_text(encoding="utf-8")) if lcfg_p.is_file() else {}
     op_doc = lcfg.get("operating_thresholds") or (json.loads(op_p.read_text(encoding="utf-8")) if op_p.is_file() else {})
     op_pts = op_doc.get("operating_points", {})
@@ -554,7 +565,7 @@ def build_gallery_block_grid(
     end_rank = start_rank + len(block_records) - 1
     banner_txt = (
         f"Bloc {block_idx:03d}/{total_blocks:03d} | Images {start_rank}..{end_rank} / {total_selected:,} "
-        f"| EC-CrossSE ({pred_source_used}) | {split.upper()} | filtre={filter_mode} | {threshold_desc}"
+        f"| SymRoI-XAttn ({pred_source_used}) | {split.upper()} | filtre={filter_mode} | {threshold_desc}"
     )
     cv2.rectangle(grid, (0, 0), (grid.shape[1], banner_h), (26, 30, 38), -1)
     cv2.putText(grid, banner_txt, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (235, 240, 245), 1, cv2.LINE_AA)
@@ -574,7 +585,7 @@ def build_gallery_block_grid(
     return grid
 
 
-def stream_ec_cross_se_gallery(
+def stream_multiview_gallery(
     out_dir: Union[str, Path],
     exams_json_path: Union[str, Path],
     search_dirs: Sequence[Union[str, Path]],
@@ -647,7 +658,7 @@ def stream_ec_cross_se_gallery(
     n_ab = sum(1 for r in selected if int(r["tissueden"]) <= 2)
     n_cd = n_sel - n_ab
 
-    print(f"🖼️ Galerie EC-CrossSE ({resolved['pred_source_used']}) | Split={split.upper()} | Mode={display_mode} | Seuil={resolved['threshold_desc']}")
+    print(f"🖼️ Galerie SymRoI-XAttn ({resolved['pred_source_used']}) | Split={split.upper()} | Mode={display_mode} | Seuil={resolved['threshold_desc']}")
     print(f"   • Sélection : {n_sel:,} / {len(all_records):,} clichés (Sains={n_healthy:,} | Pos={n_pos:,} | Cancers={n_img_can:,} | A/B={n_ab:,} | C/D={n_cd:,})")
     if show_preds:
         can_rec = (100.0 * n_can_tp / n_can_tot) if n_can_tot > 0 else 0.0

@@ -2,6 +2,7 @@
 # Note: On Google Colab, PyTorch and Detectron2 are installed separately with CUDA support.
 torch>=2.1.0
 torchvision>=0.16.0
+timm>=0.9.0
 numpy>=1.24.0
 opencv-python-headless>=4.8.0
 Pillow>=10.0.0
