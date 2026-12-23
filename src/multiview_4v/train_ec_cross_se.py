@@ -385,6 +385,8 @@ class IpsilateralPairDataset16Bit(Dataset):
         vb = self._build_one_view(pair["view_b"], min_sz)
         if va is None:
             raise FileNotFoundError(f"Image supervisée introuvable : {pair['view_a']['file_name']}")
+        if pair.get("view_b") is not None and vb is None:
+            raise FileNotFoundError(f"Image compagne introuvable : {pair['view_b']['file_name']}")
         return {
             "pair_id": pair["pair_id"],
             "pair_mode": pair["pair_mode"],
@@ -409,8 +411,11 @@ def pair_collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
 # ==============================================================================
 def _is_no_decay_param(name: str) -> bool:
     lname = name.lower()
-    if lname.endswith(".bias") or ".norm" in lname or "_norm" in lname or "ln" in lname or "gn" in lname or "pre_norm" in lname:
+    if lname.endswith(".bias"):
         return True
+    for tok in (".norm", "_norm", ".ln", "_ln", ".gn", "_gn", "layernorm", "groupnorm", "pre_norm"):
+        if tok in lname:
+            return True
     for tok in ("gamma", "null", "td_gate", "spm.g2", "spm.g3", "spm.g4", "pos_embed"):
         if tok in lname:
             return True

@@ -197,12 +197,14 @@ def test_sym_roi_xattn_identity_gradients_no_monoview_leak_and_null_token():
     gs = br.gate_summary()
     assert gs["arch"] == ARCH_NAME and "lambda_d_s2" in gs and "lambda_r_s2" in gs and "null_bias_s2" in gs
 
-    # 5. no_decay couvre gamma_d, gamma_r, null_key et null_bias (pas les projections linéaires)
+    # 5. no_decay couvre gamma_d, gamma_r, null_key, null_bias et .ln/.gn (pas align_proj/qk_proj)
     assert _is_no_decay_param("base_detector.roi_heads.roi_xattn.heads.0.gamma_d") is True
     assert _is_no_decay_param("base_detector.roi_heads.roi_xattn.heads.0.gamma_r") is True
     assert _is_no_decay_param("base_detector.roi_heads.roi_xattn.heads.0.null_key") is True
     assert _is_no_decay_param("base_detector.roi_heads.roi_xattn.heads.0.null_bias") is True
+    assert _is_no_decay_param("base_detector.roi_heads.box_head.0.fc1.ln.weight") is True
     assert _is_no_decay_param("base_detector.roi_heads.roi_xattn.heads.0.qk_proj.weight") is False
+    assert _is_no_decay_param("base_detector.align_proj.weight") is False
 
 
 def test_sym_roi_xattn_distance_bias_and_correspondence_hits():

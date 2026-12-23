@@ -112,38 +112,39 @@ class RoIXAttnHead(nn.Module):
 
         n_c = int(h_c.shape[0])
         H, D = self.num_heads, self.head_dim
-        # fp32 pour une stabilité parfaite en AMP
-        q = self.qk_norm(self.qk_proj(h_t.float()))
-        k = self.qk_norm(self.qk_proj(h_c.float())).view(n_c, H, D).transpose(0, 1)  # (H, N_c, D)
-        v = self.v_norm(self.v_proj(h_c.float())).view(n_c, H, D).transpose(0, 1)
-        qh = q.view(n_t, H, D).transpose(0, 1)                                      # (H, N_t, D)
+        # fp32 effectif même sous AMP fp16 (T4) / bf16 (L4)
+        with torch.amp.autocast(device_type=h_t.device.type, enabled=False):
+            q = self.qk_norm(self.qk_proj(h_t.float()))
+            k = self.qk_norm(self.qk_proj(h_c.float())).view(n_c, H, D).transpose(0, 1)  # (H, N_c, D)
+            v = self.v_norm(self.v_proj(h_c.float())).view(n_c, H, D).transpose(0, 1)
+            qh = q.view(n_t, H, D).transpose(0, 1)                                      # (H, N_t, D)
 
-        diff_d = (d_t.float().unsqueeze(1) - d_c.float().unsqueeze(0)).abs()        # (N_t, N_c)
-        diff_r = (r_t.float().unsqueeze(1) - r_c.float().unsqueeze(0)).abs()        # (N_t, N_c)
-        lam_d = self.distance_lambda_d().view(H, 1, 1)
-        lam_r = self.distance_lambda_r().view(H, 1, 1)
-        logits = (
-            torch.matmul(qh, k.transpose(1, 2)) / math.sqrt(D)
-            - lam_d * diff_d.unsqueeze(0)
-            - lam_r * diff_r.unsqueeze(0)
-        )
-        null = (qh * self.null_key.float().unsqueeze(1)).sum(-1, keepdim=True) / math.sqrt(D)
-        null = null + self.null_bias.float().view(H, 1, 1)
+            diff_d = (d_t.float().unsqueeze(1) - d_c.float().unsqueeze(0)).abs()        # (N_t, N_c)
+            diff_r = (r_t.float().unsqueeze(1) - r_c.float().unsqueeze(0)).abs()        # (N_t, N_c)
+            lam_d = self.distance_lambda_d().view(H, 1, 1)
+            lam_r = self.distance_lambda_r().view(H, 1, 1)
+            logits = (
+                torch.matmul(qh, k.transpose(1, 2)) / math.sqrt(D)
+                - lam_d * diff_d.unsqueeze(0)
+                - lam_r * diff_r.unsqueeze(0)
+            )
+            null = (qh * self.null_key.float().unsqueeze(1)).sum(-1, keepdim=True) / math.sqrt(D)
+            null = null + self.null_bias.float().view(H, 1, 1)
 
-        attn = torch.softmax(torch.cat([logits, null], dim=-1), dim=-1)
-        attn_c = attn[..., :n_c]                                                    # (H, N_t, N_c)
+            attn = torch.softmax(torch.cat([logits, null], dim=-1), dim=-1)
+            attn_c = attn[..., :n_c]                                                    # (H, N_t, N_c)
 
-        ctx = torch.matmul(attn_c, v).transpose(0, 1).reshape(n_t, H * D)
-        attn_mean = attn_c.mean(0)                                                  # (N_t, N_c)
-        p_match = attn_mean.sum(-1)
-        # Distances attendues bornées et monotones : tendent vers 1.0 si aucun compagnon ne matche
-        exp_dd = (attn_mean * diff_d).sum(-1) + (1.0 - p_match)
-        exp_dr = (attn_mean * diff_r).sum(-1) + (1.0 - p_match)
+            ctx = torch.matmul(attn_c, v).transpose(0, 1).reshape(n_t, H * D)
+            attn_mean = attn_c.mean(0)                                                  # (N_t, N_c)
+            p_match = attn_mean.sum(-1)
+            # Distances attendues bornées et monotones : tendent vers 1.0 si aucun compagnon ne matche
+            exp_dd = (attn_mean * diff_d).sum(-1) + (1.0 - p_match)
+            exp_dr = (attn_mean * diff_r).sum(-1) + (1.0 - p_match)
 
-        feat = torch.cat(
-            [ctx, q * ctx, p_match.unsqueeze(-1), exp_dd.unsqueeze(-1), exp_dr.unsqueeze(-1)], dim=-1
-        )
-        delta_logit = self.zero_cls(feat.to(self.zero_cls.weight.dtype)).squeeze(-1).float() * scale
+            feat = torch.cat(
+                [ctx, q * ctx, p_match.unsqueeze(-1), exp_dd.unsqueeze(-1), exp_dr.unsqueeze(-1)], dim=-1
+            )
+            delta_logit = self.zero_cls(feat.to(self.zero_cls.weight.dtype)).squeeze(-1).float() * scale
 
         return delta_logit.to(h_t.dtype), {
             "empty": False,
@@ -335,6 +336,29 @@ class SiameseRoIXAttnDetector(nn.Module):
             feats = self.base_detector.backbone(images.tensor)
         return images, feats
 
+    def _run_backbone_pair(self, view_a: Dict[str, Any], view_b: Dict[str, Any], no_grad: bool = False):
+        """Passe le backbone en batch B=2 lorsque les deux vues ont la même forme spatiale."""
+        if view_a["image"].shape[-2:] == view_b["image"].shape[-2:]:
+            inps = [
+                {"image": view_a["image"].to(self.device), "height": view_a["height"], "width": view_a["width"]},
+                {"image": view_b["image"].to(self.device), "height": view_b["height"], "width": view_b["width"]},
+            ]
+            if no_grad:
+                with torch.no_grad():
+                    images_ab = self.base_detector.preprocess_image(inps)
+                    feats_ab = self.base_detector.backbone(images_ab.tensor)
+            else:
+                images_ab = self.base_detector.preprocess_image(inps)
+                feats_ab = self.base_detector.backbone(images_ab.tensor)
+            feat_a = {k: v[0:1] for k, v in feats_ab.items()}
+            feat_b = {k: v[1:2] for k, v in feats_ab.items()}
+            img_a = type(images_ab)(images_ab.tensor[0:1], [images_ab.image_sizes[0]])
+            img_b = type(images_ab)(images_ab.tensor[1:2], [images_ab.image_sizes[1]])
+            return img_a, feat_a, img_b, feat_b
+        img_a, feat_a = self._run_backbone_single(view_a, no_grad=no_grad)
+        img_b, feat_b = self._run_backbone_single(view_b, no_grad=no_grad)
+        return img_a, feat_a, img_b, feat_b
+
     def _extract_comp_ctx(
         self,
         comp_proposals,
@@ -346,15 +370,25 @@ class SiameseRoIXAttnDetector(nn.Module):
         inst = comp_proposals[0]
         boxes = inst.proposal_boxes.tensor.detach()
         if boxes.shape[0] > 0:
-            _, _, valid_kv = sample_boxes_anatomy(boxes, comp_view["resized_hw"], comp_view["anatomy"], use_kv_mask=True)
+            d_all, r_all, valid_kv = sample_boxes_anatomy(boxes, comp_view["resized_hw"], comp_view["anatomy"], use_kv_mask=True)
             if bool(valid_kv.any().item()):
                 boxes = boxes[valid_kv]
+                d_c = d_all[valid_kv]
+                r_c = r_all[valid_kv]
                 scores_obj = inst.objectness_logits.detach()[valid_kv] if hasattr(inst, "objectness_logits") else None
             else:
-                boxes, scores_obj = boxes[:0], None
+                boxes = boxes[:0]
+                d_c = d_all[:0]
+                r_c = r_all[:0]
+                scores_obj = None
             if boxes.shape[0] > self.comp_top_k:
-                boxes = boxes[torch.topk(scores_obj, k=self.comp_top_k).indices] if scores_obj is not None else boxes[: self.comp_top_k]
-        d_c, r_c, _ = sample_boxes_anatomy(boxes, comp_view["resized_hw"], comp_view["anatomy"], use_kv_mask=False)
+                top_idx = torch.topk(scores_obj, k=self.comp_top_k).indices if scores_obj is not None else slice(None, self.comp_top_k)
+                boxes = boxes[top_idx]
+                d_c = d_c[top_idx]
+                r_c = r_c[top_idx]
+        else:
+            d_c = boxes.new_empty((0,), dtype=torch.float32)
+            r_c = boxes.new_empty((0,), dtype=torch.float32)
         return {
             "comp_boxes": boxes,
             "comp_d_pnl": d_c,
@@ -402,20 +436,7 @@ class SiameseRoIXAttnDetector(nn.Module):
                 return {**rpn_la, **det_la}, 1
 
             if sup_a and sup_b:
-                if view_a["image"].shape[-2:] == view_b["image"].shape[-2:]:
-                    inps = [
-                        {"image": view_a["image"].to(self.device), "height": view_a["height"], "width": view_a["width"]},
-                        {"image": view_b["image"].to(self.device), "height": view_b["height"], "width": view_b["width"]},
-                    ]
-                    images_ab = self.base_detector.preprocess_image(inps)
-                    feats_ab = self.base_detector.backbone(images_ab.tensor)
-                    feat_a = {k: v[0:1] for k, v in feats_ab.items()}
-                    feat_b = {k: v[1:2] for k, v in feats_ab.items()}
-                    img_a = type(images_ab)(images_ab.tensor[0:1], [images_ab.image_sizes[0]])
-                    img_b = type(images_ab)(images_ab.tensor[1:2], [images_ab.image_sizes[1]])
-                else:
-                    img_a, feat_a = self._run_backbone_single(view_a, no_grad=False)
-                    img_b, feat_b = self._run_backbone_single(view_b, no_grad=False)
+                img_a, feat_a, img_b, feat_b = self._run_backbone_pair(view_a, view_b, no_grad=False)
 
                 gt_a, gt_b = [view_a["instances"].to(self.device)], [view_b["instances"].to(self.device)]
                 prop_a, rpn_la = self.base_detector.proposal_generator(img_a, feat_a, gt_a)
@@ -445,15 +466,16 @@ class SiameseRoIXAttnDetector(nn.Module):
 
         # Inférence (Val / Test)
         outputs: List[Dict[str, Any]] = []
-        img_a, feat_a = self._run_backbone_single(view_a, no_grad=True)
-        prop_a, _ = self.base_detector.proposal_generator(img_a, feat_a, None)
         if view_b is None:
+            img_a, feat_a = self._run_backbone_single(view_a, no_grad=True)
+            prop_a, _ = self.base_detector.proposal_generator(img_a, feat_a, None)
             if sup_a:
                 inst_a, _ = self._infer_view(img_a, feat_a, prop_a, view_a["height"], view_a["width"], None)
                 outputs.append({"image_id": int(view_a["image_id"]), "instances": inst_a, "attention": None})
             return outputs
 
-        img_b, feat_b = self._run_backbone_single(view_b, no_grad=True)
+        img_a, feat_a, img_b, feat_b = self._run_backbone_pair(view_a, view_b, no_grad=True)
+        prop_a, _ = self.base_detector.proposal_generator(img_a, feat_a, None)
         prop_b, _ = self.base_detector.proposal_generator(img_b, feat_b, None)
         if sup_a:
             ctx_a = self._extract_comp_ctx(prop_b, feat_b, view_b, view_a, collect_diag=return_attention)
@@ -497,6 +519,62 @@ def correspondence_hits(
     return int(on_comp[top_comp_idx[on_tgt]].sum()), float(on_comp.mean()) * n, n
 
 
+def accumulate_correspondence_pair(
+    pair: Dict[str, Any],
+    batch: Dict[str, Any],
+    outs: Sequence[Dict[str, Any]],
+) -> Tuple[int, float, int, List[float], bool]:
+    """Calcule `(hits, chance, total, p_match_vals, used)` pour une paire Val déjà évaluée."""
+    if pair.get("view_a") is None or pair.get("view_b") is None:
+        return 0, 0.0, 0, [], False
+    if batch.get("view_a") is None or batch.get("view_b") is None:
+        return 0, 0.0, 0, [], False
+    metas = {int(pair[s]["image_id"]): pair[s] for s in ("view_a", "view_b")}
+    views = {int(batch[s]["image_id"]): batch[s] for s in ("view_a", "view_b")}
+    if len(views) != 2 or any(len(m.get("gt_boxes", [])) != 1 for m in metas.values()):
+        return 0, 0.0, 0, [], False
+
+    def _gt_resized(iid: int) -> np.ndarray:
+        v = views[iid]
+        nh, nw = v["resized_hw"]
+        g = np.asarray(metas[iid]["gt_boxes"], dtype=np.float32).reshape(-1, 4)
+        sx, sy = nw / float(v["width"]), nh / float(v["height"])
+        return g * np.array([sx, sy, sx, sy], dtype=np.float32)
+
+    hits, chance, total, used = 0, 0.0, 0, False
+    p_match_vals: List[float] = []
+    for item in outs:
+        diag = (item.get("attention") or {}).get("xattn")
+        if not diag or "top_comp_idx" not in diag:
+            continue
+        p_match_vals.append(float(diag["match_prob"].mean().item()))
+        iid = int(item["image_id"])
+        other = next(i for i in views if i != iid)
+        h, c, n = correspondence_hits(
+            diag["roi_boxes_rs"].numpy(), diag["top_comp_idx"].numpy(), diag["comp_boxes_rs"].numpy(),
+            _gt_resized(iid), _gt_resized(other),
+        )
+        hits, chance, total, used = hits + h, chance + c, total + n, used or n > 0
+    return hits, chance, total, p_match_vals, used
+
+
+def summarize_correspondence(hits: int, chance: float, total: int, n_pairs: int, p_match_all: Sequence[float]) -> Dict[str, Any]:
+    res = {
+        "hit_rate": round(hits / total, 4) if total else None,
+        "chance_rate": round(chance / total, 4) if total else None,
+        "mean_match_prob": round(float(np.mean(p_match_all)), 4) if p_match_all else None,
+        "n_rois": total,
+        "n_pairs": n_pairs,
+    }
+    if res["hit_rate"] is not None:
+        print(
+            f"🔗 Appariement Val : {100 * res['hit_rate']:.1f}% (hasard {100 * res['chance_rate']:.1f}%) "
+            f"| p_match moy={res['mean_match_prob']:.3f} sur {n_pairs} paires",
+            flush=True,
+        )
+    return res
+
+
 @torch.inference_mode()
 def correspondence_hit_rate_on_model(
     model: SiameseRoIXAttnDetector,
@@ -517,48 +595,16 @@ def correspondence_hit_rate_on_model(
         if batch.get("view_a") is None or batch.get("view_b") is None:
             continue
         metas = {int(pair[s]["image_id"]): pair[s] for s in ("view_a", "view_b")}
-        views = {int(batch[s]["image_id"]): batch[s] for s in ("view_a", "view_b")}
-        if len(views) != 2 or any(len(m.get("gt_boxes", [])) != 1 for m in metas.values()):
+        if len(metas) != 2 or any(len(m.get("gt_boxes", [])) != 1 for m in metas.values()):
             continue
-
-        def _gt_resized(iid: int) -> np.ndarray:
-            v = views[iid]
-            nh, nw = v["resized_hw"]
-            g = np.asarray(metas[iid]["gt_boxes"], dtype=np.float32).reshape(-1, 4)
-            sx, sy = nw / float(v["width"]), nh / float(v["height"])
-            return g * np.array([sx, sy, sx, sy], dtype=np.float32)
-
-        used = False
         with torch.amp.autocast("cuda", enabled=amp_enabled and device.type == "cuda", dtype=amp_dtype):
             outs = model.forward_pair(batch["view_a"], batch["view_b"], return_attention=True)
-        for item in outs:
-            diag = (item.get("attention") or {}).get("xattn")
-            if not diag or "top_comp_idx" not in diag:
-                continue
-            p_match_all.append(float(diag["match_prob"].mean().item()))
-            iid = int(item["image_id"])
-            other = next(i for i in views if i != iid)
-            h, c, n = correspondence_hits(
-                diag["roi_boxes_rs"].numpy(), diag["top_comp_idx"].numpy(), diag["comp_boxes_rs"].numpy(),
-                _gt_resized(iid), _gt_resized(other),
-            )
-            hits, chance, total, used = hits + h, chance + c, total + n, used or n > 0
+        h, c, n, pm, used = accumulate_correspondence_pair(pair, batch, outs)
+        hits, chance, total = hits + h, chance + c, total + n
+        p_match_all.extend(pm)
         n_pairs += int(used)
 
-    res = {
-        "hit_rate": round(hits / total, 4) if total else None,
-        "chance_rate": round(chance / total, 4) if total else None,
-        "mean_match_prob": round(float(np.mean(p_match_all)), 4) if p_match_all else None,
-        "n_rois": total,
-        "n_pairs": n_pairs,
-    }
-    if res["hit_rate"] is not None:
-        print(
-            f"🔗 Appariement Val : {100 * res['hit_rate']:.1f}% (hasard {100 * res['chance_rate']:.1f}%) "
-            f"| p_match moy={res['mean_match_prob']:.3f} sur {n_pairs} paires",
-            flush=True,
-        )
-    return res
+    return summarize_correspondence(hits, chance, total, n_pairs, p_match_all)
 
 
 def correspondence_hit_rate(cfg_dict: Dict[str, Any], checkpoint: str) -> Dict[str, Any]:

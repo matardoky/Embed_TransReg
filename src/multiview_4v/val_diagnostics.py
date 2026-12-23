@@ -52,7 +52,8 @@ def _box_iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
     return (inter / np.maximum(aa[:, None] + ab[None, :] - inter, 1e-6)).astype(np.float32)
 from src.multiview_4v.roi_xattn import (
     SiameseRoIXAttnDetector,
-    correspondence_hit_rate_on_model,
+    accumulate_correspondence_pair,
+    summarize_correspondence,
 )
 
 
@@ -692,13 +693,20 @@ def _eval_with_internal_metrics(
 
     dlogit_list: List[float] = []
     roi_samples = []
+    corr_hits, corr_chance, corr_total, corr_pairs = 0, 0.0, 0, 0
+    corr_pm: List[float] = []
     t0 = time.perf_counter()
     total_pairs = len(loader)
     step_log = max(1, int(log_every_pairs))
 
-    for idx, batch in enumerate(loader, start=1):
+    for idx, (pair, batch) in enumerate(zip(pairs, loader), start=1):
         with torch.amp.autocast("cuda", enabled=amp_enabled and device.type == "cuda", dtype=amp_dtype):
             outs = model.forward_pair(batch["view_a"], batch["view_b"], return_attention=collect_internal)
+        if collect_internal:
+            h, c, n, pm, used = accumulate_correspondence_pair(pair, batch, outs)
+            corr_hits, corr_chance, corr_total = corr_hits + h, corr_chance + c, corr_total + n
+            corr_pm.extend(pm)
+            corr_pairs += int(used)
         for item in outs:
             iid = int(item["image_id"])
             inst = item["instances"].to("cpu")
@@ -736,6 +744,10 @@ def _eval_with_internal_metrics(
     internal = {
         "delta_logit_abs_mean": round(float(np.mean(dlogit_list)), 4) if dlogit_list else None,
         "delta_s_spatial_p4": compute_roi_delta_s_auroc(roi_samples) if roi_samples else None,
+        "correspondence_val": (
+            summarize_correspondence(corr_hits, corr_chance, corr_total, corr_pairs, corr_pm)
+            if collect_internal else None
+        ),
     }
     return eval_res, preds_by_id, tgts_all, internal
 
@@ -762,38 +774,37 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     model, val_pairs, _, val_loader, _, search_dirs = _build_eval_model_and_loaders(cfg_dict)
     eval_log_every = max(1, int(cfg_dict.get("eval_log_every_pairs", 50)))
 
-    # 1. Comparaison model_best.pth vs model_final.pth sur Val
+    # 1. Comparaison model_best.pth vs model_final.pth sur Val (collecte les métriques internes dès cette passe)
     ckpt_candidates = [name for name in ("model_best.pth", "model_final.pth") if (out_dir / name).is_file()]
     assert ckpt_candidates, f"❌ Aucun checkpoint (model_best.pth / model_final.pth) trouvé dans {out_dir}"
 
     ckpt_scores: Dict[str, Any] = {}
+    ckpt_runs: Dict[str, Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]] = {}
     best_ckpt_name = ckpt_candidates[0]
     best_ckpt_sel = -1.0
     for cname in ckpt_candidates:
         ck = torch.load(str(out_dir / cname), map_location="cpu", weights_only=False)
         _load_trainable_state_dict(model, ck["model"])
         model.ec_bridge.eval_alpha_scale = 1.0
-        ev_c, _, _, _ = _eval_with_internal_metrics(
+        ev_c, _, tgts_c, int_c = _eval_with_internal_metrics(
             model, val_pairs, val_loader, amp_enabled, amp_dtype,
-            collect_internal=False, log_every_pairs=eval_log_every, desc=f"Val Ckpt {cname}",
+            collect_internal=True, log_every_pairs=eval_log_every, desc=f"Val Ckpt {cname}",
         )
         ckpt_scores[cname] = ev_c["clinical"]
+        ckpt_runs[cname] = (ev_c, tgts_c, int_c)
         if float(ev_c["clinical"]["select_score"]) > best_ckpt_sel:
             best_ckpt_sel = float(ev_c["clinical"]["select_score"])
             best_ckpt_name = cname
 
-    # Recharge le checkpoint gagnant
+    # Recharge le checkpoint gagnant (réutilise directement son résultat Bridge ON + appariement)
     ck_win = torch.load(str(out_dir / best_ckpt_name), map_location="cpu", weights_only=False)
     _load_trainable_state_dict(model, ck_win["model"])
     gates = model.ec_bridge.gate_summary()
     print(f"🏆 Checkpoint Val retenu : {best_ckpt_name} (Select={100*best_ckpt_sel:.2f}%)")
 
-    # 2. Diagnostic causal 3 passes sur Val : Bridge ON (réel + métriques internes), Bridge OFF (0.0), Shuffled
-    model.ec_bridge.eval_alpha_scale = 1.0
-    ev_on, _, tgts_val, internal_on = _eval_with_internal_metrics(
-        model, val_pairs, val_loader, amp_enabled, amp_dtype,
-        collect_internal=True, log_every_pairs=eval_log_every, desc="Val Diag ON",
-    )
+    # 2. Diagnostic causal 3 conditions sur Val : Bridge ON (réutilisé), Bridge OFF (0.0), Shuffled (même résolution exacte)
+    ev_on, tgts_val, internal_on = ckpt_runs[best_ckpt_name]
+    corr_val = internal_on["correspondence_val"]
 
     model.ec_bridge.eval_alpha_scale = 0.0
     ev_off, _, _, _ = _eval_with_internal_metrics(
@@ -805,8 +816,8 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     shuf_pairs = make_shuffled_companion_pairs(val_pairs, seed=int(cfg_dict.get("seed", 42)))
     shuf_ds = IpsilateralPairDataset16Bit(
         shuf_pairs, search_dirs, is_train=False,
-        min_sizes=(int(cfg_dict.get("min_size_test", 800)),),
-        max_size=int(cfg_dict.get("max_size_test", 1333)),
+        min_sizes=tuple(val_loader.dataset.min_sizes),
+        max_size=int(val_loader.dataset.max_size),
         skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
     )
     nw = int(cfg_dict.get("num_workers", min(4, os.cpu_count() or 2)))
@@ -814,10 +825,6 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     ev_shuf, _, _, _ = _eval_with_internal_metrics(
         model, shuf_pairs, shuf_loader, amp_enabled, amp_dtype,
         collect_internal=False, log_every_pairs=eval_log_every, desc="Val Diag Shuffled",
-    )
-
-    corr_val = correspondence_hit_rate_on_model(
-        model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
     )
 
     causal_doc = {
@@ -909,7 +916,11 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     print(f"  • Bridge ON  (réel)     : FROC={100*ev_on['clinical']['froc_mean']:.2f}% | AP50={100*ev_on['clinical']['ap50']:.2f}% | Select={100*ev_on['clinical']['select_score']:.2f}%")
     print(f"  • Bridge OFF (mono)     : FROC={100*ev_off['clinical']['froc_mean']:.2f}% | AP50={100*ev_off['clinical']['ap50']:.2f}% | Select={100*ev_off['clinical']['select_score']:.2f}%")
     print(f"  • Compagne permutée     : FROC={100*ev_shuf['clinical']['froc_mean']:.2f}% | AP50={100*ev_shuf['clinical']['ap50']:.2f}% | Select={100*ev_shuf['clinical']['select_score']:.2f}%")
-    print(f"  • |Δlogit| moyen        : {internal_on['delta_logit_abs_mean']} | λ_s2/s3={gates.get('lambda_s2')}/{gates.get('lambda_s3')}")
+    print(
+        f"  • |Δlogit| moyen        : {internal_on['delta_logit_abs_mean']} "
+        f"| λd={gates.get('lambda_d_s2', gates.get('lambda_s2'))}/{gates.get('lambda_d_s3', gates.get('lambda_s3'))} "
+        f"| λr={gates.get('lambda_r_s2')}/{gates.get('lambda_r_s3')}"
+    )
     ds_cal = density_cal.get("dense_logit_shift") or {}
     if ds_cal:
         print(
@@ -1283,6 +1294,8 @@ class _TTAPairDataset16Bit(Dataset):
         if prep_a is None:
             raise FileNotFoundError(f"Image supervisée introuvable : {pair['view_a']['file_name']}")
         prep_b = _prepare_raw_view_for_tta(pair["view_b"], self.search_dirs, self.skin_erosion_frac)
+        if pair.get("view_b") is not None and prep_b is None:
+            raise FileNotFoundError(f"Image compagne introuvable : {pair['view_b']['file_name']}")
 
         flip_modes = (False, True) if self.hflip else (False,)
         passes: List[Dict[str, Any]] = []
@@ -1370,6 +1383,8 @@ def _collect_tta_views_for_pairs(
     score_thr: float,
     amp_enabled: bool,
     amp_dtype: torch.dtype,
+    base_min_size: Optional[int] = None,
+    base_max_size: Optional[int] = None,
     log_every_pairs: int = 25,
     desc: str = "TTA EC-CrossSE",
 ) -> Dict[str, List[Dict[str, Any]]]:
@@ -1383,8 +1398,8 @@ def _collect_tta_views_for_pairs(
         pairs=pairs,
         search_dirs=search_dirs,
         scales=scales,
-        base_min_size=int(cfg_dict.get("min_size_test", 800)),
-        base_max_size=int(cfg_dict.get("max_size_test", 1333)),
+        base_min_size=int(base_min_size if base_min_size is not None else cfg_dict.get("min_size_test", 800)),
+        base_max_size=int(base_max_size if base_max_size is not None else cfg_dict.get("max_size_test", 1333)),
         hflip=bool(hflip),
         skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
     )
@@ -1497,7 +1512,7 @@ def run_tta_val_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         )
         from src.multiview_4v.train_ec_cross_se import build_siamese_detector
 
-        model, _ = build_siamese_detector(cfg_dict, use_grad_checkpoint_override=False)
+        model, d2_cfg = build_siamese_detector(cfg_dict, use_grad_checkpoint_override=False)
         ck = torch.load(str(out_dir / ckpt_name), map_location="cpu", weights_only=False)
         _load_trainable_state_dict(model, ck["model"])
         model.ec_bridge.eval_alpha_scale = locked_alpha_scale
@@ -1506,6 +1521,8 @@ def run_tta_val_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
             model, val_pairs, search_dirs, cfg_dict,
             scales=scales, hflip=hflip, pre_nms=pre_nms, score_thr=score_thr,
             amp_enabled=amp_enabled, amp_dtype=amp_dtype,
+            base_min_size=int(d2_cfg.INPUT.MIN_SIZE_TEST),
+            base_max_size=int(d2_cfg.INPUT.MAX_SIZE_TEST),
             log_every_pairs=eval_log_every, desc=f"TTA Val {n_views}v",
         )
         _atomic_write_json(cache_path, {
@@ -1662,7 +1679,7 @@ def run_tta_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         )
         from src.multiview_4v.train_ec_cross_se import build_siamese_detector
 
-        model, _ = build_siamese_detector(cfg_dict, use_grad_checkpoint_override=False)
+        model, d2_cfg = build_siamese_detector(cfg_dict, use_grad_checkpoint_override=False)
         ck = torch.load(str(out_dir / ckpt_name), map_location="cpu", weights_only=False)
         _load_trainable_state_dict(model, ck["model"])
         model.ec_bridge.eval_alpha_scale = locked_alpha_scale
@@ -1671,6 +1688,8 @@ def run_tta_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
             model, test_pairs, search_dirs, cfg_dict,
             scales=scales, hflip=hflip, pre_nms=pre_nms, score_thr=score_thr,
             amp_enabled=amp_enabled, amp_dtype=amp_dtype,
+            base_min_size=int(d2_cfg.INPUT.MIN_SIZE_TEST),
+            base_max_size=int(d2_cfg.INPUT.MAX_SIZE_TEST),
             log_every_pairs=eval_log_every, desc=f"TTA Test {n_views}v",
         )
         _atomic_write_json(cache_path, {
