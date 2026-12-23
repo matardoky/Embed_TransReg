@@ -1185,3 +1185,58 @@ def test_roi_xattn_v4_correspondence_hits():
     assert correspondence_hits(rois, np.array([1, 0]), comp, gt_t, gt_c) == (1, 0.5, 1)
     assert correspondence_hits(rois, np.array([0, 0]), comp, gt_t, gt_c) == (0, 0.5, 1)
     assert correspondence_hits(rois, np.array([0, 0]), comp[:1], gt_t, gt_c) == (0, 0.0, 0)
+
+
+def test_detector_presets_and_legacy_default():
+    pytest.importorskip("detectron2")
+    from src.multiview_4v.vitdet_v3_backbone import build_vitdet_v3_cfg
+
+    old = build_vitdet_v3_cfg({"model_arch": "epiroi_match_v3", "device": "cpu"})
+    assert (old.MODEL.ROI_BOX_HEAD.NUM_CONV, old.MODEL.ROI_BOX_HEAD.NUM_FC, old.MODEL.ROI_BOX_HEAD.FC_DIM) == (4, 1, 512)
+    new = build_vitdet_v3_cfg({"model_arch": "mono", "detector_preset": "d2_default", "device": "cpu"})
+    assert (new.MODEL.ROI_BOX_HEAD.NUM_CONV, new.MODEL.ROI_BOX_HEAD.NUM_FC, new.MODEL.ROI_BOX_HEAD.FC_DIM) == (0, 2, 256)
+    assert [list(s) for s in new.MODEL.ANCHOR_GENERATOR.SIZES] == [[32], [64], [128], [256], [512]]
+    assert new.MODEL.ROI_HEADS.NAME == "EpiRoICascadeROIHeads"
+    with pytest.raises(ValueError):
+        build_vitdet_v3_cfg({"detector_preset": "autre", "device": "cpu"})
+
+
+def test_mono_only_never_reads_companion():
+    from types import SimpleNamespace
+    from src.multiview_4v.epiroi_match import EpiRoIMatchCascadeBridge, SiameseEpiRoIMatchDetector
+
+    seen = []
+
+    class _RPN(nn.Module):
+        def forward(self, images, features, gt=None):
+            return ["p"], {}
+
+    class _Heads(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.epiroi_match = EpiRoIMatchCascadeBridge(in_dim=32, proj_dim=16)
+            self._epiroi_ctx = None
+
+        def forward(self, images, features, proposals, targets=None):
+            seen.append(self._epiroi_ctx)
+            return None, {"loss_cls": torch.tensor(0.2)}
+
+    class _Base(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proposal_generator, self.roi_heads = _RPN(), _Heads()
+            self.n_backbone = 0
+
+        def preprocess_image(self, inps):
+            return SimpleNamespace(tensor=inps[0]["image"].unsqueeze(0))
+
+        def backbone(self, x):
+            self.n_backbone += 1
+            return {"p2": x}
+
+    det = SiameseEpiRoIMatchDetector(_Base(), mono_only=True)
+    det.train()
+    gt = SimpleNamespace(to=lambda dev: SimpleNamespace())
+    view = {"image": torch.zeros(6, 8, 8), "height": 8, "width": 8, "supervise": True, "instances": gt}
+    _, n_sup = det.forward_pair(view, {**view, "supervise": False})
+    assert n_sup == 1 and seen == [None] and det.base_detector.n_backbone == 1
