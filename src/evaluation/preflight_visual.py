@@ -32,7 +32,7 @@ def run_preflight_visual_check(
     import matplotlib.pyplot as plt
 
     from src.data.build_4view_manifest import collect_ipsilateral_pairs
-    from src.multiview_4v.ec_cross_se import compute_anatomical_pnl_maps
+    from src.multiview_4v.anatomy_pnl import compute_anatomical_pnl_maps
     from src.multiview_4v.train_ec_cross_se import (
         _compute_resize_hw,
         _resolve_image_path,
@@ -256,8 +256,6 @@ def plot_training_curves_300dpi(
     hist: List[Dict[str, Any]] = json.loads(hist_path.read_text(encoding="utf-8")) if hist_path.is_file() else []
     if hist:
         eps = [r["epoch"] for r in hist]
-        g0 = hist[-1].get("gates") or {}
-        is_epiroi = g0.get("arch") in ("epiroi_match_v3", "roi_xattn_v4")
         fig, axes = plt.subplots(1, 3, figsize=(16, 4.5), dpi=150)
 
         axes[0].plot(eps, [100 * r["froc_mean"] for r in hist], "o-", label="FROC Mean")
@@ -269,23 +267,18 @@ def plot_training_curves_300dpi(
         axes[0].grid(alpha=0.3)
         axes[0].legend()
 
-        if is_epiroi:
-            if "w_norm_s2" in g0:
-                axes[1].plot(eps, [r["gates"].get("w_norm_s2", 0.0) for r in hist], "o-", label="||W_zero_s2||")
-                axes[1].plot(eps, [r["gates"].get("w_norm_s3", 0.0) for r in hist], "s-", label="||W_zero_s3||")
-            else:
-                axes[1].plot(eps, [r["gates"].get("w_norm_zero_cls", 0.0) for r in hist], "o-", label="||W_zero_cls||")
-            axes[1].plot(eps, [r["gates"].get("w_norm_proj", 0.0) for r in hist], "^--", label="||W_proj||")
-            axes[1].set_title("Dynamique EpiRoI-Match (~131k params, s2/s3)")
-        else:
-            axes[1].plot(eps, [r["gates"].get("w_norm_p4", 0.0) for r in hist], "o-", label="w_norm_p4 (ZeroConv)")
-            axes[1].plot(eps, [r["gates"].get("w_norm_p5", 0.0) for r in hist], "s-", label="w_norm_p5 (ZeroConv)")
-            axes[1].plot(eps, [r["gates"].get("gamma_p4", 0.0) for r in hist], "--", label="γ_p4")
-            axes[1].plot(eps, [r["gates"].get("gamma_p5", 0.0) for r in hist], ":", label="γ_p5")
-            axes[1].set_title("Ouverture Pont (w_norm) & Contraste γ")
+        axes[1].plot(eps, [r["gates"].get("w_norm_s2", 0.0) for r in hist], "o-", label="||W_zero_s2||")
+        axes[1].plot(eps, [r["gates"].get("w_norm_s3", 0.0) for r in hist], "s-", label="||W_zero_s3||")
+        ax1_r = axes[1].twinx()
+        ax1_r.plot(eps, [r["gates"].get("lambda_s2", 8.0) for r in hist], "--", color="#fb8c00", label="λ_s2")
+        ax1_r.plot(eps, [r["gates"].get("lambda_s3", 8.0) for r in hist], ":", color="#d81b60", label="λ_s3")
+        ax1_r.set_ylabel("λ (a priori d_PNL)")
+        axes[1].set_title("Dynamique SymRoI-XAttn (~134k params, s2/s3)")
         axes[1].set_xlabel("Époque")
         axes[1].grid(alpha=0.3)
-        axes[1].legend(fontsize=8)
+        h1, l1 = axes[1].get_legend_handles_labels()
+        h2, l2 = ax1_r.get_legend_handles_labels()
+        axes[1].legend(h1 + h2, l1 + l2, fontsize=8)
 
         axes[2].plot(eps, [100 * r.get("cancer_sens_1.0fp", 0.0) for r in hist], "d-", color="#d81b60", label="Can@1FP")
         axes[2].plot(eps, [100 * r.get("cancer_froc_mean", 0.0) for r in hist], "o--", color="#fb8c00", label="CanFROC")

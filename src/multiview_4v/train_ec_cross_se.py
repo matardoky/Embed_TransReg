@@ -38,11 +38,11 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 
 from src.data.build_4view_manifest import collect_ipsilateral_pairs
 from src.evaluation.clinical_froc import compute_ap_and_froc, evaluate_at_fixed_threshold
-from src.multiview_4v.ec_cross_se import (
-    SiameseECCrossSEDetector,
+from src.multiview_4v.anatomy_pnl import (
     compute_anatomical_pnl_maps,
     flip_anatomy_maps_horizontal,
 )
+from src.multiview_4v.roi_xattn import SiameseRoIXAttnDetector
 from src.multiview_4v.vitdet_v3_backbone import build_08f_v3_base_detector
 
 
@@ -411,7 +411,7 @@ def _is_no_decay_param(name: str) -> bool:
     lname = name.lower()
     if lname.endswith(".bias") or ".norm" in lname or "_norm" in lname or "ln" in lname or "gn" in lname or "pre_norm" in lname:
         return True
-    for tok in ("gamma", "alpha", "log_sigma", "log_tau", "td_gate", "spm.g2", "spm.g3", "spm.g4", "pos_embed"):
+    for tok in ("gamma", "null", "td_gate", "spm.g2", "spm.g3", "spm.g4", "pos_embed"):
         if tok in lname:
             return True
     return False
@@ -426,53 +426,31 @@ def build_siamese_detector(
     cfg_dict: Dict[str, Any],
     use_grad_checkpoint_override: Optional[bool] = None,
 ):
-    """Construit le détecteur siamois (`epiroi_match_v3` ou `ec_cross_se_v2`) + `d2_cfg`."""
+    """Construit le détecteur siamois bi-vue `SymRoI-XAttn` + `d2_cfg`."""
     eff_cfg = dict(cfg_dict)
     if use_grad_checkpoint_override is not None:
         eff_cfg["use_grad_checkpoint"] = bool(use_grad_checkpoint_override)
 
     base_det, d2_cfg = build_08f_v3_base_detector(eff_cfg)
-    arch = str(eff_cfg.get("model_arch", "ec_cross_se_v2")).lower()
-    if arch in ("epiroi_match_v3", "roi_xattn_v4"):
-        from src.multiview_4v.epiroi_match import SiameseEpiRoIMatchDetector
-
-        model = SiameseEpiRoIMatchDetector(
-            base_detector=base_det,
-            comp_top_k=int(eff_cfg.get("epiroi_comp_top_k", 64)),
-            drop_view_prob=float(eff_cfg.get("drop_view_prob", 0.15)),
-        )
-    else:
-        model = SiameseECCrossSEDetector(
-            base_detector=base_det,
-            fpn_channels=256,
-            num_heads=int(eff_cfg.get("num_heads", 4)),
-            head_dim=int(eff_cfg.get("head_dim", 64)),
-            gamma_init=float(eff_cfg.get("gamma_init", 0.70)),
-            alpha_init=float(eff_cfg.get("alpha_init", 1.0)),
-            use_out_of_band_contrast=bool(eff_cfg.get("use_out_of_band_contrast", True)),
-            use_grad_checkpoint=bool(eff_cfg.get("use_grad_checkpoint", True)),
-            max_kv_tokens=int(eff_cfg.get("max_kv_tokens", 2048)),
-            bridge_dropout=float(eff_cfg.get("bridge_dropout", 0.10)),
-        )
+    model = SiameseRoIXAttnDetector(
+        base_detector=base_det,
+        comp_top_k=int(eff_cfg.get("comp_top_k", 64)),
+    )
     return model.to(torch.device("cuda" if torch.cuda.is_available() else "cpu")), d2_cfg
 
 
 def build_ec_cross_se_optimizer(model: nn.Module, cfg_dict: Dict[str, Any]) -> torch.optim.AdamW:
-    """Construit AdamW avec LR dédiés (`ec_bridge`/`epiroi_match`, `bridge_scalars` ×10, `head`, `backbone` LoRA + LLRD) et `no_decay` complet."""
+    """Construit AdamW avec LR dédiés (`roi_xattn`, `head`, `backbone` LoRA + LLRD) et `no_decay`."""
     lr_bridge = float(cfg_dict.get("lr_bridge", 3.0e-4))
-    lr_bridge_scalars = float(cfg_dict.get("lr_bridge_scalars", lr_bridge * 10.0))
     lr_head = float(cfg_dict.get("lr_head", 1.5e-4))
     lr_bb = float(cfg_dict.get("lr_backbone", 1.0e-4))
     llrd = float(cfg_dict.get("layer_decay", 0.90))
     wd = float(cfg_dict.get("weight_decay", 0.05))
     depth = int(getattr(model.base_detector.backbone.vit_net, "depth", 24))
-    scalar_tokens = ("raw_gamma", "log_sigma_d", "log_sigma_r", "log_tau")
 
     groups: Dict[Tuple[str, float, float], List[nn.Parameter]] = {}
     for name, p in model.named_parameters():
-        if name.startswith("ec_bridge.") and any(tok in name for tok in scalar_tokens):
-            lr_g, role = lr_bridge_scalars, "bridge_scalars"
-        elif name.startswith("ec_bridge.") or "epiroi_match." in name:
+        if "roi_xattn." in name:
             lr_g, role = lr_bridge, "bridge"
         elif "backbone.vit_net.model.blocks." in name:
             bidx = _block_index_from_name(name)
@@ -482,7 +460,7 @@ def build_ec_cross_se_optimizer(model: nn.Module, cfg_dict: Dict[str, Any]) -> t
             lr_g, role = lr_bb, "backbone"
         else:
             lr_g, role = lr_head, "head"
-        wd_g = 0.0 if (_is_no_decay_param(name) or role == "bridge_scalars") else wd
+        wd_g = 0.0 if _is_no_decay_param(name) else wd
         groups.setdefault((role, round(lr_g, 10), wd_g), []).append(p)
 
     param_groups = [
@@ -766,7 +744,7 @@ def evaluate_predictions_clinical(
 
 @torch.inference_mode()
 def evaluate_model_on_pairs(
-    model: SiameseECCrossSEDetector,
+    model: SiameseRoIXAttnDetector,
     pairs: Sequence[Dict[str, Any]],
     loader: DataLoader,
     amp_enabled: bool = True,
@@ -816,7 +794,7 @@ def _save_preds_json(preds_by_id: Dict[int, Dict[str, Any]], out_path: Path, met
     _atomic_write_json(out_path, {**meta, "preds_by_id": serial})
 
 
-def _extract_trainable_state_dict(model: SiameseECCrossSEDetector) -> Dict[str, torch.Tensor]:
+def _extract_trainable_state_dict(model: SiameseRoIXAttnDetector) -> Dict[str, torch.Tensor]:
     out: Dict[str, torch.Tensor] = {}
     for name, p in model.named_parameters():
         if "backbone.vit_net.model." in name and not ("lora_" in name or ".norm." in name or "pos_embed" in name):
@@ -825,7 +803,7 @@ def _extract_trainable_state_dict(model: SiameseECCrossSEDetector) -> Dict[str, 
     return out
 
 
-def _load_trainable_state_dict(model: SiameseECCrossSEDetector, sd: Dict[str, torch.Tensor]) -> None:
+def _load_trainable_state_dict(model: SiameseRoIXAttnDetector, sd: Dict[str, torch.Tensor]) -> None:
     """Chargement strict : refuse un checkpoint dont les poids ne correspondent pas au modèle."""
     params_map = dict(model.named_parameters())
     expected = set(_extract_trainable_state_dict(model))
@@ -922,12 +900,11 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     search_dirs = [Path(d) for d in cfg_dict["image_search_dirs"]]
     train_pairs = collect_ipsilateral_pairs(cfg_dict["train_exams_json"])
     val_pairs = collect_ipsilateral_pairs(cfg_dict["val_exams_json"])
-    test_pairs = collect_ipsilateral_pairs(cfg_dict["test_exams_json"])
     if smoke_pairs:
         n_s = int(smoke_pairs)
-        train_pairs, val_pairs, test_pairs = train_pairs[:n_s], val_pairs[: max(4, n_s // 2)], test_pairs[: max(4, n_s // 2)]
+        train_pairs, val_pairs = train_pairs[:n_s], val_pairs[: max(4, n_s // 2)]
 
-    print(f"📦 Paires ipsilatérales : Train={len(train_pairs):,} | Val={len(val_pairs):,} | Test={len(test_pairs):,}")
+    print(f"📦 Paires ipsilatérales : Train={len(train_pairs):,} | Val={len(val_pairs):,} (Test Vierge scellé)")
     n_train_sup = sum(int(p["n_supervised"]) for p in train_pairs)
     est_steps_per_ep = max(1, math.ceil(n_train_sup / float(target_views_per_step)))
     total_opt_steps = int(round(total_epochs * est_steps_per_ep))
@@ -949,15 +926,8 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         max_size=max_test_d2,
         skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
     )
-    test_ds = IpsilateralPairDataset16Bit(
-        test_pairs, search_dirs, is_train=False,
-        min_sizes=(min_test_d2,),
-        max_size=max_test_d2,
-        skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
-    )
     num_workers = int(cfg_dict.get("num_workers", min(4, os.cpu_count() or 2)))
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=num_workers, collate_fn=pair_collate_fn)
-    test_loader = DataLoader(test_ds, batch_size=1, shuffle=False, num_workers=num_workers, collate_fn=pair_collate_fn)
 
     # Reprise crash-safe & Early Stopping Stage-Aware (désactivé par défaut pour terminer le cosine 14 ép. comme 08f v3)
     es_grace = float(cfg_dict.get("early_stopping_ft_grace_epochs", 8.0))
@@ -1168,18 +1138,11 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             sec_per_pair = ep_train_time / max(1, ep_pairs_processed)
                             eta_ep = sec_per_pair * max(0, len(train_pairs) - pairs_seen)
                             lr_active = max(
-                                (
-                                    float(pg["lr"])
-                                    for pg in optimizer.param_groups
-                                    if pg.get("role") != "bridge_scalars" and any(p.requires_grad for p in pg["params"])
-                                ),
+                                (float(pg["lr"]) for pg in optimizer.param_groups if any(p.requires_grad for p in pg["params"])),
                                 default=0.0,
                             )
                             g = model.ec_bridge.gate_summary()
-                            if g.get("arch") in ("epiroi_match_v3", "roi_xattn_v4"):
-                                gate_str = f"w_s2/s3: {g['w_norm_s2']:.3f}/{g['w_norm_s3']:.3f}"
-                            else:
-                                gate_str = f"γ4/γ5: {g['gamma_p4']:+.3f}/{g['gamma_p5']:+.3f} | w4: {g['w_norm_p4']:.3f}"
+                            gate_str = f"w_s2/s3: {g['w_norm_s2']:.3f}/{g['w_norm_s3']:.3f} | λ: {g['lambda_s2']:.1f}/{g['lambda_s3']:.1f}"
                             print(
                                 f"[ep {ep_now:.2f}/{total_epochs} | step {global_opt_step}/{total_opt_steps} | pair {pairs_seen}/{len(train_pairs)}] "
                                 f"eta_ep: {_format_eta(eta_ep)} | st={cur_stage} | loss: {step_loss:.3f} (med20: {med_loss:.3f}) | "
@@ -1207,10 +1170,7 @@ def run_ec_cross_se_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             rec = {"epoch": ep_tag, "stage": cur_stage, "global_opt_step": global_opt_step, **cl, "gates": gates}
                             val_history.append(rec)
                             _atomic_write_json(rep_dir / "ec_cross_se_val_history.json", val_history)
-                            if gates.get("arch") in ("epiroi_match_v3", "roi_xattn_v4"):
-                                val_gate_str = f"w_s2/s3={gates['w_norm_s2']:.3f}/{gates['w_norm_s3']:.3f}"
-                            else:
-                                val_gate_str = f"γ4={gates['gamma_p4']:.3f} | w4={gates['w_norm_p4']:.3f}"
+                            val_gate_str = f"w_s2/s3={gates['w_norm_s2']:.3f}/{gates['w_norm_s3']:.3f} | λ={gates['lambda_s2']:.1f}/{gates['lambda_s3']:.1f}"
                             print(
                                 f"📊 [Val @ ep {ep_tag:.2f} | Phase {cur_stage}/2] FROC={100*cl['froc_mean']:.2f}% "
                                 f"| AP50={100*cl['ap50']:.2f}% | Select={100*cl['select_score']:.2f}% "

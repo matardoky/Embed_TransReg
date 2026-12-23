@@ -50,15 +50,17 @@ def _box_iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
     aa = np.maximum(0.0, boxes_a[:, 2] - boxes_a[:, 0]) * np.maximum(0.0, boxes_a[:, 3] - boxes_a[:, 1])
     ab = np.maximum(0.0, boxes_b[:, 2] - boxes_b[:, 0]) * np.maximum(0.0, boxes_b[:, 3] - boxes_b[:, 1])
     return (inter / np.maximum(aa[:, None] + ab[None, :] - inter, 1e-6)).astype(np.float32)
-from src.multiview_4v.ec_cross_se import SiameseECCrossSEDetector
-from src.multiview_4v.vitdet_v3_backbone import build_08f_v3_base_detector
+from src.multiview_4v.roi_xattn import (
+    SiameseRoIXAttnDetector,
+    correspondence_hit_rate_on_model,
+)
 
 
 # ==============================================================================
-# 1. UTILITAIRES PURS (NMS CPU, SHUFFLE CAUSAL, AUROC SPATIAL, PLATT & DENSITÉ)
+# 1. UTILITAIRES PURS (NMS CPU, SHUFFLE CAUSAL, AUROC ROI, PLATT & DENSITÉ)
 # ==============================================================================
 def set_detector_nms_thresh(
-    model: SiameseECCrossSEDetector,
+    model: SiameseRoIXAttnDetector,
     nms_thresh: float,
     topk_per_image: Optional[int] = None,
 ) -> List[Tuple[Any, float, Optional[int]]]:
@@ -225,55 +227,12 @@ def _rank_auroc_np(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float:
     return float(u_stat / (n_pos * n_neg))
 
 
-def compute_spatial_delta_s_auroc(
-    samples: Sequence[Tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[int, int]]],
-) -> Dict[str, Any]:
-    """Mesure le pouvoir discriminant spatial intrinsèque de `ΔS_epi` (tokens GT vs parenchyme sain)."""
-    pos_list: List[np.ndarray] = []
-    neg_list: List[np.ndarray] = []
-    for ds_map, par_mask, gt_boxes, (oh, ow) in samples:
-        if gt_boxes is None or len(gt_boxes) == 0:
-            continue
-        h, w = ds_map.shape[:2]
-        pm = (cv2.resize(par_mask.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR) >= 0.5)
-        gt_mask = np.zeros((h, w), dtype=bool)
-        sx = float(w) / max(float(ow), 1.0)
-        sy = float(h) / max(float(oh), 1.0)
-        for bx in np.asarray(gt_boxes, dtype=np.float32).reshape(-1, 4):
-            x1 = max(0, min(w - 1, int(math.floor(float(bx[0]) * sx))))
-            y1 = max(0, min(h - 1, int(math.floor(float(bx[1]) * sy))))
-            x2 = max(x1 + 1, min(w, int(math.ceil(float(bx[2]) * sx))))
-            y2 = max(y1 + 1, min(h, int(math.ceil(float(bx[3]) * sy))))
-            gt_mask[y1:y2, x1:x2] = True
-        pos_m = gt_mask & pm
-        neg_m = (~gt_mask) & pm
-        if np.any(pos_m) and np.any(neg_m):
-            pos_list.append(ds_map[pos_m].astype(np.float32))
-            neg_list.append(ds_map[neg_m].astype(np.float32))
-
-    if not pos_list or not neg_list:
-        return {"auroc": None, "mean_gt": None, "mean_bg": None, "delta_mean": None, "n_gt_tokens": 0, "n_bg_tokens": 0}
-    pos_all = np.concatenate(pos_list)
-    neg_all = np.concatenate(neg_list)
-    auroc = _rank_auroc_np(pos_all, neg_all)
-    m_gt = float(pos_all.mean())
-    m_bg = float(neg_all.mean())
-    return {
-        "auroc": None if math.isnan(auroc) else round(auroc, 4),
-        "mean_gt": round(m_gt, 4),
-        "mean_bg": round(m_bg, 4),
-        "delta_mean": round(m_gt - m_bg, 4),
-        "n_gt_tokens": int(pos_all.size),
-        "n_bg_tokens": int(neg_all.size),
-    }
-
-
 def compute_roi_delta_s_auroc(
     roi_samples: Sequence[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Tuple[int, int], Tuple[int, int]]],
     iou_pos: float = 0.20,
     iou_neg: float = 0.10,
 ) -> Dict[str, Any]:
-    """AUROC spatial de `ΔS_epi(RoI)` pour `EpiRoI-Match v3` (RoIs `IoU >= 0.20` vs `< 0.10`)."""
+    """AUROC de la correction `delta_logit` sur les RoI (`IoU >= 0.20` vs `< 0.10`)."""
     pos_list: List[np.ndarray] = []
     neg_list: List[np.ndarray] = []
     for boxes_rs, ds_arr, has_in_arr, gt_boxes, (nh, nw), (oh, ow) in roi_samples:
@@ -637,11 +596,9 @@ def build_architect_verdict(causal: Dict[str, Any], gates: Dict[str, Any]) -> Di
     on = causal["bridge_on"]
     off = causal["bridge_off"]
     shuf = causal["shuffled_companion"]
-    res_p4 = causal.get("residual_ratio_p4_mean") or 0.0
     auroc_ds = (causal.get("delta_s_spatial_p4") or {}).get("auroc")
-    is_epiroi = str(gates.get("arch", "")) in ("epiroi_match_v3", "roi_xattn_v4")
-    wn4 = float(gates.get("w_norm_zero_cls", gates.get("w_norm_p4", 0.0))) if is_epiroi else float(gates.get("w_norm_p4", 0.0))
-    wn5 = float(gates.get("w_norm_proj", gates.get("w_norm_p5", 0.0))) if is_epiroi else float(gates.get("w_norm_p5", 0.0))
+    corr = causal.get("correspondence_val") or {}
+    w_zero = float(gates.get("w_norm_zero_cls", 0.0))
     d_logit_abs = float(causal.get("delta_logit_abs_mean") or 0.0)
 
     d_froc_off = float(on["froc_mean"]) - float(off["froc_mean"])
@@ -652,33 +609,30 @@ def build_architect_verdict(causal: Dict[str, Any], gates: Dict[str, Any]) -> Di
     notes: List[str] = []
     status = "READY_FOR_TEST"
 
-    if is_epiroi:
-        if wn4 < 0.01 or (d_logit_abs > 0.0 and d_logit_abs < 1e-3):
-            status = "ITERATE_ARCHITECTURE"
-            notes.append(f"⚠️ Tête EpiRoI-Match encore timide (||W_zero_cls||={wn4:.4f}, |Δlogit|={d_logit_abs:.4f}) -> vérifiez lr_bridge ou la perte auxiliaire.")
-    elif max(wn4, wn5) < 0.05 or res_p4 < 0.02:
+    if w_zero < 0.01 or (d_logit_abs > 0.0 and d_logit_abs < 1e-3):
         status = "ITERATE_ARCHITECTURE"
-        notes.append(f"⚠️ Pont encore très timide (w_norm={max(wn4, wn5):.3f}, ||ΔF||/||F_T||={100*res_p4:.1f}%) -> envisagez LR_BRIDGE=6e-4 ou Phase 1 (LP) plus longue.")
-    if status != "ITERATE_ARCHITECTURE":
-        if d_sel_shuf <= 0.001:
-            status = "WARN_CHECK_BEFORE_TEST"
-            notes.append(f"⚠️ Bridge ON ({100*on['select_score']:.2f}%) ≈ Shuffled ({100*shuf['select_score']:.2f}%) : vérifiez si la géométrie PNL (Étape 3.5) est exploitée ou ajustez band_in/band_out.")
-        else:
-            notes.append(f"✅ Signal causal multi-vues confirmé : ON ({100*on['select_score']:.2f}%) > Shuffled ({100*shuf['select_score']:.2f}%) [+{100*d_sel_shuf:.2f} pt].")
+        notes.append(f"⚠️ Module SymRoI-XAttn encore timide (||W_zero_cls||={w_zero:.4f}, |Δlogit|={d_logit_abs:.4f}) -> vérifiez lr_bridge.")
+    elif d_sel_shuf <= 0.001:
+        status = "WARN_CHECK_BEFORE_TEST"
+        notes.append(f"⚠️ Bridge ON ({100*on['select_score']:.2f}%) ≈ Shuffled ({100*shuf['select_score']:.2f}%) : vérifiez l'appariement PNL.")
+    else:
+        notes.append(f"✅ Signal causal bi-vue confirmé : ON ({100*on['select_score']:.2f}%) > Shuffled ({100*shuf['select_score']:.2f}%) [+{100*d_sel_shuf:.2f} pt].")
 
     if d_froc_off > 0.005 and d_ap50_off < -0.008:
         if status == "READY_FOR_TEST":
             status = "WARN_CHECK_BEFORE_TEST"
-        notes.append(f"⚠️ FROC monte (+{100*d_froc_off:.2f} pt vs OFF) mais AP50 recule ({100*d_ap50_off:.2f} pt) -> testez alpha_scale < 1.0 ou EC-CrossSE sur la branche cls RoI en v2.")
+        notes.append(f"⚠️ FROC monte (+{100*d_froc_off:.2f} pt vs OFF) mais AP50 recule ({100*d_ap50_off:.2f} pt) -> alpha_scale < 1.0 recommandé.")
     elif d_sel_off > 0.0:
-        notes.append(f"✅ Gain net sur Val vs Bridge OFF : ΔFROC={100*d_froc_off:+.2f} pt | ΔAP50={100*d_ap50_off:+.2f} pt | ΔSelect={100*d_sel_off:+.2f} pt.")
+        notes.append(f"✅ Gain net sur Val vs OFF : ΔFROC={100*d_froc_off:+.2f} pt | ΔAP50={100*d_ap50_off:+.2f} pt | ΔSelect={100*d_sel_off:+.2f} pt.")
     else:
         if status == "READY_FOR_TEST":
             status = "WARN_CHECK_BEFORE_TEST"
-        notes.append(f"⚠️ Gain Select vs Bridge OFF faible ou négatif ({100*d_sel_off:+.2f} pt) — inspectez l'audit C/D et Healthy_Spec avant de lancer Test Vierge.")
+        notes.append(f"⚠️ Gain Select vs OFF faible ou négatif ({100*d_sel_off:+.2f} pt) — inspectez l'audit C/D et Healthy_Spec avant Test Vierge.")
 
     if auroc_ds is not None:
-        notes.append(f"🔎 Pouvoir discriminant intrinsèque ΔS_epi (p4, GT vs parenchyme sain) : AUROC = {auroc_ds:.4f}.")
+        notes.append(f"🔎 Pouvoir discriminant Δlogit cross-vue (GT vs fond) : AUROC = {auroc_ds:.4f}.")
+    if corr.get("hit_rate") is not None:
+        notes.append(f"🔗 Appariement top-1 Val : {100*corr['hit_rate']:.1f}% (hasard {100*corr['chance_rate']:.1f}%, p_match={corr['mean_match_prob']:.3f}).")
     return {"status": status, "notes": notes}
 
 
@@ -715,14 +669,14 @@ def _build_eval_model_and_loaders(cfg_dict: Dict[str, Any]):
 
 @torch.inference_mode()
 def _eval_with_internal_metrics(
-    model: SiameseECCrossSEDetector,
+    model: SiameseRoIXAttnDetector,
     pairs: Sequence[Dict[str, Any]],
     loader: DataLoader,
     amp_enabled: bool,
     amp_dtype: torch.dtype,
     collect_internal: bool = False,
     log_every_pairs: int = 50,
-    desc: str = "Val Diag EC-CrossSE",
+    desc: str = "Val Diag SymRoI-XAttn",
 ):
     from src.multiview_4v.train_ec_cross_se import (
         _collect_supervised_targets_from_pairs,
@@ -736,8 +690,7 @@ def _eval_with_internal_metrics(
     tgts_all = _collect_supervised_targets_from_pairs(pairs)
     gt_by_id = {int(t["image_id"]): t for t in tgts_all}
 
-    r4_list, r5_list, dlogit_list = [], [], []
-    ds_samples = []
+    dlogit_list: List[float] = []
     roi_samples = []
     t0 = time.perf_counter()
     total_pairs = len(loader)
@@ -755,30 +708,18 @@ def _eval_with_internal_metrics(
 
             if collect_internal and item.get("attention") is not None:
                 att = item["attention"]
-                if "delta_ratio_p4" in att:
-                    r4_list.append(float(att["delta_ratio_p4"]))
-                if "delta_ratio_p5" in att:
-                    r5_list.append(float(att["delta_ratio_p5"]))
                 if "delta_logit_abs_mean" in att:
                     dlogit_list.append(float(att["delta_logit_abs_mean"]))
-                p4a = att.get("p4")
                 v_match = batch["view_a"] if int(batch["view_a"]["image_id"]) == iid else batch["view_b"]
                 tg = gt_by_id.get(iid)
-                if p4a and not p4a.get("empty", True) and v_match is not None and tg is not None and len(tg["boxes"]) > 0:
-                    ds_samples.append((
-                        p4a["delta_s_map"].numpy(),
-                        v_match["anatomy"]["parenchyma_mask"],
-                        tg["boxes"],
-                        (int(v_match["height"]), int(v_match["width"])),
-                    ))
-                ep_d = att.get("epiroi")
-                if ep_d is not None and v_match is not None and tg is not None and len(tg["boxes"]) > 0:
+                xd = att.get("xattn")
+                if xd is not None and v_match is not None and tg is not None and len(tg["boxes"]) > 0:
                     roi_samples.append((
-                        ep_d["roi_boxes_rs"].numpy(),
-                        ep_d["delta_s"].numpy(),
-                        ep_d["has_in"].numpy(),
+                        xd["roi_boxes_rs"].numpy(),
+                        xd["delta_s"].numpy(),
+                        xd["has_in"].numpy(),
                         tg["boxes"],
-                        tuple(ep_d["resized_hw"]),
+                        tuple(xd["resized_hw"]),
                         (int(v_match["height"]), int(v_match["width"])),
                     ))
 
@@ -792,16 +733,9 @@ def _eval_with_internal_metrics(
                 print(f"[{desc}] {idx}/{total_pairs} | {sec_per_pair:.2f}s/pair | ETA: {_format_eta(eta_s)}", flush=True)
 
     eval_res = evaluate_predictions_clinical(tgts_all, preds_by_id)
-    delta_s_diag = (
-        compute_roi_delta_s_auroc(roi_samples)
-        if roi_samples
-        else (compute_spatial_delta_s_auroc(ds_samples) if collect_internal else None)
-    )
     internal = {
-        "residual_ratio_p4_mean": round(float(np.mean(r4_list)), 4) if r4_list else None,
-        "residual_ratio_p5_mean": round(float(np.mean(r5_list)), 4) if r5_list else None,
         "delta_logit_abs_mean": round(float(np.mean(dlogit_list)), 4) if dlogit_list else None,
-        "delta_s_spatial_p4": delta_s_diag,
+        "delta_s_spatial_p4": compute_roi_delta_s_auroc(roi_samples) if roi_samples else None,
     }
     return eval_res, preds_by_id, tgts_all, internal
 
@@ -882,16 +816,19 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         collect_internal=False, log_every_pairs=eval_log_every, desc="Val Diag Shuffled",
     )
 
+    corr_val = correspondence_hit_rate_on_model(
+        model, val_pairs, val_loader, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
+    )
+
     causal_doc = {
         "checkpoint": best_ckpt_name,
         "ckpt_comparison": ckpt_scores,
         "bridge_on": ev_on["clinical"],
         "bridge_off": ev_off["clinical"],
         "shuffled_companion": ev_shuf["clinical"],
-        "residual_ratio_p4_mean": internal_on["residual_ratio_p4_mean"],
-        "residual_ratio_p5_mean": internal_on["residual_ratio_p5_mean"],
         "delta_logit_abs_mean": internal_on["delta_logit_abs_mean"],
         "delta_s_spatial_p4": internal_on["delta_s_spatial_p4"],
+        "correspondence_val": corr_val,
         "gates": gates,
     }
     causal_doc["architect_verdict"] = build_architect_verdict(causal_doc, gates)
@@ -972,7 +909,7 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     print(f"  • Bridge ON  (réel)     : FROC={100*ev_on['clinical']['froc_mean']:.2f}% | AP50={100*ev_on['clinical']['ap50']:.2f}% | Select={100*ev_on['clinical']['select_score']:.2f}%")
     print(f"  • Bridge OFF (mono)     : FROC={100*ev_off['clinical']['froc_mean']:.2f}% | AP50={100*ev_off['clinical']['ap50']:.2f}% | Select={100*ev_off['clinical']['select_score']:.2f}%")
     print(f"  • Compagne permutée     : FROC={100*ev_shuf['clinical']['froc_mean']:.2f}% | AP50={100*ev_shuf['clinical']['ap50']:.2f}% | Select={100*ev_shuf['clinical']['select_score']:.2f}%")
-    print(f"  • Ratio résiduel ||ΔF||/||F_T|| : p4={internal_on['residual_ratio_p4_mean']} | p5={internal_on['residual_ratio_p5_mean']}")
+    print(f"  • |Δlogit| moyen        : {internal_on['delta_logit_abs_mean']} | λ_s2/s3={gates.get('lambda_s2')}/{gates.get('lambda_s3')}")
     ds_cal = density_cal.get("dense_logit_shift") or {}
     if ds_cal:
         print(
@@ -1239,7 +1176,7 @@ def _prepare_raw_view_for_tta(
     skin_erosion_frac: float = 0.03,
 ) -> Optional[Dict[str, Any]]:
     """Lit un cliché 16-bit une seule fois et précalcule canaux `dual_16bit` pleine rés. + anatomie/flip."""
-    from src.multiview_4v.ec_cross_se import compute_anatomical_pnl_maps, flip_anatomy_maps_horizontal
+    from src.multiview_4v.anatomy_pnl import compute_anatomical_pnl_maps, flip_anatomy_maps_horizontal
     from src.multiview_4v.train_ec_cross_se import _resolve_image_path
 
     if vmeta is None:
@@ -1423,7 +1360,7 @@ def _resolve_tta_ckpt_and_alpha(
 
 @torch.inference_mode()
 def _collect_tta_views_for_pairs(
-    model: SiameseECCrossSEDetector,
+    model: SiameseRoIXAttnDetector,
     pairs: Sequence[Dict[str, Any]],
     search_dirs: Sequence[Path],
     cfg_dict: Dict[str, Any],

@@ -1,35 +1,68 @@
-"""`RoI-XAttn` (`v4`) : cross-attention `RoI <-> RoI` façon TransReg avec a priori `d_PNL` souple.
+"""`SymRoI-XAttn` — Architecture bi-vue `CC <-> MLO` minimale sur Detectron2 `CascadeROIHeads`.
 
-- Les RoI cibles interrogent les propositions compagnes (les deux sens CC <-> MLO).
-- Biais géométrique `- lambda * |Δd_PNL|` (lambda appris), sans seuil in-band / out-of-band.
-- Jeton « aucune correspondance » : la RoI peut ignorer l'autre vue.
-- **Aucune supervision d'appariement** : seules les pertes de détection entraînent le module.
-- Correction du seul logit de classe, initialisée à zéro ; boîtes 100 % mono-vue.
-
-Réutilise le câblage de `EpiRoICascadeROIHeads` (têtes indépendantes s2/s3, compagnon sans gradient).
+Choix dimensionnés pour EMBED (`2 044` paires, DINOv2 ViT-L/14 SSL + FPN + Cascade R-CNN) :
+- **100 % bi-vue** : backbone, FPN `p2..p6` et RPN strictement siamois et partagés entre `CC` et `MLO`.
+- **Cross-attention symétrique `RoI <-> RoI`** aux étages `s2` et `s3` (`~134k` params au total pour `FC_DIM=256`) :
+  projection `qk_proj` partagée (`sim(CC, MLO) == sim(MLO, CC)`), `v_proj`, `LayerNorm`, stop-gradient compagnon `top-64`.
+- **A priori `d_PNL` souple `-lambda * |Δd_PNL|`** + jeton « aucune correspondance » calibré (`null_key` + `null_bias`,
+  initialisé à `log(8)` et exclu du weight decay pour équilibrer `p_match` face aux 64 propositions compagnes).
+- **Zéro fuite mono-vue** : `zero_cls` ne reçoit que `[ctx, q * ctx, p_match, exp_dd]` (si aucun compagnon ne matche,
+  le vecteur tend vers une constante indépendante de `h_t` -> impossible de tricher en mono-vue).
+- **Boîtes 100 % natives Detectron2 (`smooth_l1`)** ; aucune perte auxiliaire fragile.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 
-from src.multiview_4v.epiroi_match import EpiRoIMatchCascadeBridge
+ARCH_NAME = "sym_roi_xattn"
 
-ARCH_NAME = "roi_xattn_v4"
+
+def sample_boxes_d_pnl_and_mask(
+    boxes_xyxy: torch.Tensor,
+    resized_hw: Tuple[int, int],
+    anat: Dict[str, Any],
+    use_kv_mask: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Échantillonne `d_pnl_map` et le masque parenchymateux aux centres des boîtes."""
+    device = boxes_xyxy.device
+    if int(boxes_xyxy.shape[0]) == 0:
+        return (
+            torch.zeros((0,), dtype=torch.float32, device=device),
+            torch.zeros((0,), dtype=torch.bool, device=device),
+        )
+    d_map = np.ascontiguousarray(anat["d_pnl_map"], dtype=np.float32)
+    m_map = np.ascontiguousarray(anat["kv_eroded_mask" if use_kv_mask else "parenchyma_mask"], dtype=np.float32)
+    sh, sw = d_map.shape[:2]
+    nh, nw = max(int(resized_hw[0]), 1), max(int(resized_hw[1]), 1)
+
+    b = boxes_xyxy.detach().float()
+    ix = torch.round(0.5 * (b[:, 0] + b[:, 2]) * (float(sw) / float(nw))).long().clamp_(0, sw - 1)
+    iy = torch.round(0.5 * (b[:, 1] + b[:, 3]) * (float(sh) / float(nh))).long().clamp_(0, sh - 1)
+
+    d_t = torch.from_numpy(d_map).to(device=device, dtype=torch.float32, non_blocking=True)
+    m_t = torch.from_numpy(m_map).to(device=device, dtype=torch.float32, non_blocking=True)
+    return d_t[iy, ix], m_t[iy, ix] >= 0.5
 
 
 class RoIXAttnHead(nn.Module):
-    """Une tête de cross-attention RoI pour un étage du Cascade."""
+    """Tête de cross-attention symétrique `RoI <-> RoI` (~67k params pour `in_dim=256`)."""
 
-    # Lambda = lambda0 * exp(SCALE * gamma_d) : toujours positif, mobile aux LR usuels.
     LAMBDA_PARAM_SCALE = 3.0
 
-    def __init__(self, in_dim: int = 512, proj_dim: int = 128, num_heads: int = 4, lambda_init: float = 8.0):
+    def __init__(
+        self,
+        in_dim: int = 256,
+        proj_dim: int = 128,
+        num_heads: int = 4,
+        lambda_init: float = 8.0,
+        null_bias_init: float = math.log(8.0),
+    ):
         super().__init__()
         if proj_dim % num_heads != 0:
             raise ValueError(f"proj_dim={proj_dim} doit être divisible par num_heads={num_heads}")
@@ -37,17 +70,19 @@ class RoIXAttnHead(nn.Module):
         self.head_dim = int(proj_dim) // int(num_heads)
         self.lambda_init = float(lambda_init)
 
-        self.q_proj = nn.Linear(in_dim, proj_dim, bias=False)
-        self.k_proj = nn.Linear(in_dim, proj_dim, bias=False)
+        # Projection Q/K partagée (symétrie CC <-> MLO, -33 % de paramètres)
+        self.qk_proj = nn.Linear(in_dim, proj_dim, bias=False)
         self.v_proj = nn.Linear(in_dim, proj_dim, bias=False)
-        self.q_norm = nn.LayerNorm(proj_dim)
-        self.k_norm = nn.LayerNorm(proj_dim)
+        self.qk_norm = nn.LayerNorm(proj_dim)
         self.v_norm = nn.LayerNorm(proj_dim)
-        self.null_key = nn.Parameter(torch.randn(self.num_heads, self.head_dim) * 0.02)
-        self.gamma_d = nn.Parameter(torch.zeros(self.num_heads))  # nom « gamma » -> sans weight decay
 
-        # [contexte, q * contexte, q * P(aucune), P(appariement), |Δd| attendu]
-        self.zero_cls = nn.Linear(3 * proj_dim + 2, 1, bias=True)
+        # Jeton « aucune correspondance » + biais géométrique (tous deux sans weight decay)
+        self.null_key = nn.Parameter(torch.randn(self.num_heads, self.head_dim) * 0.02)
+        self.null_bias = nn.Parameter(torch.full((self.num_heads,), float(null_bias_init)))
+        self.gamma_d = nn.Parameter(torch.zeros(self.num_heads))
+
+        # Entrée strictement cross-vue : [ctx, q * ctx, p_match, exp_dd] (zéro fuite mono-vue)
+        self.zero_cls = nn.Linear(2 * proj_dim + 2, 1, bias=True)
         nn.init.zeros_(self.zero_cls.weight)
         nn.init.zeros_(self.zero_cls.bias)
 
@@ -69,32 +104,32 @@ class RoIXAttnHead(nn.Module):
 
         n_c = int(h_c.shape[0])
         H, D = self.num_heads, self.head_dim
-        # fp32 pour la stabilité en AMP
-        q = self.q_norm(self.q_proj(h_t.float()))
-        k = self.k_norm(self.k_proj(h_c.float())).view(n_c, H, D).transpose(0, 1)  # (H, N_c, D)
+        # fp32 pour une stabilité parfaite en AMP
+        q = self.qk_norm(self.qk_proj(h_t.float()))
+        k = self.qk_norm(self.qk_proj(h_c.float())).view(n_c, H, D).transpose(0, 1)  # (H, N_c, D)
         v = self.v_norm(self.v_proj(h_c.float())).view(n_c, H, D).transpose(0, 1)
-        qh = q.view(n_t, H, D).transpose(0, 1)                                     # (H, N_t, D)
+        qh = q.view(n_t, H, D).transpose(0, 1)                                      # (H, N_t, D)
 
-        diff_d = (d_t.float().unsqueeze(1) - d_c.float().unsqueeze(0)).abs()       # (N_t, N_c)
+        diff_d = (d_t.float().unsqueeze(1) - d_c.float().unsqueeze(0)).abs()        # (N_t, N_c)
         lam = self.distance_lambda().view(H, 1, 1)
         logits = torch.matmul(qh, k.transpose(1, 2)) / math.sqrt(D) - lam * diff_d.unsqueeze(0)
-        null = (qh * self.null_key.float().unsqueeze(1)).sum(-1, keepdim=True) / math.sqrt(D)  # (H, N_t, 1)
+        null = (qh * self.null_key.float().unsqueeze(1)).sum(-1, keepdim=True) / math.sqrt(D)
+        null = null + self.null_bias.float().view(H, 1, 1)
+
         attn = torch.softmax(torch.cat([logits, null], dim=-1), dim=-1)
-        attn_c = attn[..., :n_c]                                                   # (H, N_t, N_c)
+        attn_c = attn[..., :n_c]                                                    # (H, N_t, N_c)
 
         ctx = torch.matmul(attn_c, v).transpose(0, 1).reshape(n_t, H * D)
-        attn_mean = attn_c.mean(0)                                                 # (N_t, N_c)
+        attn_mean = attn_c.mean(0)                                                  # (N_t, N_c)
         p_match = attn_mean.sum(-1)
-        exp_dd = (attn_mean * diff_d).sum(-1) / p_match.clamp_min(1e-6)
+        # Distance attendue bornée et monotone : tend vers 1.0 si aucun compagnon ne matche
+        exp_dd = (attn_mean * diff_d).sum(-1) + (1.0 - p_match)
 
-        feat = torch.cat(
-            [ctx, q * ctx, q * (1.0 - p_match).unsqueeze(-1), p_match.unsqueeze(-1), exp_dd.unsqueeze(-1)], dim=-1
-        )
+        feat = torch.cat([ctx, q * ctx, p_match.unsqueeze(-1), exp_dd.unsqueeze(-1)], dim=-1)
         delta_logit = self.zero_cls(feat.to(self.zero_cls.weight.dtype)).squeeze(-1).float() * scale
 
         return delta_logit.to(h_t.dtype), {
             "empty": False,
-            # Pas de contraste en v4 : les diagnostics « delta_s » évaluent la correction elle-même.
             "delta_s": delta_logit,
             "has_in": torch.ones_like(delta_logit, dtype=torch.bool),
             "delta_logit_abs_mean": float(delta_logit.detach().abs().mean().item()),
@@ -102,33 +137,39 @@ class RoIXAttnHead(nn.Module):
             "top_comp_idx": attn_mean.detach().argmax(dim=-1),
         }
 
-    @staticmethod
-    def pairwise_ranking_loss(*_args: Any, **_kwargs: Any) -> None:
-        """Volontairement aucune perte auxiliaire : correspondance apprise implicitement."""
-        return None
 
-
-class RoIXAttnCascadeBridge(EpiRoIMatchCascadeBridge):
-    """Conteneur des têtes `v4`, même interface que le pont `v3`."""
+class RoIXAttnCascadeBridge(nn.Module):
+    """Têtes indépendantes `SymRoI-XAttn` pour les étages `s2` et `s3` du Cascade R-CNN."""
 
     def __init__(
         self,
         num_active_stages: int = 2,
-        in_dim: int = 512,
+        in_dim: int = 256,
         proj_dim: int = 128,
         num_heads: int = 4,
         lambda_init: float = 8.0,
     ):
-        nn.Module.__init__(self)
+        super().__init__()
         self.heads = nn.ModuleList(
             [RoIXAttnHead(in_dim, proj_dim, num_heads, lambda_init) for _ in range(max(1, int(num_active_stages)))]
         )
         self.eval_alpha_scale: float = 1.0
 
+    def forward_stage(
+        self,
+        stage_offset: int,
+        h_t: torch.Tensor,
+        d_t: torch.Tensor,
+        h_c: Optional[torch.Tensor],
+        d_c: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        return self.heads[int(stage_offset)](h_t, d_t, h_c, d_c, eval_alpha_scale=self.eval_alpha_scale)
+
     def gate_summary(self) -> Dict[str, Any]:
         z = [float(h.zero_cls.weight.detach().float().norm().item()) for h in self.heads]
-        p = [float(h.q_proj.weight.detach().float().norm().item()) for h in self.heads]
+        p = [float(h.qk_proj.weight.detach().float().norm().item()) for h in self.heads]
         lam = [float(h.distance_lambda().detach().mean().item()) for h in self.heads]
+        nb = [float(h.null_bias.detach().float().mean().item()) for h in self.heads]
         return {
             "arch": ARCH_NAME,
             "w_norm_s2": round(z[0], 5),
@@ -137,7 +178,262 @@ class RoIXAttnCascadeBridge(EpiRoIMatchCascadeBridge):
             "w_norm_proj": round(sum(p) / len(p), 5),
             "lambda_s2": round(lam[0], 3),
             "lambda_s3": round(lam[1] if len(lam) > 1 else lam[0], 3),
+            "null_bias_s2": round(nb[0], 3),
+            "null_bias_s3": round(nb[1] if len(nb) > 1 else nb[0], 3),
         }
+
+
+def register_roixattn_cascade_roi_heads() -> None:
+    """Enregistre `RoIXAttnCascadeROIHeads` une seule fois dans le registre Detectron2."""
+    from detectron2.modeling import ROI_HEADS_REGISTRY
+    from detectron2.modeling.roi_heads.cascade_rcnn import CascadeROIHeads
+    try:
+        from detectron2.modeling.roi_heads.cascade_rcnn import _ScaleGradient
+    except ImportError:
+        _ScaleGradient = None
+
+    if "RoIXAttnCascadeROIHeads" in ROI_HEADS_REGISTRY:
+        return
+
+    @ROI_HEADS_REGISTRY.register()
+    class RoIXAttnCascadeROIHeads(CascadeROIHeads):
+        """Extension minimale de `CascadeROIHeads` : boîtes intactes, `Cls` enrichi par `SymRoI-XAttn`."""
+
+        def __init__(self, cfg, input_shape):
+            super().__init__(cfg, input_shape)
+            xcfg = cfg.MODEL.ROI_XATTN
+            self.roi_xattn = RoIXAttnCascadeBridge(
+                num_active_stages=max(1, self.num_cascade_stages - 1),
+                in_dim=int(cfg.MODEL.ROI_BOX_HEAD.FC_DIM),
+                proj_dim=int(xcfg.PROJ_DIM),
+                num_heads=int(xcfg.NUM_HEADS),
+                lambda_init=float(xcfg.LAMBDA_INIT),
+            )
+            self._xattn_ctx: Optional[Dict[str, Any]] = None
+            self._last_eval_diag: Optional[Dict[str, Any]] = None
+
+        def _forward_box(self, features, proposals, targets=None):
+            self._last_eval_diag = None
+            return super()._forward_box(features, proposals, targets)
+
+        def _run_stage(self, features, proposals, stage):
+            from detectron2.structures import Boxes
+
+            box_features = self.box_pooler(features, [x.proposal_boxes for x in proposals])
+            if self.training and _ScaleGradient is not None:
+                box_features = _ScaleGradient.apply(box_features, 1.0 / self.num_cascade_stages)
+            box_features = self.box_head[stage](box_features)
+            scores, proposal_deltas = self.box_predictor[stage](box_features)
+
+            ctx = self._xattn_ctx
+            if stage >= 1 and ctx is not None and len(proposals) == 1:
+                comp_boxes_t: torch.Tensor = ctx["comp_boxes"]
+                if comp_boxes_t.shape[0] > 0 and box_features.shape[0] > 0:
+                    comp_feat_list = [ctx["comp_features"][f] for f in self.box_in_features]
+                    with torch.no_grad():
+                        h_c = self.box_head[stage](self.box_pooler(comp_feat_list, [Boxes(comp_boxes_t)]))
+                    t_boxes = proposals[0].proposal_boxes.tensor
+                    d_t, _ = sample_boxes_d_pnl_and_mask(
+                        t_boxes, ctx["target_resized_hw"], ctx["target_anatomy"], use_kv_mask=False
+                    )
+                    delta_logit, aux = self.roi_xattn.forward_stage(stage - 1, box_features, d_t, h_c, ctx["comp_d_pnl"])
+                    if not aux.get("empty", True):
+                        scores = scores.clone()
+                        scores[:, 0] = scores[:, 0] + delta_logit.to(scores.dtype)
+                        if (not self.training) and bool(ctx.get("collect_diag", False)) and stage == (self.num_cascade_stages - 1):
+                            self._last_eval_diag = {
+                                "roi_boxes_rs": t_boxes.detach().float().cpu(),
+                                "delta_s": aux["delta_s"].detach().float().cpu(),
+                                "has_in": aux["has_in"].detach().cpu(),
+                                "delta_logit_abs_mean": float(aux["delta_logit_abs_mean"]),
+                                "resized_hw": tuple(int(v) for v in ctx["target_resized_hw"]),
+                                "top_comp_idx": aux["top_comp_idx"].cpu(),
+                                "match_prob": aux["match_prob"].float().cpu(),
+                                "comp_boxes_rs": comp_boxes_t.detach().float().cpu(),
+                            }
+            return scores, proposal_deltas
+
+
+class SiameseRoIXAttnDetector(nn.Module):
+    """Détecteur siamois 100 % bi-vue (`CC <-> MLO`) : Backbone/FPN/RPN Detectron2 + `RoIXAttnCascadeROIHeads`."""
+
+    def __init__(self, base_detector: nn.Module, comp_top_k: int = 64):
+        super().__init__()
+        self.base_detector = base_detector
+        self.comp_top_k = max(1, int(comp_top_k))
+        self.current_stage_idx = 1
+
+    @property
+    def ec_bridge(self) -> RoIXAttnCascadeBridge:
+        return self.base_detector.roi_heads.roi_xattn
+
+    @property
+    def device(self) -> torch.device:
+        return next(self.ec_bridge.parameters()).device
+
+    def configure_training_stage(self, stage_idx: int) -> Dict[str, int]:
+        """Protocole LP-FT en 2 phases : Phase 1 = DINOv2 gelé, Phase 2 = LoRA 5..23 + MLP 16..23."""
+        assert stage_idx in (1, 2), f"stage_idx invalide : {stage_idx} (attendu 1=LP ou 2=FT)"
+        self.current_stage_idx = stage_idx
+
+        bb = self.base_detector.backbone
+        for mod in (bb.spm, bb.lat2, bb.lat3, bb.lat4, bb.lat5_pre, bb.lat5_down, bb.ref2, bb.ref3, bb.ref4, bb.ref5, bb.vit_net.level_norms):
+            if mod is not None:
+                for p in mod.parameters():
+                    p.requires_grad = True
+        for gn in ("td_gate2", "td_gate3", "td_gate4"):
+            if hasattr(bb, gn):
+                getattr(bb, gn).requires_grad = True
+        for mod in (self.base_detector.proposal_generator, self.base_detector.roi_heads):
+            for p in mod.parameters():
+                p.requires_grad = True
+        bb.set_progressive_freeze_stage(None if stage_idx == 1 else 5)
+
+        n_train = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        n_total = sum(p.numel() for p in self.parameters())
+        return {"trainable": int(n_train), "total": int(n_total)}
+
+    def _run_backbone_single(self, view: Dict[str, Any], no_grad: bool = False):
+        inp = {"image": view["image"].to(self.device), "height": view["height"], "width": view["width"]}
+        if no_grad:
+            with torch.no_grad():
+                images = self.base_detector.preprocess_image([inp])
+                feats = self.base_detector.backbone(images.tensor)
+        else:
+            images = self.base_detector.preprocess_image([inp])
+            feats = self.base_detector.backbone(images.tensor)
+        return images, feats
+
+    def _extract_comp_ctx(
+        self,
+        comp_proposals,
+        comp_features: Dict[str, torch.Tensor],
+        comp_view: Dict[str, Any],
+        target_view: Dict[str, Any],
+        collect_diag: bool = False,
+    ) -> Dict[str, Any]:
+        inst = comp_proposals[0]
+        boxes = inst.proposal_boxes.tensor.detach()
+        if boxes.shape[0] > 0:
+            _, valid_kv = sample_boxes_d_pnl_and_mask(boxes, comp_view["resized_hw"], comp_view["anatomy"], use_kv_mask=True)
+            if bool(valid_kv.any().item()):
+                boxes = boxes[valid_kv]
+                scores_obj = inst.objectness_logits.detach()[valid_kv] if hasattr(inst, "objectness_logits") else None
+            else:
+                boxes, scores_obj = boxes[:0], None
+            if boxes.shape[0] > self.comp_top_k:
+                boxes = boxes[torch.topk(scores_obj, k=self.comp_top_k).indices] if scores_obj is not None else boxes[: self.comp_top_k]
+        d_c, _ = sample_boxes_d_pnl_and_mask(boxes, comp_view["resized_hw"], comp_view["anatomy"], use_kv_mask=False)
+        return {
+            "comp_boxes": boxes,
+            "comp_d_pnl": d_c,
+            "comp_features": comp_features,
+            "target_anatomy": target_view["anatomy"],
+            "target_resized_hw": target_view["resized_hw"],
+            "collect_diag": bool(collect_diag),
+        }
+
+    def _run_roi_heads(self, images, features, proposals, gt_dev, ctx: Optional[Dict[str, Any]]):
+        rh = self.base_detector.roi_heads
+        rh._xattn_ctx = ctx
+        try:
+            if self.training:
+                _, det_losses = rh(images, features, proposals, gt_dev)
+                return det_losses, None
+            res_rs, _ = rh(images, features, proposals, None)
+            return res_rs[0], rh._last_eval_diag
+        finally:
+            rh._xattn_ctx = None
+
+    def _infer_view(self, images, features, proposals, orig_h: int, orig_w: int, ctx: Optional[Dict[str, Any]]):
+        from detectron2.modeling.postprocessing import detector_postprocess
+
+        inst_rs, diag = self._run_roi_heads(images, features, proposals, None, ctx)
+        return detector_postprocess(inst_rs, orig_h, orig_w), diag
+
+    def forward_pair(
+        self,
+        view_a: Dict[str, Any],
+        view_b: Optional[Dict[str, Any]] = None,
+        return_attention: bool = False,
+    ):
+        """Passe siamoise bi-vue complète (`CC <-> MLO`)."""
+        sup_a = bool(view_a.get("supervise", True))
+        sup_b = bool(view_b is not None and view_b.get("supervise", False))
+
+        if self.training:
+            if view_b is None:
+                img_a, feat_a = self._run_backbone_single(view_a, no_grad=False)
+                gt_a = [view_a["instances"].to(self.device)]
+                prop_a, rpn_la = self.base_detector.proposal_generator(img_a, feat_a, gt_a)
+                det_la, _ = self._run_roi_heads(img_a, feat_a, prop_a, gt_a, None)
+                return {**rpn_la, **det_la}, 1
+
+            if sup_a and sup_b:
+                if view_a["image"].shape[-2:] == view_b["image"].shape[-2:]:
+                    inps = [
+                        {"image": view_a["image"].to(self.device), "height": view_a["height"], "width": view_a["width"]},
+                        {"image": view_b["image"].to(self.device), "height": view_b["height"], "width": view_b["width"]},
+                    ]
+                    images_ab = self.base_detector.preprocess_image(inps)
+                    feats_ab = self.base_detector.backbone(images_ab.tensor)
+                    feat_a = {k: v[0:1] for k, v in feats_ab.items()}
+                    feat_b = {k: v[1:2] for k, v in feats_ab.items()}
+                    img_a = type(images_ab)(images_ab.tensor[0:1], [images_ab.image_sizes[0]])
+                    img_b = type(images_ab)(images_ab.tensor[1:2], [images_ab.image_sizes[1]])
+                else:
+                    img_a, feat_a = self._run_backbone_single(view_a, no_grad=False)
+                    img_b, feat_b = self._run_backbone_single(view_b, no_grad=False)
+
+                gt_a, gt_b = [view_a["instances"].to(self.device)], [view_b["instances"].to(self.device)]
+                prop_a, rpn_la = self.base_detector.proposal_generator(img_a, feat_a, gt_a)
+                prop_b, rpn_lb = self.base_detector.proposal_generator(img_b, feat_b, gt_b)
+
+                det_la, _ = self._run_roi_heads(img_a, feat_a, prop_a, gt_a, self._extract_comp_ctx(prop_b, feat_b, view_b, view_a))
+                det_lb, _ = self._run_roi_heads(img_b, feat_b, prop_b, gt_b, self._extract_comp_ctx(prop_a, feat_a, view_a, view_b))
+
+                la, lb = {**rpn_la, **det_la}, {**rpn_lb, **det_lb}
+                return {k: la.get(k, 0.0) + lb.get(k, 0.0) for k in set(la) | set(lb)}, 2
+
+            tgt, cmp_v = (view_a, view_b) if sup_a else (view_b, view_a)
+            img_t, feat_t = self._run_backbone_single(tgt, no_grad=False)
+            gt_t = [tgt["instances"].to(self.device)]
+            prop_t, rpn_lt = self.base_detector.proposal_generator(img_t, feat_t, gt_t)
+            img_c, feat_c = self._run_backbone_single(cmp_v, no_grad=True)
+            rpn = self.base_detector.proposal_generator
+            rpn_was_training = rpn.training
+            rpn.eval()
+            try:
+                with torch.no_grad():
+                    prop_c, _ = rpn(img_c, feat_c, None)
+            finally:
+                rpn.train(rpn_was_training)
+            det_lt, _ = self._run_roi_heads(img_t, feat_t, prop_t, gt_t, self._extract_comp_ctx(prop_c, feat_c, cmp_v, tgt))
+            return {**rpn_lt, **det_lt}, 1
+
+        # Inférence (Val / Test)
+        outputs: List[Dict[str, Any]] = []
+        img_a, feat_a = self._run_backbone_single(view_a, no_grad=True)
+        prop_a, _ = self.base_detector.proposal_generator(img_a, feat_a, None)
+        if view_b is None:
+            if sup_a:
+                inst_a, _ = self._infer_view(img_a, feat_a, prop_a, view_a["height"], view_a["width"], None)
+                outputs.append({"image_id": int(view_a["image_id"]), "instances": inst_a, "attention": None})
+            return outputs
+
+        img_b, feat_b = self._run_backbone_single(view_b, no_grad=True)
+        prop_b, _ = self.base_detector.proposal_generator(img_b, feat_b, None)
+        if sup_a:
+            ctx_a = self._extract_comp_ctx(prop_b, feat_b, view_b, view_a, collect_diag=return_attention)
+            inst_a, diag_a = self._infer_view(img_a, feat_a, prop_a, view_a["height"], view_a["width"], ctx_a)
+            att_a = {"xattn": diag_a, "delta_logit_abs_mean": diag_a["delta_logit_abs_mean"]} if diag_a is not None else None
+            outputs.append({"image_id": int(view_a["image_id"]), "instances": inst_a, "attention": att_a})
+        if sup_b:
+            ctx_b = self._extract_comp_ctx(prop_a, feat_a, view_a, view_b, collect_diag=return_attention)
+            inst_b, diag_b = self._infer_view(img_b, feat_b, prop_b, view_b["height"], view_b["width"], ctx_b)
+            att_b = {"xattn": diag_b, "delta_logit_abs_mean": diag_b["delta_logit_abs_mean"]} if diag_b is not None else None
+            outputs.append({"image_id": int(view_b["image_id"]), "instances": inst_b, "attention": att_b})
+        return outputs
 
 
 def _best_iou(boxes: np.ndarray, gts: np.ndarray) -> np.ndarray:
@@ -160,67 +456,91 @@ def correspondence_hits(
     gt_comp: np.ndarray,
     iou_thr: float = 0.20,
 ) -> Tuple[int, float, int]:
-    """Pour les RoI sur la lésion cible : (succès du candidat n°1, succès attendus au hasard, nombre de RoI).
-
-    À n'appliquer qu'aux paires non ambiguës (une seule lésion par vue). Les RoI dont aucun
-    candidat compagnon ne couvre la lésion sont exclues (l'appariement y est impossible).
-    """
+    """Pour les RoI sur la lésion cible : `(succès top-1, succès attendus au hasard, nombre de RoI)`."""
     on_comp = _best_iou(comp_boxes, gt_comp) >= iou_thr
     on_tgt = _best_iou(roi_boxes, gt_target) >= iou_thr
     n = int(on_tgt.sum())
     if n == 0 or not on_comp.any():
         return 0, 0.0, 0
-    hits = int(on_comp[top_comp_idx[on_tgt]].sum())
-    return hits, float(on_comp.mean()) * n, n
+    return int(on_comp[top_comp_idx[on_tgt]].sum()), float(on_comp.mean()) * n, n
 
 
-def correspondence_hit_rate(cfg_dict: Dict[str, Any], checkpoint: str) -> Dict[str, float]:
-    """Taux d'appariement correct sur **Val** (diagnostic uniquement, aucune perte). Ne lit jamais le test."""
-    from src.multiview_4v.train_ec_cross_se import _load_trainable_state_dict
+@torch.inference_mode()
+def correspondence_hit_rate_on_model(
+    model: SiameseRoIXAttnDetector,
+    val_pairs: Sequence[Dict[str, Any]],
+    val_loader: Any,
+    amp_enabled: bool = True,
+    amp_dtype: torch.dtype = torch.bfloat16,
+) -> Dict[str, Any]:
+    """Mesure le taux d'appariement correct `CC <-> MLO` sur **Val** (paires non ambiguës 1 lésion/vue)."""
+    model.eval()
+    device = model.device
+    hits, chance, total, n_pairs = 0, 0.0, 0, 0
+    p_match_all: List[float] = []
+
+    for pair, batch in zip(val_pairs, val_loader):
+        if pair.get("view_a") is None or pair.get("view_b") is None:
+            continue
+        if batch.get("view_a") is None or batch.get("view_b") is None:
+            continue
+        metas = {int(pair[s]["image_id"]): pair[s] for s in ("view_a", "view_b")}
+        views = {int(batch[s]["image_id"]): batch[s] for s in ("view_a", "view_b")}
+        if len(views) != 2 or any(len(m.get("gt_boxes", [])) != 1 for m in metas.values()):
+            continue
+
+        def _gt_resized(iid: int) -> np.ndarray:
+            v = views[iid]
+            nh, nw = v["resized_hw"]
+            g = np.asarray(metas[iid]["gt_boxes"], dtype=np.float32).reshape(-1, 4)
+            sx, sy = nw / float(v["width"]), nh / float(v["height"])
+            return g * np.array([sx, sy, sx, sy], dtype=np.float32)
+
+        used = False
+        with torch.amp.autocast("cuda", enabled=amp_enabled and device.type == "cuda", dtype=amp_dtype):
+            outs = model.forward_pair(batch["view_a"], batch["view_b"], return_attention=True)
+        for item in outs:
+            diag = (item.get("attention") or {}).get("xattn")
+            if not diag or "top_comp_idx" not in diag:
+                continue
+            p_match_all.append(float(diag["match_prob"].mean().item()))
+            iid = int(item["image_id"])
+            other = next(i for i in views if i != iid)
+            h, c, n = correspondence_hits(
+                diag["roi_boxes_rs"].numpy(), diag["top_comp_idx"].numpy(), diag["comp_boxes_rs"].numpy(),
+                _gt_resized(iid), _gt_resized(other),
+            )
+            hits, chance, total, used = hits + h, chance + c, total + n, used or n > 0
+        n_pairs += int(used)
+
+    res = {
+        "hit_rate": round(hits / total, 4) if total else None,
+        "chance_rate": round(chance / total, 4) if total else None,
+        "mean_match_prob": round(float(np.mean(p_match_all)), 4) if p_match_all else None,
+        "n_rois": total,
+        "n_pairs": n_pairs,
+    }
+    if res["hit_rate"] is not None:
+        print(
+            f"🔗 Appariement Val : {100 * res['hit_rate']:.1f}% (hasard {100 * res['chance_rate']:.1f}%) "
+            f"| p_match moy={res['mean_match_prob']:.3f} sur {n_pairs} paires",
+            flush=True,
+        )
+    return res
+
+
+def correspondence_hit_rate(cfg_dict: Dict[str, Any], checkpoint: str) -> Dict[str, Any]:
+    """Charge un checkpoint et mesure le taux d'appariement sur **Val** (ne lit jamais le test)."""
+    from src.multiview_4v.train_ec_cross_se import _load_trainable_state_dict, _resolve_amp_dtype
     from src.multiview_4v.val_diagnostics import _build_eval_model_and_loaders
 
     model, val_pairs, _, val_loader, _, _ = _build_eval_model_and_loaders(cfg_dict)
     ck = torch.load(str(checkpoint), map_location="cpu", weights_only=False)
     _load_trainable_state_dict(model, ck["model"])
-    model.eval()
-
-    hits, chance, total, n_pairs = 0, 0.0, 0, 0
-    with torch.no_grad():
-        for pair, batch in zip(val_pairs, val_loader):
-            metas = {int(pair[s]["image_id"]): pair[s] for s in ("view_a", "view_b")}
-            views = {int(batch[s]["image_id"]): batch[s] for s in ("view_a", "view_b") if batch[s] is not None}
-            if len(views) != 2 or any(len(m.get("gt_boxes", [])) != 1 for m in metas.values()):
-                continue
-
-            def _gt_resized(iid: int) -> np.ndarray:
-                v = views[iid]
-                nh, nw = v["resized_hw"]
-                g = np.asarray(metas[iid]["gt_boxes"], dtype=np.float32).reshape(-1, 4)
-                sx, sy = nw / float(v["width"]), nh / float(v["height"])
-                return g * np.array([sx, sy, sx, sy], dtype=np.float32)
-
-            used = False
-            for item in model.forward_pair(batch["view_a"], batch["view_b"], return_attention=True):
-                diag = (item.get("attention") or {}).get("epiroi")
-                if not diag or "top_comp_idx" not in diag:
-                    continue
-                iid = int(item["image_id"])
-                other = next(i for i in views if i != iid)
-                h, c, n = correspondence_hits(
-                    diag["roi_boxes_rs"].numpy(), diag["top_comp_idx"].numpy(), diag["comp_boxes_rs"].numpy(),
-                    _gt_resized(iid), _gt_resized(other),
-                )
-                hits, chance, total, used = hits + h, chance + c, total + n, used or n > 0
-            n_pairs += int(used)
-
-    res = {
-        "hit_rate": hits / total if total else float("nan"),
-        "chance_rate": chance / total if total else float("nan"),
-        "n_rois": total,
-        "n_pairs": n_pairs,
-    }
-    print(
-        f"🔗 Appariement Val : {100 * res['hit_rate']:.1f}% (hasard {100 * res['chance_rate']:.1f}%) "
-        f"sur {n_pairs} paires non ambiguës"
+    return correspondence_hit_rate_on_model(
+        model,
+        val_pairs,
+        val_loader,
+        amp_enabled=bool(cfg_dict.get("amp_enabled", True)) and torch.cuda.is_available(),
+        amp_dtype=_resolve_amp_dtype(str(cfg_dict.get("amp_dtype", "bf16"))),
     )
-    return res

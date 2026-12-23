@@ -635,36 +635,26 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
     else:
         reg_w = 10.0 if reg_type in ("giou", "diou", "ciou") else 1.0
 
-    # Préréglage détecteur : "08f_v3" (historique, défaut pour relire les anciens runs)
-    # ou "d2_default" (tête 2 FC sans conv + ancres Detectron2, FC_DIM=256).
-    preset = str(params_cfg.get("detector_preset", "08f_v3")).lower()
-    if preset not in ("08f_v3", "d2_default"):
-        raise ValueError(f"detector_preset inconnu : {preset}")
-    d2_default = preset == "d2_default"
-    cfg.MODEL.ANCHOR_GENERATOR.SIZES = (
-        [[32], [64], [128], [256], [512]] if d2_default else [[24, 32], [48, 64], [96, 128], [192, 256], [384, 512]]
-    )
+    # Préréglage détecteur (100 % natif Detectron2 FastRCNNConvFCHead) :
+    # - "mamm_cascade" (défaut calibré 2 044 paires) : 2 conv 3x3 + 1 FC 256 + LN (~13.2M params, ÷2 vs 08f_v3),
+    #   conserve la structure spatiale 7x7 (spicules/distorsions), la stabilité LN ViTDet et l'ancre 24 sur P2.
+    # - "08f_v3" (historique) : 4 conv 3x3 + 1 FC 512 + LN (~26.4M params).
+    preset = str(params_cfg.get("detector_preset", "mamm_cascade")).lower()
+    if preset not in ("mamm_cascade", "08f_v3"):
+        raise ValueError(f"detector_preset inconnu : {preset} (attendu 'mamm_cascade' ou '08f_v3')")
+    is_legacy_08f = preset == "08f_v3"
+    cfg.MODEL.ANCHOR_GENERATOR.SIZES = [[24, 32], [48, 64], [96, 128], [192, 256], [384, 512]]
     cfg.MODEL.ANCHOR_GENERATOR.ASPECT_RATIOS = [[0.5, 1.0, 2.0]]
 
     cascade_ious = tuple(float(v) for v in params_cfg.get("cascade_ious", (0.45, 0.58, 0.70)))
-    model_arch = str(params_cfg.get("model_arch", "ec_cross_se_v2")).lower()
-    if model_arch in ("epiroi_match_v3", "roi_xattn_v4"):
-        from src.multiview_4v.epiroi_match import register_epiroi_cascade_roi_heads
+    from src.multiview_4v.roi_xattn import register_roixattn_cascade_roi_heads
 
-        register_epiroi_cascade_roi_heads()
-        cfg.MODEL.ROI_HEADS.NAME = "EpiRoICascadeROIHeads"
-        cfg.MODEL.EPIROI = CN()
-        cfg.MODEL.EPIROI.MATCH_TYPE = "xattn" if model_arch == "roi_xattn_v4" else "contrast"
-        cfg.MODEL.EPIROI.NUM_HEADS = int(params_cfg.get("xattn_num_heads", 4))
-        cfg.MODEL.EPIROI.LAMBDA_INIT = float(params_cfg.get("xattn_lambda_init", 8.0))
-        cfg.MODEL.EPIROI.PROJ_DIM = int(params_cfg.get("epiroi_proj_dim", 128))
-        cfg.MODEL.EPIROI.BAND_IN = float(params_cfg.get("epiroi_band_in", 0.12))
-        cfg.MODEL.EPIROI.BAND_OUT = float(params_cfg.get("epiroi_band_out", 0.25))
-        cfg.MODEL.EPIROI.TAU_IN = float(params_cfg.get("epiroi_tau_in", 10.0))
-        cfg.MODEL.EPIROI.TAU_OUT = float(params_cfg.get("epiroi_tau_out", 4.0))
-        cfg.MODEL.EPIROI.AUX_LOSS_WEIGHT = float(params_cfg.get("epiroi_aux_loss_weight", 0.10))
-    else:
-        cfg.MODEL.ROI_HEADS.NAME = "CascadeROIHeads"
+    register_roixattn_cascade_roi_heads()
+    cfg.MODEL.ROI_HEADS.NAME = "RoIXAttnCascadeROIHeads"
+    cfg.MODEL.ROI_XATTN = CN()
+    cfg.MODEL.ROI_XATTN.PROJ_DIM = int(params_cfg.get("xattn_proj_dim", 128))
+    cfg.MODEL.ROI_XATTN.NUM_HEADS = int(params_cfg.get("xattn_num_heads", 4))
+    cfg.MODEL.ROI_XATTN.LAMBDA_INIT = float(params_cfg.get("xattn_lambda_init", 8.0))
     cfg.MODEL.ROI_HEADS.IN_FEATURES = ["p2", "p3", "p4", "p5"]
     cfg.MODEL.ROI_HEADS.NUM_CLASSES = int(params_cfg.get("num_classes", 1))
     cfg.MODEL.ROI_HEADS.IOU_THRESHOLDS = [cascade_ious[0]]
@@ -675,11 +665,11 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
     cfg.MODEL.ROI_BOX_CASCADE_HEAD.IOUS = cascade_ious
     cfg.MODEL.ROI_BOX_HEAD.CLS_AGNOSTIC_BBOX_REG = True
     cfg.MODEL.ROI_BOX_HEAD.NAME = "FastRCNNConvFCHead"
-    cfg.MODEL.ROI_BOX_HEAD.NUM_CONV = int(params_cfg.get("roi_head_num_conv", 0 if d2_default else 4))
+    cfg.MODEL.ROI_BOX_HEAD.NUM_CONV = int(params_cfg.get("roi_head_num_conv", 4 if is_legacy_08f else 2))
     cfg.MODEL.ROI_BOX_HEAD.CONV_DIM = 256
-    cfg.MODEL.ROI_BOX_HEAD.NUM_FC = int(params_cfg.get("roi_head_num_fc", 2 if d2_default else 1))
-    cfg.MODEL.ROI_BOX_HEAD.FC_DIM = int(params_cfg.get("roi_head_fc_dim", 256 if d2_default else 512))
-    cfg.MODEL.ROI_BOX_HEAD.NORM = "" if d2_default else "LN"
+    cfg.MODEL.ROI_BOX_HEAD.NUM_FC = int(params_cfg.get("roi_head_num_fc", 1))
+    cfg.MODEL.ROI_BOX_HEAD.FC_DIM = int(params_cfg.get("roi_head_fc_dim", 512 if is_legacy_08f else 256))
+    cfg.MODEL.ROI_BOX_HEAD.NORM = "LN"
     cfg.MODEL.ROI_BOX_HEAD.BBOX_REG_LOSS_TYPE = reg_type
     cfg.MODEL.ROI_BOX_HEAD.BBOX_REG_LOSS_WEIGHT = reg_w
 
