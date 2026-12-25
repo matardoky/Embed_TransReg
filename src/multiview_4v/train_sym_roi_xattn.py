@@ -1002,6 +1002,9 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     if run_mode == "val_calibrate":
         from src.multiview_4v.val_diagnostics import run_val_causal_and_calibration
         return run_val_causal_and_calibration(cfg_dict)
+    if run_mode == "val_fpn_audit":
+        from src.evaluation.fpn_diagnostics import run_val_fpn_audit
+        return run_val_fpn_audit(cfg_dict)
     if run_mode == "eval_test_locked":
         from src.multiview_4v.val_diagnostics import run_locked_test_vierge_eval
         return run_locked_test_vierge_eval(cfg_dict)
@@ -1383,9 +1386,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "--mode",
         type=str,
         default=None,
-        choices=("train_only", "val_calibrate", "eval_test_locked", "eval_tta_val", "eval_tta_test", "auto", "eval_only"),
-        help="Surcharge optionnelle de run_mode (train_only | val_calibrate | eval_test_locked | eval_tta_val | eval_tta_test | auto | eval_only)",
+        choices=("train_only", "val_calibrate", "val_fpn_audit", "eval_test_locked", "eval_tta_val", "eval_tta_test", "auto", "eval_only"),
+        help="Surcharge optionnelle de run_mode (train_only | val_calibrate | val_fpn_audit | eval_test_locked | eval_tta_val | eval_tta_test | auto | eval_only)",
     )
+    p.add_argument("--fpn-grad-pairs", type=int, default=None, help="Nombre de paires Val pour les normes de gradients FPN (défaut 16).")
+    p.add_argument("--fpn-ablation-max-pairs", type=int, default=None, help="Max paires Val pour l'ablation P_k=0 (0 = tout Val).")
     p.add_argument("--tta-scales", type=str, default=None, help="Bords courts séparés par virgules pour TTA natif (ex. 704,800,896).")
     p.add_argument("--tta-no-hflip", action="store_true", help="Désactive le flip horizontal dans le TTA.")
     p.add_argument("--tta-pre-nms", type=float, default=None, help="Seuil NMS intra-vue avant WBF.")
@@ -1395,6 +1400,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     cfg = json.loads(Path(args.params_json).read_text(encoding="utf-8"))
     if args.mode is not None:
         cfg["run_mode"] = args.mode
+    if args.fpn_grad_pairs is not None:
+        cfg["fpn_grad_pairs"] = int(args.fpn_grad_pairs)
+    if args.fpn_ablation_max_pairs is not None:
+        cfg["fpn_ablation_max_pairs"] = int(args.fpn_ablation_max_pairs)
     if args.tta_scales is not None:
         cfg["tta_scales"] = [int(x.strip()) for x in str(args.tta_scales).split(",") if x.strip()]
     if args.tta_no_hflip:
