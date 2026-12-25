@@ -29,7 +29,6 @@ import torch
 import torch.nn as nn
 
 from src.data.build_4view_manifest import collect_ipsilateral_pairs
-from src.evaluation.clinical_froc import compute_ap_and_froc
 from src.evaluation.gallery_viewer import match_preds_to_gt_froc
 
 FPN_LEVELS: Tuple[str, ...] = ("p2", "p3", "p4", "p5", "p6")
@@ -71,7 +70,8 @@ def assign_boxes_to_fpn_levels(
             canonical_box_size=int(round(canonical_box_size)),
             canonical_level=int(canonical_level),
         )
-        return lvls.detach().cpu().numpy().astype(np.int64)
+        # Detectron2 retourne des offsets à partir de min_level (0..max-min) -> +min_level
+        return lvls.detach().cpu().numpy().astype(np.int64) + int(min_level)
     except Exception:
         w = np.maximum(0.0, ba[:, 2] - ba[:, 0])
         h = np.maximum(0.0, ba[:, 3] - ba[:, 1])
@@ -753,7 +753,9 @@ def run_val_fpn_audit(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         else:
             inter_cos[f"{a}_{b}"] = None
 
-    # 2. Sondage Gradients (RPN vs ROI)
+    # 2. Sondage Gradients (RPN vs ROI) — gèle le backbone DINOv2 (LP) pour rester léger en VRAM (<8 Go)
+    if hasattr(model, "configure_training_stage"):
+        model.configure_training_stage(1)
     grad_pairs = _select_stratified_pairs([p for p in val_pairs if p.get("n_supervised", 0) > 0], grad_n_pairs)
     grad_ds = IpsilateralPairDataset16Bit(
         grad_pairs, search_dirs, is_train=True, min_sizes=(min_t,), max_size=max_t,

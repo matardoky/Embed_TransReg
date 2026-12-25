@@ -37,6 +37,24 @@ def test_assign_boxes_to_fpn_levels_and_firewall():
     lvls_rpn = assign_boxes_to_fpn_levels(np.array([[0, 0, 900, 900]], dtype=np.float32), min_level=2, max_level=6)
     assert lvls_rpn.tolist() == [6]
 
+    # Simule Detectron2 (qui retourne des offsets 0..max-min à partir de min_level)
+    import sys
+    fake_poolers = SimpleNamespace(assign_boxes_to_levels=lambda box_lists, min_level, max_level, canonical_box_size, canonical_level: torch.tensor([0, 1, 2, 3], dtype=torch.int64))
+    fake_structs = SimpleNamespace(Boxes=lambda t: t)
+    old_d2 = {k: sys.modules.get(k) for k in ("detectron2", "detectron2.modeling", "detectron2.modeling.poolers", "detectron2.structures")}
+    sys.modules["detectron2"] = SimpleNamespace()
+    sys.modules["detectron2.modeling"] = SimpleNamespace(poolers=fake_poolers)
+    sys.modules["detectron2.modeling.poolers"] = fake_poolers
+    sys.modules["detectron2.structures"] = fake_structs
+    try:
+        assert assign_boxes_to_fpn_levels(boxes, min_level=2, max_level=5).tolist() == [2, 3, 4, 5]
+    finally:
+        for k, v in old_d2.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
     src = inspect.getsource(run_val_fpn_audit)
     assert "test_exams_json" not in src and "test_loader" not in src
 
