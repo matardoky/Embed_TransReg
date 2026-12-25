@@ -41,6 +41,8 @@ from src.evaluation.clinical_froc import compute_ap_and_froc, evaluate_at_fixed_
 from src.multiview_4v.anatomy_pnl import (
     compute_anatomical_pnl_maps,
     flip_anatomy_maps_horizontal,
+    flip_anatomy_maps_vertical,
+    rotate_view_and_anatomy,
 )
 from src.multiview_4v.roi_xattn import SiameseRoIXAttnDetector
 from src.multiview_4v.vitdet_v3_backbone import build_08f_v3_base_detector
@@ -219,21 +221,47 @@ def _compute_resize_hw(orig_h: int, orig_w: int, min_size: int, max_size: int) -
     return max(16, int(round(orig_h * scale))), max(16, int(round(orig_w * scale)))
 
 
-def _apply_mild_photometric_16bit(arr6: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Jitter photométrique 16-bit doux (cohérent 08f v3) appliqué après resize avec masquage strict de l'air."""
+def _apply_mild_photometric_16bit(
+    arr6: np.ndarray,
+    rng: np.random.Generator,
+    target: str = "spm_only",
+    return_meta: bool = False,
+):
+    """Jitter photométrique 16-bit doux en float32 (air strictement masqué à 0.0).
+
+    - `target="spm_only"` (défaut recommandé) : ne modifie que `ch3..5` (`CLAHE16 / Dense16 / Glob16`
+      destinés à `SPM v3`) afin de préserver exactement la distribution SSL `NB 04` de `DINOv2` (`ch0..2`).
+    - `target="all"` : applique aux 6 canaux (ablation).
+    """
+    tgt = str(target or "spm_only").lower()
+    if tgt not in ("spm_only", "all"):
+        raise ValueError(f"photometric_target invalide : {target!r} (attendu 'spm_only' ou 'all')")
     out = arr6.astype(np.float32, copy=True)
-    # Masque tissulaire identique à 08f v3 (seuil 0.025 * 255 = 6.375 sur le canal linéaire global)
+    # Masque tissulaire calculé sur le canal linéaire global AVANT modification (seuil 0.025 * 255 = 6.375)
     tissue_mask = (out[0:1] > np.float32(6.375)).astype(np.float32)
     gain = float(rng.uniform(0.92, 1.08))
     bias = float(rng.uniform(-6.0, 6.0))
     gamma = float(rng.uniform(0.92, 1.08))
-    norm = np.clip((out * gain + bias) / 255.0, 0.0, 1.0)
+    sigma_u8 = float(rng.uniform(0.0, 1.8)) if float(rng.random()) < 0.5 else 0.0
+
+    sl = slice(3, 6) if tgt == "spm_only" else slice(0, 6)
+    norm = np.clip((out[sl] * gain + bias) / 255.0, 0.0, 1.0)
     norm = np.power(norm, gamma, dtype=np.float32)
-    if rng.random() < 0.5:
-        sigma = float(rng.uniform(0.0, 1.8)) / 255.0
+    if sigma_u8 > 0.0:
+        sigma = sigma_u8 / 255.0
         norm = np.clip(norm + rng.normal(0.0, sigma, size=norm.shape).astype(np.float32), 0.0, 1.0)
-    norm *= tissue_mask
-    return norm * np.float32(255.0)
+    out[sl] = (norm * tissue_mask) * np.float32(255.0)
+
+    if return_meta:
+        return out, {
+            "applied": True,
+            "target": tgt,
+            "gain": round(gain, 4),
+            "bias": round(bias, 3),
+            "gamma": round(gamma, 4),
+            "noise_sigma": round(sigma_u8, 3),
+        }
+    return out
 
 
 def build_dual_16bit_view_and_anatomy(
@@ -242,22 +270,57 @@ def build_dual_16bit_view_and_anatomy(
     min_size: int = 800,
     max_size: int = 1333,
     do_flip: bool = False,
+    do_vflip: bool = False,
+    rotate_deg: float = 0.0,
     photometric_prob: float = 0.0,
+    photometric_target: str = "spm_only",
     rng: Optional[np.random.Generator] = None,
     skin_erosion_frac: float = 0.03,
-) -> Tuple[torch.Tensor, Dict[str, Any], Tuple[int, int], Tuple[int, int]]:
-    """Construit `(tensor_6ch, anatomy_maps, orig_hw, resized_hw)` sans aucun `LesionCrop`."""
+    gt_boxes_xyxy: Optional[np.ndarray] = None,
+    return_aug_meta: bool = False,
+):
+    """Construit `(tensor_6ch, anatomy_maps, orig_hw, resized_hw)` en fidélité 16-bit stricte (zéro `LesionCrop`).
+
+    Ordre garanti 16-bit :
+    1. Cartes anatomiques `PNL` sur le cliché `uint16` natif intact.
+    2. `FlipH` et `FlipV` (réservé `CC`) en permutations sans perte sur `uint16` + `anat` + `gt_boxes`.
+    3. Encodage 6 canaux `dual_16bit` (`Glob16`, `Dense16`, `CLAHE16` natif `uint16`) en `float32` **avant** toute rotation
+       (évite toute contamination des percentiles/tuiles CLAHE par les coins noirs et tout arrondi entier `uint16`).
+    4. Rotation affine synchronisée en `float32` sur canaux + `anat` + `gt_boxes`.
+    5. `Resize` (`float32`) + jitter photométrique doux (`spm_only` par défaut, air = `0.0`).
+    """
     img = raw_img[:, :, 0] if raw_img.ndim == 3 else raw_img
     orig_h, orig_w = int(img.shape[0]), int(img.shape[1])
+    cview = "MLO" if "MLO" in str(canonical_view or "").upper() else "CC"
+    eff_vflip = bool(do_vflip and cview == "CC")
 
-    # 1. Cartes anatomiques calculées sur l'image complète AVANT tout flip/resize
-    anat = compute_anatomical_pnl_maps(img, canonical_view=canonical_view, skin_erosion_frac=skin_erosion_frac)
+    boxes_cur: Optional[np.ndarray] = None
+    if gt_boxes_xyxy is not None:
+        boxes_cur = np.asarray(gt_boxes_xyxy, dtype=np.float32).reshape(-1, 4).copy()
 
+    # 1. Cartes anatomiques calculées sur l'image complète native uint16
+    anat = compute_anatomical_pnl_maps(img, canonical_view=cview, skin_erosion_frac=skin_erosion_frac)
+
+    # 2. Flips sans perte (FlipV interdit sur MLO)
     if do_flip:
         img = np.ascontiguousarray(np.fliplr(img))
         anat = flip_anatomy_maps_horizontal(anat, orig_width=float(orig_w))
+        if boxes_cur is not None and len(boxes_cur) > 0:
+            x1_o = boxes_cur[:, 0].copy()
+            x2_o = boxes_cur[:, 2].copy()
+            boxes_cur[:, 0] = np.clip(float(orig_w) - x2_o, 0.0, float(orig_w - 1))
+            boxes_cur[:, 2] = np.clip(float(orig_w) - x1_o, 1.0, float(orig_w))
 
-    # 2. Encodage 6 canaux dual_16bit : [Linear x3, CLAHE16, Dense-FG, Global]
+    if eff_vflip:
+        img = np.ascontiguousarray(np.flipud(img))
+        anat = flip_anatomy_maps_vertical(anat, orig_height=float(orig_h))
+        if boxes_cur is not None and len(boxes_cur) > 0:
+            y1_o = boxes_cur[:, 1].copy()
+            y2_o = boxes_cur[:, 3].copy()
+            boxes_cur[:, 1] = np.clip(float(orig_h) - y2_o, 0.0, float(orig_h - 1))
+            boxes_cur[:, 3] = np.clip(float(orig_h) - y1_o, 1.0, float(orig_h))
+
+    # 3. Encodage 6 canaux dual_16bit en float32 AVANT toute rotation : [Linear x3, CLAHE16, Dense-FG, Global]
     step = max(1, min(orig_h, orig_w) // 300)
     sub = img[::step, ::step]
     lo_g, hi_g = np.percentile(sub, (1.0, 99.0))
@@ -275,16 +338,37 @@ def build_dual_16bit_view_and_anatomy(
     clahe16 = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     ch_b = (clahe16.apply(u16_norm).astype(np.float32) * np.float32(255.0 / 65535.0)).astype(np.float32)
 
+    # 4. Rotation rigide en float32 synchronisée avec anat + gt_boxes (0 bord noir dans percentiles/CLAHE16)
+    eff_rot = float(rotate_deg)
+    if abs(eff_rot) > 1e-4:
+        (ch_r, ch_g, ch_b), anat, boxes_cur = rotate_view_and_anatomy(
+            (ch_r, ch_g, ch_b), anat, angle_deg=eff_rot, gt_boxes_xyxy=boxes_cur
+        )
+
+    # 5. Resize float32 + photométrie douce masquée (air = 0.0)
     new_h, new_w = _compute_resize_hw(orig_h, orig_w, int(min_size), int(max_size))
     ch_r_rs = cv2.resize(ch_r, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
     ch_g_rs = cv2.resize(ch_g, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
     ch_b_rs = cv2.resize(ch_b, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
 
     arr6 = np.stack([ch_r_rs, ch_r_rs, ch_r_rs, ch_b_rs, ch_g_rs, ch_r_rs], axis=0)
+    photo_meta: Dict[str, Any] = {"applied": False, "target": str(photometric_target).lower()}
     if rng is not None and photometric_prob > 0.0 and float(rng.random()) < float(photometric_prob):
-        arr6 = _apply_mild_photometric_16bit(arr6, rng)
+        arr6, photo_meta = _apply_mild_photometric_16bit(
+            arr6, rng, target=photometric_target, return_meta=True
+        )
 
-    return torch.from_numpy(np.ascontiguousarray(arr6, dtype=np.float32)), anat, (orig_h, orig_w), (new_h, new_w)
+    tensor6 = torch.from_numpy(np.ascontiguousarray(arr6, dtype=np.float32))
+    if return_aug_meta:
+        aug_meta = {
+            "do_flip": bool(do_flip),
+            "do_vflip": eff_vflip,
+            "rotate_deg": round(eff_rot if abs(eff_rot) > 1e-4 else 0.0, 3),
+            "photometric": photo_meta,
+            "gt_boxes_orig_aug": boxes_cur,
+        }
+        return tensor6, anat, (orig_h, orig_w), (new_h, new_w), aug_meta
+    return tensor6, anat, (orig_h, orig_w), (new_h, new_w)
 
 
 class IpsilateralPairDataset16Bit(Dataset):
@@ -298,7 +382,11 @@ class IpsilateralPairDataset16Bit(Dataset):
         min_sizes: Sequence[int] = (640, 672, 704, 736, 768, 800),
         max_size: int = 1333,
         flip_prob: float = 0.5,
+        vflip_cc_prob: float = 0.0,
+        rotate_prob: float = 0.0,
+        max_rotate_deg: float = 8.0,
         photometric_prob: float = 0.0,
+        photometric_target: str = "spm_only",
         skin_erosion_frac: float = 0.03,
         seed: int = 42,
     ):
@@ -308,7 +396,11 @@ class IpsilateralPairDataset16Bit(Dataset):
         self.min_sizes = tuple(int(s) for s in min_sizes)
         self.max_size = int(max_size)
         self.flip_prob = float(flip_prob) if is_train else 0.0
+        self.vflip_cc_prob = float(vflip_cc_prob) if is_train else 0.0
+        self.rotate_prob = float(rotate_prob) if is_train else 0.0
+        self.max_rotate_deg = max(0.0, float(max_rotate_deg))
         self.photometric_prob = float(photometric_prob) if is_train else 0.0
+        self.photometric_target = str(photometric_target or "spm_only").lower()
         self.skin_erosion_frac = float(skin_erosion_frac)
         self._rng = np.random.default_rng(seed)
 
@@ -325,22 +417,40 @@ class IpsilateralPairDataset16Bit(Dataset):
         if raw is None:
             return None
 
+        cview = str(vmeta.get("canonical_view", "CC"))
+        is_cc = "MLO" not in cview.upper()
         do_flip = bool(self.is_train and float(self._rng.random()) < self.flip_prob)
-        tensor6, anat, (oh, ow), (nh, nw) = build_dual_16bit_view_and_anatomy(
+        do_vflip = bool(self.is_train and is_cc and float(self._rng.random()) < self.vflip_cc_prob)
+        rot_deg = (
+            float(self._rng.uniform(-self.max_rotate_deg, self.max_rotate_deg))
+            if (self.is_train and self.max_rotate_deg > 0.0 and float(self._rng.random()) < self.rotate_prob)
+            else 0.0
+        )
+        gt_raw = (
+            np.asarray(vmeta.get("gt_boxes", []), dtype=np.float32).reshape(-1, 4).copy()
+            if (self.is_train and bool(vmeta.get("supervise", False)))
+            else None
+        )
+        tensor6, anat, (oh, ow), (nh, nw), aug_meta = build_dual_16bit_view_and_anatomy(
             raw_img=raw,
-            canonical_view=str(vmeta.get("canonical_view", "CC")),
+            canonical_view=cview,
             min_size=min_sz,
             max_size=self.max_size,
             do_flip=do_flip,
+            do_vflip=do_vflip,
+            rotate_deg=rot_deg,
             photometric_prob=self.photometric_prob,
+            photometric_target=self.photometric_target,
             rng=self._rng,
             skin_erosion_frac=self.skin_erosion_frac,
+            gt_boxes_xyxy=gt_raw,
+            return_aug_meta=True,
         )
 
         out: Dict[str, Any] = {
             "image_id": int(vmeta["image_id"]),
             "file_name": str(vmeta["file_name"]),
-            "canonical_view": str(vmeta.get("canonical_view", "CC")),
+            "canonical_view": cview,
             "side": str(vmeta.get("side", "L")),
             "supervise": bool(vmeta.get("supervise", False)),
             "image": tensor6,
@@ -353,13 +463,12 @@ class IpsilateralPairDataset16Bit(Dataset):
         if self.is_train and out["supervise"]:
             from detectron2.structures import Boxes, Instances
 
-            gt_b = np.asarray(vmeta.get("gt_boxes", []), dtype=np.float32).reshape(-1, 4).copy()
+            gt_b = aug_meta["gt_boxes_orig_aug"]
+            if gt_b is None:
+                gt_b = np.zeros((0, 4), dtype=np.float32)
+            else:
+                gt_b = gt_b.copy()
             if len(gt_b) > 0:
-                if do_flip:
-                    x1_o = gt_b[:, 0].copy()
-                    x2_o = gt_b[:, 2].copy()
-                    gt_b[:, 0] = np.clip(float(ow) - x2_o, 0.0, float(ow - 1))
-                    gt_b[:, 2] = np.clip(float(ow) - x1_o, 1.0, float(ow))
                 sx = float(nw) / max(float(ow), 1.0)
                 sy = float(nh) / max(float(oh), 1.0)
                 gt_b[:, [0, 2]] *= sx
@@ -1043,12 +1152,21 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
             for ep in range(start_epoch, total_epochs):
                 p_start = start_pair_idx if ep == start_epoch else 0
                 sampler = EpochResumableSampler(len(train_pairs), seed=seed, epoch=ep, start_index=p_start)
+                vflip_p = (
+                    float(cfg_dict.get("vflip_cc_prob", 0.5))
+                    if bool(cfg_dict.get("use_vertical_flip_cc", False))
+                    else (float(cfg_dict["vflip_cc_prob"]) if ("use_vertical_flip_cc" not in cfg_dict and "vflip_cc_prob" in cfg_dict) else 0.0)
+                )
                 tr_ds = IpsilateralPairDataset16Bit(
                     train_pairs, search_dirs, is_train=True,
                     min_sizes=min_train_d2,
                     max_size=max_train_d2,
                     flip_prob=0.5 if cfg_dict.get("use_horizontal_flip", True) else 0.0,
+                    vflip_cc_prob=vflip_p,
+                    rotate_prob=float(cfg_dict.get("rotate_prob", 0.0)),
+                    max_rotate_deg=float(cfg_dict.get("max_rotate_deg", 8.0)),
                     photometric_prob=float(cfg_dict.get("photometric_aug_prob", 0.0)),
+                    photometric_target=str(cfg_dict.get("photometric_target", "spm_only")),
                     skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
                     seed=seed + ep,
                 )

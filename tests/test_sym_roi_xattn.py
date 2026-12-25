@@ -632,3 +632,108 @@ def test_detector_presets_mamm_cascade_and_08f_v3():
     assert (legacy_cfg.MODEL.ROI_BOX_HEAD.NUM_CONV, legacy_cfg.MODEL.ROI_BOX_HEAD.NUM_FC, legacy_cfg.MODEL.ROI_BOX_HEAD.FC_DIM, legacy_cfg.MODEL.ROI_BOX_HEAD.NORM) == (4, 1, 512, "LN")
     with pytest.raises(ValueError):
         build_vitdet_v3_cfg({"detector_preset": "inconnu", "device": "cpu"})
+
+
+def test_16bit_augmentations_vflip_cc_rotation_spm_photo_and_pnl_jitter(tmp_path: Path):
+    from src.evaluation.preflight_visual import visualize_random_augmentations
+    from src.multiview_4v.anatomy_pnl import flip_anatomy_maps_vertical
+
+    ph_cc = _make_breast_phantom(240, 180, with_pectoral=False)
+    ph_mlo = _make_breast_phantom(240, 180, with_pectoral=True)
+    gt_box = np.array([[60.0, 40.0, 100.0, 80.0]], dtype=np.float32)
+
+    # 1. FlipV direct sur cartes anatomiques + garde stricte FlipV interdit sur MLO
+    an_cc = compute_anatomical_pnl_maps(ph_cc, "CC")
+    an_vf = flip_anatomy_maps_vertical(an_cc, orig_height=240.0)
+    assert np.allclose(an_vf["d_pnl_map"], np.flipud(an_cc["d_pnl_map"]))
+    assert abs(an_vf["nipple_xy"][1] - (240.0 - an_cc["nipple_xy"][1])) < 1e-4
+
+    t_mlo_base, _, _, _ = build_dual_16bit_view_and_anatomy(ph_mlo, "MLO", min_size=160, max_size=260, do_vflip=False)
+    t_mlo_vf, _, _, _, meta_mlo = build_dual_16bit_view_and_anatomy(
+        ph_mlo, "MLO", min_size=160, max_size=260, do_vflip=True, return_aug_meta=True
+    )
+    assert meta_mlo["do_vflip"] is False and torch.equal(t_mlo_base, t_mlo_vf)
+
+    t_cc_vf, _, _, _, meta_cc = build_dual_16bit_view_and_anatomy(
+        ph_cc, "CC", min_size=160, max_size=260, do_vflip=True, gt_boxes_xyxy=gt_box, return_aug_meta=True
+    )
+    assert meta_cc["do_vflip"] is True
+    assert np.allclose(meta_cc["gt_boxes_orig_aug"], np.array([[60.0, 160.0, 100.0, 200.0]], dtype=np.float32))
+    assert float(t_cc_vf[[0, 1, 2, 4, 5], 0, 0].abs().max().item()) == 0.0
+
+    # 2. Rotation en float32 : conserve (d_PNL, r_nipple) au centre de la boîte GT et air = 0
+    _, an_orig, _, _ = build_dual_16bit_view_and_anatomy(ph_cc, "CC", min_size=160, max_size=260, rotate_deg=0.0)
+    t_rot, an_rot, ohw, _, meta_rot = build_dual_16bit_view_and_anatomy(
+        ph_cc, "CC", min_size=160, max_size=260, rotate_deg=8.0, gt_boxes_xyxy=gt_box, return_aug_meta=True
+    )
+    assert meta_rot["rotate_deg"] == 8.0 and meta_rot["gt_boxes_orig_aug"].shape == (1, 4)
+    sh, sw = an_orig["d_pnl_map"].shape[:2]
+    bx0, bx1 = gt_box[0], meta_rot["gt_boxes_orig_aug"][0]
+    d_orig = float(an_orig["d_pnl_map"][int(round(0.5 * (bx0[1] + bx0[3]) * sh / ohw[0])), int(round(0.5 * (bx0[0] + bx0[2]) * sw / ohw[1]))])
+    d_rot = float(an_rot["d_pnl_map"][int(round(0.5 * (bx1[1] + bx1[3]) * sh / ohw[0])), int(round(0.5 * (bx1[0] + bx1[2]) * sw / ohw[1]))])
+    assert abs(d_orig - d_rot) < 0.05
+    assert float(t_rot[:, 0, 0].abs().max().item()) == 0.0
+
+    # 3. Photométrie spm_only : ch0..2 (DINOv2) strictement inchangés, ch3..5 modifiés, air = 0
+    t_clean, _, _, _ = build_dual_16bit_view_and_anatomy(ph_cc, "CC", min_size=160, max_size=260, photometric_prob=0.0)
+    t_spm, _, _, _, meta_spm = build_dual_16bit_view_and_anatomy(
+        ph_cc, "CC", min_size=160, max_size=260, photometric_prob=1.0, photometric_target="spm_only",
+        rng=np.random.default_rng(7), return_aug_meta=True,
+    )
+    assert meta_spm["photometric"]["applied"] is True and meta_spm["photometric"]["target"] == "spm_only"
+    assert torch.equal(t_clean[:3], t_spm[:3])
+    assert not torch.allclose(t_clean[3:], t_spm[3:])
+    assert float(t_spm[:, -1, -1].abs().max().item()) == 0.0
+
+    # 4. pnl_jitter_std : actif en train, rigoureusement nul en eval
+    head = RoIXAttnHead(in_dim=16, proj_dim=16, num_heads=4, pnl_jitter_std=0.05)
+    nn.init.normal_(head.zero_cls.weight, std=0.2)
+    h_t, h_c = torch.randn(4, 16), torch.randn(5, 16)
+    d_t, r_t = torch.linspace(0.2, 0.8, 4), torch.linspace(0.3, 0.9, 4)
+    d_c, r_c = torch.linspace(0.1, 0.9, 5), torch.linspace(0.2, 0.8, 5)
+    head.train()
+    torch.manual_seed(1)
+    y1, _ = head(h_t, d_t, r_t, h_c, d_c, r_c)
+    torch.manual_seed(2)
+    y2, _ = head(h_t, d_t, r_t, h_c, d_c, r_c)
+    assert not torch.allclose(y1, y2)
+    head.eval()
+    e1, _ = head(h_t, d_t, r_t, h_c, d_c, r_c)
+    e2, _ = head(h_t, d_t, r_t, h_c, d_c, r_c)
+    assert torch.equal(e1, e2)
+
+    # 5. Prévisualisation aléatoire pré-entraînement (headless, génère le PNG, tirage renouvelé)
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    exams_views = {}
+    for idx, (view, fn, pect) in enumerate([
+        ("L_CC", "p1_cc.png", False), ("L_MLO", "p1_mlo.png", True),
+        ("R_CC", "p2_cc.png", False), ("R_MLO", "p2_mlo.png", True),
+        ("L_CC", "p3_cc.png", False), ("L_MLO", "p3_mlo.png", True),
+    ], start=1):
+        cv2.imwrite(str(img_dir / fn), _make_breast_phantom(240, 180, with_pectoral=pect))
+        exams_views[f"{view}_{idx}"] = {
+            "image_id": idx, "file_name": fn, "canonical_view": "MLO" if "MLO" in view else "CC",
+            "side": view[0], "supervise": True, "tissueden_clean": 3,
+            "annotations": [{"bbox": [60, 40, 40, 40], "is_cancer": (idx == 1)}],
+        }
+    exams_doc = {"exams": [
+        {"exam_id": f"E{i}", "empi_anon": f"P{i}", "acc_anon": f"A{i}", "views": {
+            f"{sd}_CC": exams_views[f"{sd}_CC_{2*i-1}"], f"{sd}_MLO": exams_views[f"{sd}_MLO_{2*i}"]
+        }} for i, sd in enumerate(["L", "R", "L"], start=1)
+    ]}
+    exams_p = tmp_path / "exams_train.json"
+    exams_p.write_text(json.dumps(exams_doc), encoding="utf-8")
+
+    vis1 = visualize_random_augmentations(
+        exams_json_path=exams_p, image_search_dirs=[img_dir], out_dir=tmp_path,
+        n_samples=4, force_apply=True, seed=None, display_inline=False,
+    )
+    vis2 = visualize_random_augmentations(
+        exams_json_path=exams_p, image_search_dirs=[img_dir], out_dir=tmp_path,
+        n_samples=4, force_apply=True, seed=None, display_inline=False,
+    )
+    assert vis1["n_shown"] == 4 and Path(vis1["saved_path"]).is_file()
+    assert vis1["seed_used"] != vis2["seed_used"]
+    assert all(r["air_leak_max"] == 0.0 for r in vis1["records"])
+    assert all(not r["do_vflip"] for r in vis1["records"] if r["canonical_view"] == "MLO")

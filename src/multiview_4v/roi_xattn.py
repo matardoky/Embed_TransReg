@@ -63,6 +63,7 @@ class RoIXAttnHead(nn.Module):
         lambda_d_init: float = 5.0,
         lambda_r_init: float = 3.0,
         null_bias_init: float = math.log(8.0),
+        pnl_jitter_std: float = 0.0,
     ):
         super().__init__()
         if proj_dim % num_heads != 0:
@@ -71,6 +72,7 @@ class RoIXAttnHead(nn.Module):
         self.head_dim = int(proj_dim) // int(num_heads)
         self.lambda_d_init = float(lambda_d_init)
         self.lambda_r_init = float(lambda_r_init)
+        self.pnl_jitter_std = max(0.0, float(pnl_jitter_std))
 
         # Projection Q/K partagée (symétrie CC <-> MLO, -33 % de paramètres)
         self.qk_proj = nn.Linear(in_dim, proj_dim, bias=False)
@@ -119,8 +121,17 @@ class RoIXAttnHead(nn.Module):
             v = self.v_norm(self.v_proj(h_c.float())).view(n_c, H, D).transpose(0, 1)
             qh = q.view(n_t, H, D).transpose(0, 1)                                      # (H, N_t, D)
 
-            diff_d = (d_t.float().unsqueeze(1) - d_c.float().unsqueeze(0)).abs()        # (N_t, N_c)
-            diff_r = (r_t.float().unsqueeze(1) - r_c.float().unsqueeze(0)).abs()        # (N_t, N_c)
+            d_tf, r_tf = d_t.float(), r_t.float()
+            d_cf, r_cf = d_c.float(), r_c.float()
+            if self.training and self.pnl_jitter_std > 0.0:
+                std = float(self.pnl_jitter_std)
+                d_tf = (d_tf + torch.randn_like(d_tf) * std).clamp_(0.0, 1.3)
+                r_tf = (r_tf + torch.randn_like(r_tf) * std).clamp_(0.0, 1.6)
+                d_cf = (d_cf + torch.randn_like(d_cf) * std).clamp_(0.0, 1.3)
+                r_cf = (r_cf + torch.randn_like(r_cf) * std).clamp_(0.0, 1.6)
+
+            diff_d = (d_tf.unsqueeze(1) - d_cf.unsqueeze(0)).abs()                      # (N_t, N_c)
+            diff_r = (r_tf.unsqueeze(1) - r_cf.unsqueeze(0)).abs()                      # (N_t, N_c)
             lam_d = self.distance_lambda_d().view(H, 1, 1)
             lam_r = self.distance_lambda_r().view(H, 1, 1)
             logits = (
@@ -167,11 +178,19 @@ class RoIXAttnCascadeBridge(nn.Module):
         num_heads: int = 4,
         lambda_d_init: float = 5.0,
         lambda_r_init: float = 3.0,
+        pnl_jitter_std: float = 0.0,
     ):
         super().__init__()
         self.heads = nn.ModuleList(
             [
-                RoIXAttnHead(in_dim, proj_dim, num_heads, lambda_d_init, lambda_r_init)
+                RoIXAttnHead(
+                    in_dim,
+                    proj_dim,
+                    num_heads,
+                    lambda_d_init,
+                    lambda_r_init,
+                    pnl_jitter_std=pnl_jitter_std,
+                )
                 for _ in range(max(1, int(num_active_stages)))
             ]
         )
@@ -238,6 +257,7 @@ def register_roixattn_cascade_roi_heads() -> None:
                 num_heads=int(xcfg.NUM_HEADS),
                 lambda_d_init=float(xcfg.LAMBDA_D_INIT),
                 lambda_r_init=float(xcfg.LAMBDA_R_INIT),
+                pnl_jitter_std=float(getattr(xcfg, "PNL_JITTER_STD", 0.0)),
             )
             self._xattn_ctx: Optional[Dict[str, Any]] = None
             self._last_eval_diag: Optional[Dict[str, Any]] = None

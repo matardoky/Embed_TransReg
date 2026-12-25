@@ -326,3 +326,247 @@ def plot_training_curves_300dpi(
         except ImportError:
             print(pd.DataFrame(rows).to_string(index=False))
     return {"saved_fig": str(saved_fig) if hist else "", "n_evals": len(hist), "comparison_rows": rows}
+
+
+def visualize_random_augmentations(
+    exams_json_path: Union[str, Path],
+    image_search_dirs: Sequence[Union[str, Path]],
+    out_dir: Optional[Union[str, Path]] = None,
+    n_samples: int = 4,
+    flip_prob: float = 0.5,
+    use_vertical_flip_cc: bool = True,
+    vflip_cc_prob: float = 0.5,
+    rotate_prob: float = 0.5,
+    max_rotate_deg: float = 8.0,
+    photometric_prob: float = 0.35,
+    photometric_target: str = "spm_only",
+    pnl_jitter_std: float = 0.03,
+    skin_erosion_frac: float = 0.03,
+    min_size: int = 640,
+    max_size: int = 1024,
+    force_apply: bool = False,
+    view_balance: bool = True,
+    seed: Optional[int] = None,
+    save_latest: bool = True,
+    display_inline: bool = True,
+) -> Dict[str, Any]:
+    """Prévisualise un lot aléatoire d'images d'entraînement **renouvelé à chaque exécution** (`seed=None`).
+
+    Affiche une grille `4 colonnes × N lignes` pour vérifier visuellement avant l'entraînement :
+    1. Cliché original (`ch0 Glob16`) + boîtes GT + contours `d_PNL` + mamelon `★` + masque exclu K/V.
+    2. Vue augmentée `DINOv2` (`ch0 Glob16`) + boîtes GT et contours `PNL` synchronisés.
+    3. Vue augmentée `SPM v3` (`ch3 CLAHE16`) après jitter photométrique doux.
+    4. Différence photométrique `|Aug − Orig|` (vérifie `air == 0.0` et isolation `spm_only`) + jitter `(d_PNL, r_nipple)`.
+    """
+    from datetime import datetime
+
+    import matplotlib.patches as patches
+    import matplotlib.pyplot as plt
+
+    from src.data.build_4view_manifest import collect_ipsilateral_pairs
+    from src.multiview_4v.train_sym_roi_xattn import (
+        _resolve_image_path,
+        build_dual_16bit_view_and_anatomy,
+    )
+
+    if seed is None:
+        seed_used = int.from_bytes(os.urandom(4), "little")
+    else:
+        seed_used = int(seed)
+    rng = np.random.default_rng(seed_used)
+    draw_ts = datetime.now().strftime("%H:%M:%S")
+
+    search_dirs_p = [Path(d) for d in image_search_dirs]
+    pairs = collect_ipsilateral_pairs(exams_json_path)
+    candidates: List[Dict[str, Any]] = []
+    for p in pairs:
+        for vk in ("view_a", "view_b"):
+            vm = p.get(vk)
+            if isinstance(vm, dict) and vm.get("supervise", False) and vm.get("gt_boxes"):
+                candidates.append(vm)
+    if not candidates:
+        for p in pairs:
+            vm = p.get("view_a")
+            if isinstance(vm, dict):
+                candidates.append(vm)
+    if not candidates:
+        raise ValueError(f"Aucune image candidate trouvée dans {exams_json_path}")
+
+    n_req = max(1, int(n_samples))
+    chosen: List[Dict[str, Any]] = []
+    if view_balance:
+        cc_pool = [v for v in candidates if "MLO" not in str(v.get("canonical_view", "")).upper()]
+        mlo_pool = [v for v in candidates if "MLO" in str(v.get("canonical_view", "")).upper()]
+        rng.shuffle(cc_pool)
+        rng.shuffle(mlo_pool)
+        n_cc = min(len(cc_pool), n_req // 2 + (n_req % 2))
+        n_mlo = min(len(mlo_pool), n_req - n_cc)
+        chosen = cc_pool[:n_cc] + mlo_pool[:n_mlo]
+        if len(chosen) < n_req:
+            seen_ids = {int(v["image_id"]) for v in chosen}
+            rest = [v for v in candidates if int(v["image_id"]) not in seen_ids]
+            rng.shuffle(rest)
+            chosen.extend(rest[: n_req - len(chosen)])
+        rng.shuffle(chosen)
+    else:
+        idxs = rng.choice(len(candidates), size=min(n_req, len(candidates)), replace=False)
+        chosen = [candidates[int(i)] for i in idxs]
+
+    def _draw_geo_overlay(ax, img_2d: np.ndarray, anat: Dict[str, Any], boxes: Optional[np.ndarray], cancers: Sequence[bool], orig_hw: Tuple[int, int]):
+        nh, nw = img_2d.shape[:2]
+        oh, ow = max(int(orig_hw[0]), 1), max(int(orig_hw[1]), 1)
+        ax.imshow(np.clip(img_2d / 255.0, 0.0, 1.0), cmap="gray", vmin=0.0, vmax=1.0, origin="upper")
+        sh, sw = anat["d_pnl_map"].shape[:2]
+        d_res = cv2.resize(anat["d_pnl_map"], (nw, nh), interpolation=cv2.INTER_LINEAR)
+        m_res = cv2.resize(anat["parenchyma_mask"], (nw, nh), interpolation=cv2.INTER_NEAREST)
+        kv_res = cv2.resize(anat["kv_eroded_mask"], (nw, nh), interpolation=cv2.INTER_NEAREST)
+        d_masked = np.where(m_res > 0.5, d_res, np.nan)
+        try:
+            ax.contour(d_masked, levels=[0.25, 0.50, 0.75], colors=["#00e5ff", "#ffd600", "#ff6d00"], linewidths=0.85, alpha=0.85)
+        except Exception:
+            pass
+        excl = (m_res > 0.5) & (kv_res <= 0.5)
+        if np.any(excl):
+            ov = np.zeros((nh, nw, 4), dtype=np.float32)
+            ov[excl] = [0.0, 0.85, 1.0, 0.22]
+            ax.imshow(ov, origin="upper")
+        nx, ny = anat.get("nipple_xy", (0.0, 0.0))
+        ax.plot(nx * (nw / float(ow)), ny * (nh / float(oh)), marker="*", color="red", markersize=9, markeredgecolor="white", markeredgewidth=0.5)
+        if boxes is not None and len(boxes) > 0:
+            sx, sy = float(nw) / float(ow), float(nh) / float(oh)
+            for bi, bx in enumerate(boxes):
+                x1, y1, x2, y2 = [float(v) for v in bx]
+                is_c = bool(cancers[bi]) if bi < len(cancers) else False
+                ax.add_patch(patches.Rectangle(
+                    (x1 * sx, y1 * sy), (x2 - x1) * sx, (y2 - y1) * sy,
+                    linewidth=1.5, edgecolor="#ff1744" if is_c else "#00e676", facecolor="none",
+                ))
+        ax.axis("off")
+
+    records: List[Dict[str, Any]] = []
+    fig, axes = plt.subplots(len(chosen), 4, figsize=(15.0, 3.8 * len(chosen)), dpi=120)
+    if len(chosen) == 1:
+        axes = np.asarray([axes])
+
+    eff_vflip_p = float(vflip_cc_prob) if use_vertical_flip_cc else 0.0
+    for r_idx, vm in enumerate(chosen):
+        fp = _resolve_image_path(vm["file_name"], search_dirs_p)
+        if fp is None:
+            for c_idx in range(4):
+                axes[r_idx, c_idx].set_title(f"{vm['file_name']} (introuvable)", fontsize=8)
+                axes[r_idx, c_idx].axis("off")
+            continue
+        raw = cv2.imread(str(fp), cv2.IMREAD_UNCHANGED)
+        if raw is None:
+            continue
+        cview = "MLO" if "MLO" in str(vm.get("canonical_view", "CC")).upper() else "CC"
+        gt_raw = np.asarray(vm.get("gt_boxes", []), dtype=np.float32).reshape(-1, 4)
+        cancers = list(vm.get("gt_cancers", []))
+
+        do_flip = bool(rng.random() < (1.0 if force_apply else float(flip_prob)))
+        do_vflip = bool(cview == "CC" and use_vertical_flip_cc and (force_apply or float(rng.random()) < eff_vflip_p))
+        if float(max_rotate_deg) > 0.0 and (force_apply or float(rng.random()) < float(rotate_prob)):
+            rot_deg = float(rng.uniform(-float(max_rotate_deg), float(max_rotate_deg)))
+            if force_apply and abs(rot_deg) < 2.0:
+                rot_deg = 2.0 if rot_deg >= 0 else -2.0
+        else:
+            rot_deg = 0.0
+        eff_photo_p = 1.0 if (force_apply and float(photometric_prob) > 0.0) else float(photometric_prob)
+
+        # Référence originale (même encodage 16-bit sans augmentation)
+        ten_orig, anat_orig, ohw, _ = build_dual_16bit_view_and_anatomy(
+            raw_img=raw, canonical_view=cview, min_size=min_size, max_size=max_size,
+            do_flip=False, do_vflip=False, rotate_deg=0.0, photometric_prob=0.0,
+            skin_erosion_frac=skin_erosion_frac, gt_boxes_xyxy=gt_raw,
+        )
+        # Même géométrie SANS photométrie (pour isoler exactement |Δ photométrique|)
+        ten_geo, anat_aug, _, _, meta_geo = build_dual_16bit_view_and_anatomy(
+            raw_img=raw, canonical_view=cview, min_size=min_size, max_size=max_size,
+            do_flip=do_flip, do_vflip=do_vflip, rotate_deg=rot_deg, photometric_prob=0.0,
+            skin_erosion_frac=skin_erosion_frac, gt_boxes_xyxy=gt_raw, return_aug_meta=True,
+        )
+        # Avec photométrie appliquée
+        ten_aug, _, _, _, meta_aug = build_dual_16bit_view_and_anatomy(
+            raw_img=raw, canonical_view=cview, min_size=min_size, max_size=max_size,
+            do_flip=do_flip, do_vflip=do_vflip, rotate_deg=rot_deg,
+            photometric_prob=eff_photo_p, photometric_target=photometric_target,
+            rng=rng, skin_erosion_frac=skin_erosion_frac, gt_boxes_xyxy=gt_raw, return_aug_meta=True,
+        )
+
+        # Échantillonnage (d_PNL, r_nipple) sur le centre de la 1re boîte GT + aperçu du jitter d'entraînement
+        pnl_txt = "PNL: n/a"
+        if len(gt_raw) > 0 and meta_aug["gt_boxes_orig_aug"] is not None and len(meta_aug["gt_boxes_orig_aug"]) > 0:
+            sh, sw = anat_aug["d_pnl_map"].shape[:2]
+            bx = meta_aug["gt_boxes_orig_aug"][0]
+            ix = int(np.clip(round(0.5 * (bx[0] + bx[2]) * sw / max(ohw[1], 1)), 0, sw - 1))
+            iy = int(np.clip(round(0.5 * (bx[1] + bx[3]) * sh / max(ohw[0], 1)), 0, sh - 1))
+            d0 = float(anat_aug["d_pnl_map"][iy, ix])
+            r0 = float(anat_aug["r_nipple_map"][iy, ix])
+            if float(pnl_jitter_std) > 0.0:
+                dd = float(rng.normal(0.0, float(pnl_jitter_std)))
+                dr = float(rng.normal(0.0, float(pnl_jitter_std)))
+                d1 = float(np.clip(d0 + dd, 0.0, 1.3))
+                r1 = float(np.clip(r0 + dr, 0.0, 1.6))
+                pnl_txt = f"d={d0:.2f}→{d1:.2f} ({dd:+.2f}) | r={r0:.2f}→{r1:.2f} ({dr:+.2f})"
+            else:
+                pnl_txt = f"d={d0:.2f} | r={r0:.2f} (jitter OFF)"
+
+        ph = meta_aug["photometric"]
+        ph_ch = 3 if str(photometric_target).lower() == "spm_only" else 0
+        diff_map = np.abs(ten_aug[ph_ch].numpy() - ten_geo[ph_ch].numpy())
+        air_mask = ten_geo[0].numpy() <= 6.375
+        if ph.get("applied"):
+            air_leak = float(np.abs(ten_aug[ph_ch].numpy())[air_mask].max()) if np.any(air_mask) else 0.0
+        else:
+            air_leak = float(diff_map[air_mask].max()) if np.any(air_mask) else 0.0
+        ph_tag = (
+            f"Photo({ph['target']}): g={ph['gain']:.2f} b={ph['bias']:+.1f} γ={ph['gamma']:.2f} σ={ph['noise_sigma']:.1f}"
+            if ph.get("applied") else "Photo: non"
+        )
+        geo_tag = f"H={'✓' if do_flip else '✗'} V={'✓' if do_vflip else '✗'} rot={rot_deg:+.1f}°"
+        row_hdr = f"{vm.get('side', '?')}_{cview} (den={vm.get('tissueden', '?')}) | {geo_tag}"
+
+        _draw_geo_overlay(axes[r_idx, 0], ten_orig[0].numpy(), anat_orig, gt_raw, cancers, ohw)
+        axes[r_idx, 0].set_title(f"Orig ch0 (uint16→f32)\n{vm.get('side', '?')}_{cview} | {Path(vm['file_name']).name[:22]}", fontsize=8)
+
+        _draw_geo_overlay(axes[r_idx, 1], ten_aug[0].numpy(), anat_aug, meta_aug["gt_boxes_orig_aug"], cancers, ohw)
+        axes[r_idx, 1].set_title(f"Aug ch0 (DINOv2)\n{geo_tag}", fontsize=8)
+
+        axes[r_idx, 2].imshow(np.clip(ten_aug[3].numpy() / 255.0, 0.0, 1.0), cmap="gray", vmin=0.0, vmax=1.0, origin="upper")
+        axes[r_idx, 2].set_title(f"Aug ch3 (CLAHE16 SPM)\n{ph_tag}", fontsize=7.6)
+        axes[r_idx, 2].axis("off")
+
+        im = axes[r_idx, 3].imshow(diff_map, cmap="inferno", vmin=0.0, vmax=max(20.0, float(diff_map.max()) + 1e-3), origin="upper")
+        axes[r_idx, 3].set_title(f"|Δ ch{ph_ch}| max={diff_map.max():.1f} (air={air_leak:.2f})\n{pnl_txt}", fontsize=7.6)
+        axes[r_idx, 3].axis("off")
+        plt.colorbar(im, ax=axes[r_idx, 3], fraction=0.042, pad=0.02)
+
+        records.append({
+            "file_name": str(vm["file_name"]),
+            "canonical_view": cview,
+            "do_flip": do_flip,
+            "do_vflip": do_vflip,
+            "rotate_deg": round(rot_deg, 3),
+            "photometric": ph,
+            "air_leak_max": round(air_leak, 5),
+            "hdr": row_hdr,
+        })
+
+    plt.suptitle(
+        f"Aperçu aléatoire des augmentations 16-bit (tirage {draw_ts} | seed={seed_used} | force={force_apply}) — Relancez la cellule pour de nouvelles images",
+        fontsize=10.5, y=1.005,
+    )
+    plt.tight_layout()
+    saved_path = ""
+    if save_latest and out_dir is not None:
+        pf_dir = Path(out_dir) / "preflight_check"
+        pf_dir.mkdir(parents=True, exist_ok=True)
+        out_png = pf_dir / "augmentation_preview_latest.png"
+        fig.savefig(out_png, dpi=150, bbox_inches="tight")
+        saved_path = str(out_png)
+    if display_inline:
+        plt.show()
+    plt.close(fig)
+
+    print(f"🎲 Tirage aléatoire {draw_ts} (seed={seed_used}) : {len(records)} images affichées ({' | '.join(r['canonical_view'] for r in records)})")
+    return {"seed_used": seed_used, "n_shown": len(records), "saved_path": saved_path, "records": records}

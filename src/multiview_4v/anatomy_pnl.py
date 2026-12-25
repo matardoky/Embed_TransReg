@@ -243,3 +243,120 @@ def flip_anatomy_maps_horizontal(anat: Dict[str, Any], orig_width: float) -> Dic
     nx, ny = anat.get("nipple_xy", (0.0, 0.0))
     out["nipple_xy"] = (max(0.0, float(orig_width) - float(nx)), float(ny))
     return out
+
+
+def flip_anatomy_maps_vertical(anat: Dict[str, Any], orig_height: float) -> Dict[str, Any]:
+    """Applique exactement le même FlipV qu'au cliché (réservé à la vue CC) aux cartes anatomiques."""
+    out = dict(anat)
+    out["d_pnl_map"] = np.flipud(anat["d_pnl_map"]).copy()
+    out["r_nipple_map"] = np.flipud(anat["r_nipple_map"]).copy()
+    out["parenchyma_mask"] = np.flipud(anat["parenchyma_mask"]).copy()
+    out["kv_eroded_mask"] = np.flipud(anat["kv_eroded_mask"]).copy()
+    nx, ny = anat.get("nipple_xy", (0.0, 0.0))
+    out["nipple_xy"] = (float(nx), max(0.0, float(orig_height) - float(ny)))
+    return out
+
+
+def rotate_view_and_anatomy(
+    channels_f32: Tuple[np.ndarray, ...],
+    anat: Dict[str, Any],
+    angle_deg: float,
+    gt_boxes_xyxy: Optional[np.ndarray] = None,
+) -> Tuple[Tuple[np.ndarray, ...], Dict[str, Any], Optional[np.ndarray]]:
+    """Applique une rotation rigide autour du centre en float32 (sans arrondi uint16 ni bord noir dans les percentiles).
+
+    Transforme de façon strictement synchrone :
+    - chaque canal radiométrique `float32` (`INTER_LINEAR`, `borderValue=0.0`),
+    - les masques (`INTER_NEAREST`, `borderValue=0.0`) et cartes `d_PNL` / `r_nipple` (`INTER_LINEAR`, `BORDER_REPLICATE`),
+    - le point mamelon `nipple_xy` et, si fournies, les boîtes GT `xyxy` (boîte englobante des 4 coins tournés).
+    """
+    if abs(float(angle_deg)) <= 1e-4 or len(channels_f32) == 0:
+        out_boxes = None if gt_boxes_xyxy is None else np.asarray(gt_boxes_xyxy, dtype=np.float32).reshape(-1, 4).copy()
+        return channels_f32, anat, out_boxes
+
+    orig_h, orig_w = int(channels_f32[0].shape[0]), int(channels_f32[0].shape[1])
+    cx_o, cy_o = 0.5 * float(orig_w - 1), 0.5 * float(orig_h - 1)
+    M_o = cv2.getRotationMatrix2D((cx_o, cy_o), float(angle_deg), 1.0)
+
+    rot_channels = tuple(
+        cv2.warpAffine(
+            np.ascontiguousarray(ch, dtype=np.float32),
+            M_o,
+            (orig_w, orig_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0.0,
+        )
+        for ch in channels_f32
+    )
+
+    sh, sw = anat["d_pnl_map"].shape[:2]
+    cx_s, cy_s = 0.5 * float(sw - 1), 0.5 * float(sh - 1)
+    M_s = cv2.getRotationMatrix2D((cx_s, cy_s), float(angle_deg), 1.0)
+
+    out_anat = dict(anat)
+    out_anat["d_pnl_map"] = cv2.warpAffine(
+        np.ascontiguousarray(anat["d_pnl_map"], dtype=np.float32),
+        M_s,
+        (sw, sh),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    ).astype(np.float32)
+    out_anat["r_nipple_map"] = cv2.warpAffine(
+        np.ascontiguousarray(anat["r_nipple_map"], dtype=np.float32),
+        M_s,
+        (sw, sh),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    ).astype(np.float32)
+    out_anat["parenchyma_mask"] = cv2.warpAffine(
+        np.ascontiguousarray(anat["parenchyma_mask"], dtype=np.float32),
+        M_s,
+        (sw, sh),
+        flags=cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0.0,
+    ).astype(np.float32)
+    out_anat["kv_eroded_mask"] = cv2.warpAffine(
+        np.ascontiguousarray(anat["kv_eroded_mask"], dtype=np.float32),
+        M_s,
+        (sw, sh),
+        flags=cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0.0,
+    ).astype(np.float32)
+
+    nx, ny = anat.get("nipple_xy", (0.0, 0.0))
+    nx_r = float(M_o[0, 0] * nx + M_o[0, 1] * ny + M_o[0, 2])
+    ny_r = float(M_o[1, 0] * nx + M_o[1, 1] * ny + M_o[1, 2])
+    out_anat["nipple_xy"] = (float(np.clip(nx_r, 0.0, max(float(orig_w - 1), 0.0))), float(np.clip(ny_r, 0.0, max(float(orig_h - 1), 0.0))))
+    # Un triangle pectoral tourné n'est plus représentable par (x_top, y_wall) sur les axes :
+    # `kv_eroded_mask` conserve déjà le triangle tourné exact pixel à pixel.
+    out_anat["pectoral_line_norm"] = None
+
+    out_boxes: Optional[np.ndarray] = None
+    if gt_boxes_xyxy is not None:
+        gb = np.asarray(gt_boxes_xyxy, dtype=np.float32).reshape(-1, 4)
+        if len(gb) == 0:
+            out_boxes = np.zeros((0, 4), dtype=np.float32)
+        else:
+            rot_list = []
+            for x1, y1, x2, y2 in gb:
+                corners = np.array(
+                    [[x1, y1, 1.0], [x2, y1, 1.0], [x2, y2, 1.0], [x1, y2, 1.0]],
+                    dtype=np.float64,
+                )
+                rc = corners @ M_o.T
+                rx1 = float(np.clip(rc[:, 0].min(), 0.0, float(orig_w)))
+                ry1 = float(np.clip(rc[:, 1].min(), 0.0, float(orig_h)))
+                rx2 = float(np.clip(rc[:, 0].max(), 0.0, float(orig_w)))
+                ry2 = float(np.clip(rc[:, 1].max(), 0.0, float(orig_h)))
+                if (rx2 - rx1) >= 2.0 and (ry2 - ry1) >= 2.0:
+                    rot_list.append([rx1, ry1, rx2, ry2])
+            out_boxes = (
+                np.asarray(rot_list, dtype=np.float32).reshape(-1, 4)
+                if rot_list
+                else np.zeros((0, 4), dtype=np.float32)
+            )
+
+    return rot_channels, out_anat, out_boxes

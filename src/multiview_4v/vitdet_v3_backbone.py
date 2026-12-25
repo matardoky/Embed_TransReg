@@ -656,6 +656,7 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
     cfg.MODEL.ROI_XATTN.NUM_HEADS = int(params_cfg.get("xattn_num_heads", 4))
     cfg.MODEL.ROI_XATTN.LAMBDA_D_INIT = float(params_cfg.get("xattn_lambda_d_init", 5.0))
     cfg.MODEL.ROI_XATTN.LAMBDA_R_INIT = float(params_cfg.get("xattn_lambda_r_init", 3.0))
+    cfg.MODEL.ROI_XATTN.PNL_JITTER_STD = float(params_cfg.get("pnl_jitter_std", 0.0))
     cfg.MODEL.ROI_HEADS.IN_FEATURES = ["p2", "p3", "p4", "p5"]
     cfg.MODEL.ROI_HEADS.NUM_CLASSES = int(params_cfg.get("num_classes", 1))
     cfg.MODEL.ROI_HEADS.IOU_THRESHOLDS = [cascade_ious[0]]
