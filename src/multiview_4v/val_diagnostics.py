@@ -138,25 +138,29 @@ def apply_nms_to_preds(
 
 def make_shuffled_companion_pairs(pairs: Sequence[Dict[str, Any]], seed: int = 42) -> List[Dict[str, Any]]:
     """Construit des paires de contrôle causal où chaque vue supervisée appariée reçoit une vue
-    orthogonale (`CC <-> MLO`) issue d'une **autre patiente** (`empi_anon` différent, `supervise=False`).
+    orthogonale (`CC <-> MLO`) de **même latéralité (`L/R`)** issue d'une **autre patiente** (`empi_anon` différent, `supervise=False`).
 
     Préserve strictement 100 % des `image_id` `supervise=True` (invariant 1:1 exact).
     """
     rng = random.Random(int(seed))
-    pool_by_view: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {"CC": [], "MLO": []}
+    pool_by_view: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = {"CC": [], "MLO": []}
     for p in pairs:
         empi = str(p.get("empi_anon", ""))
+        p_side = str(p.get("side", "")).strip().upper()
         for k in ("view_a", "view_b"):
             v = p.get(k)
             if isinstance(v, dict):
                 cvw = "MLO" if "MLO" in str(v.get("canonical_view", "")).upper() else "CC"
-                pool_by_view[cvw].append((empi, v))
+                v_side = str(v.get("side") or p_side).strip().upper()
+                pool_by_view[cvw].append((empi, v_side, v))
 
-    def _pick_other(empi_cur: str, target_cview: str) -> Optional[Dict[str, Any]]:
+    def _pick_other(empi_cur: str, target_cview: str, target_side: str) -> Optional[Dict[str, Any]]:
         orth = "MLO" if target_cview == "CC" else "CC"
-        cands = [v for e, v in pool_by_view[orth] if e != empi_cur]
+        cands = [v for e, s, v in pool_by_view[orth] if e != empi_cur and (not target_side or s == target_side)]
         if not cands:
-            cands = [v for _, v in pool_by_view[orth]]
+            cands = [v for e, _, v in pool_by_view[orth] if e != empi_cur]
+        if not cands:
+            cands = [v for _, _, v in pool_by_view[orth]]
         if not cands:
             return None
         chosen = dict(rng.choice(cands))
@@ -170,6 +174,7 @@ def make_shuffled_companion_pairs(pairs: Sequence[Dict[str, Any]], seed: int = 4
     shuffled: List[Dict[str, Any]] = []
     for p in pairs:
         empi = str(p.get("empi_anon", ""))
+        p_side = str(p.get("side", "")).strip().upper()
         va, vb = p.get("view_a"), p.get("view_b")
         if vb is None:
             shuffled.append(dict(p))
@@ -179,7 +184,8 @@ def make_shuffled_companion_pairs(pairs: Sequence[Dict[str, Any]], seed: int = 4
         sup_b = bool(vb and vb.get("supervise", False))
         if sup_a:
             cv_a = "MLO" if "MLO" in str(va.get("canonical_view", "")).upper() else "CC"
-            fake_b = _pick_other(empi, cv_a)
+            sd_a = str(va.get("side") or p_side).strip().upper()
+            fake_b = _pick_other(empi, cv_a, sd_a)
             shuffled.append({
                 **p,
                 "pair_id": f"{p['pair_id']}__shufA",
@@ -190,7 +196,8 @@ def make_shuffled_companion_pairs(pairs: Sequence[Dict[str, Any]], seed: int = 4
             })
         if sup_b:
             cv_b = "MLO" if "MLO" in str(vb.get("canonical_view", "")).upper() else "CC"
-            fake_a = _pick_other(empi, cv_b)
+            sd_b = str(vb.get("side") or p_side).strip().upper()
+            fake_a = _pick_other(empi, cv_b, sd_b)
             shuffled.append({
                 **p,
                 "pair_id": f"{p['pair_id']}__shufB",

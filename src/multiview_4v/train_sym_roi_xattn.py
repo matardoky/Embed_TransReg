@@ -563,6 +563,7 @@ def build_siamese_detector(
         comp_top_k=int(eff_cfg.get("comp_top_k", 64)),
         comp_s1_max_proposals=int(eff_cfg.get("comp_s1_max_proposals", 1000)),
         comp_nms_thresh=float(eff_cfg.get("comp_nms_thresh", 0.55)),
+        companion_drop_prob=float(eff_cfg.get("companion_drop_prob", 0.05)),
     )
     return model.to(torch.device("cuda" if torch.cuda.is_available() else "cpu")), d2_cfg
 
@@ -686,21 +687,26 @@ class TrainableModelEMA:
     def __init__(self, model: nn.Module, decay: float = 0.995):
         self.decay = float(decay)
         self.updates = 0
+        self.param_updates: Dict[str, int] = {}
         self.shadow: Dict[str, torch.Tensor] = {}
         self.backup: Dict[str, torch.Tensor] = {}
         for name, p in model.named_parameters():
             if "backbone.vit_net.model." in name and not ("lora_" in name or ".norm." in name or "pos_embed" in name):
                 continue
             self.shadow[name] = p.detach().float().cpu().clone()
+            self.param_updates[name] = 0
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         self.updates += 1
-        # Rampe EMA (standard timm/Detectron2) : oublie vite l'init aléatoire en Phase 1 avant d'atteindre 0.995
-        d = min(self.decay, (1.0 + float(self.updates)) / (10.0 + float(self.updates)))
+        # Rampe EMA par paramètre actif : évite toute inertie au dégel de LoRA en Phase 2 (`lora_B=0`)
         for name, p in model.named_parameters():
-            if name in self.shadow:
-                self.shadow[name].mul_(d).add_(p.detach().float().cpu(), alpha=1.0 - d)
+            if name not in self.shadow or not p.requires_grad:
+                continue
+            u = self.param_updates.get(name, 0) + 1
+            self.param_updates[name] = u
+            d = min(self.decay, (1.0 + float(u)) / (10.0 + float(u)))
+            self.shadow[name].mul_(d).add_(p.detach().float().cpu(), alpha=1.0 - d)
 
     def apply_to(self, model: nn.Module) -> None:
         self.backup = {}
@@ -716,12 +722,22 @@ class TrainableModelEMA:
         self.backup = {}
 
     def state_dict(self) -> Dict[str, Any]:
-        return {"decay": self.decay, "updates": self.updates, "shadow": self.shadow}
+        return {
+            "decay": self.decay,
+            "updates": self.updates,
+            "param_updates": dict(self.param_updates),
+            "shadow": self.shadow,
+        }
 
     def load_state_dict(self, state: Dict[str, Any]) -> None:
         self.decay = float(state.get("decay", self.decay))
         self.updates = int(state.get("updates", 0))
         self.shadow = {k: v.float().cpu().clone() for k, v in state.get("shadow", {}).items()}
+        raw_pu = state.get("param_updates")
+        if isinstance(raw_pu, dict):
+            self.param_updates = {str(k): int(v) for k, v in raw_pu.items()}
+        else:
+            self.param_updates = {k: self.updates for k in self.shadow}
 
 
 # ==============================================================================

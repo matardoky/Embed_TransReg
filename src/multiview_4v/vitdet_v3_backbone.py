@@ -324,11 +324,34 @@ class DINOv2TimmMultiLevel(nn.Module):
             }
         )
 
+    def _sync_frozen_eval_mode(self) -> None:
+        """Coupe DropPath/Dropout sur les parties figées de DINOv2 (100 % en LP, blocs 0..grad_from-1 en FT)."""
+        if not self.training:
+            return
+        if self.lp_frozen or self.current_min_block is None:
+            self.model.eval()
+            return
+        if not self.train_pos_embed:
+            self.model.patch_embed.eval()
+            if hasattr(self.model, "patch_drop"):
+                self.model.patch_drop.eval()
+            if hasattr(self.model, "norm_pre"):
+                self.model.norm_pre.eval()
+            grad_from = int(self.current_min_block)
+            for idx in range(min(grad_from, self.depth)):
+                self.model.blocks[idx].eval()
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if mode:
+            self._sync_frozen_eval_mode()
+        return self
+
     def set_progressive_freeze_stage(self, min_lora_block: Optional[int]) -> None:
         """Contrôle le dégel LP-FT en 2 phases (miroir exact de `08f v3`) sans dégeler pos_embed ni les poids de base.
 
-        - min_lora_block = None : Phase 1 (LP) -> 100 % de DINOv2 sous torch.no_grad() (grad_from = depth)
-        - min_lora_block = 5    : Phase 2 (FT) -> LoRA attn 5..23 + MLP 16..23 actifs, blocs 0..4 sous torch.no_grad()
+        - min_lora_block = None : Phase 1 (LP) -> 100 % de DINOv2 sous torch.no_grad() + .eval() (DropPath OFF)
+        - min_lora_block = 5    : Phase 2 (FT) -> LoRA attn 5..23 + MLP 16..23 actifs, blocs 0..4 sous torch.no_grad() + .eval()
         """
         if min_lora_block is None:
             self.lp_frozen = True
@@ -340,6 +363,8 @@ class DINOv2TimmMultiLevel(nn.Module):
                 p.requires_grad = False
             if isinstance(getattr(self.model, "pos_embed", None), nn.Parameter):
                 self.model.pos_embed.requires_grad = False
+            if self.training:
+                self.train(True)
             return
 
         eff_start = max(self.first_trainable_block, min(int(min_lora_block), self.depth))
@@ -359,6 +384,8 @@ class DINOv2TimmMultiLevel(nn.Module):
                     p.requires_grad = bool(is_active and ("lora_A" in name or "lora_B" in name))
                 else:
                     p.requires_grad = bool(is_active)
+        if self.training:
+            self.train(True)
 
     def forward(self, x_dino: torch.Tensor):
         b, _, h_in, w_in = x_dino.shape

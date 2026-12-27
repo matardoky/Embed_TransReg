@@ -434,13 +434,24 @@ class SiameseRoIXAttnDetector(nn.Module):
         comp_top_k: int = 64,
         comp_s1_max_proposals: int = 1000,
         comp_nms_thresh: float = 0.55,
+        companion_drop_prob: float = 0.0,
     ):
         super().__init__()
         self.base_detector = base_detector
         self.comp_top_k = max(1, int(comp_top_k))
         self.comp_s1_max_proposals = max(self.comp_top_k, int(comp_s1_max_proposals))
         self.comp_nms_thresh = float(comp_nms_thresh)
+        self.companion_drop_prob = max(0.0, min(float(companion_drop_prob), 1.0))
         self.current_stage_idx = 1
+
+    def _should_drop_companion(self) -> bool:
+        """Drop-View stochastique léger actif uniquement en Phase 2 (FT) pour co-calibrer le mode mono-vue."""
+        return (
+            self.training
+            and self.current_stage_idx >= 2
+            and self.companion_drop_prob > 0.0
+            and float(torch.rand(1).item()) < self.companion_drop_prob
+        )
 
     @property
     def bridge(self) -> RoIXAttnCascadeBridge:
@@ -475,9 +486,17 @@ class SiameseRoIXAttnDetector(nn.Module):
     def _run_backbone_single(self, view: Dict[str, Any], no_grad: bool = False):
         inp = {"image": view["image"].to(self.device), "height": view["height"], "width": view["width"]}
         if no_grad:
-            with torch.no_grad():
-                images = self.base_detector.preprocess_image([inp])
-                feats = self.base_detector.backbone(images.tensor)
+            bb = self.base_detector.backbone
+            bb_was_training = bool(getattr(bb, "training", False))
+            if bb_was_training and hasattr(bb, "eval"):
+                bb.eval()
+            try:
+                with torch.no_grad():
+                    images = self.base_detector.preprocess_image([inp])
+                    feats = bb(images.tensor)
+            finally:
+                if bb_was_training and hasattr(bb, "train"):
+                    bb.train(True)
         else:
             images = self.base_detector.preprocess_image([inp])
             feats = self.base_detector.backbone(images.tensor)
@@ -701,8 +720,10 @@ class SiameseRoIXAttnDetector(nn.Module):
                 prop_a, rpn_la = self.base_detector.proposal_generator(img_a, feat_a, gt_a)
                 prop_b, rpn_lb = self.base_detector.proposal_generator(img_b, feat_b, gt_b)
 
-                det_la, _ = self._run_roi_heads(img_a, feat_a, prop_a, gt_a, self._extract_comp_ctx(prop_b, feat_b, view_b, view_a))
-                det_lb, _ = self._run_roi_heads(img_b, feat_b, prop_b, gt_b, self._extract_comp_ctx(prop_a, feat_a, view_a, view_b))
+                ctx_a = None if self._should_drop_companion() else self._extract_comp_ctx(prop_b, feat_b, view_b, view_a)
+                ctx_b = None if self._should_drop_companion() else self._extract_comp_ctx(prop_a, feat_a, view_a, view_b)
+                det_la, _ = self._run_roi_heads(img_a, feat_a, prop_a, gt_a, ctx_a)
+                det_lb, _ = self._run_roi_heads(img_b, feat_b, prop_b, gt_b, ctx_b)
 
                 la, lb = {**rpn_la, **det_la}, {**rpn_lb, **det_lb}
                 return {k: la.get(k, 0.0) + lb.get(k, 0.0) for k in set(la) | set(lb)}, 2
@@ -711,6 +732,9 @@ class SiameseRoIXAttnDetector(nn.Module):
             img_t, feat_t = self._run_backbone_single(tgt, no_grad=False)
             gt_t = [tgt["instances"].to(self.device)]
             prop_t, rpn_lt = self.base_detector.proposal_generator(img_t, feat_t, gt_t)
+            if self._should_drop_companion():
+                det_lt, _ = self._run_roi_heads(img_t, feat_t, prop_t, gt_t, None)
+                return {**rpn_lt, **det_lt}, 1
             img_c, feat_c = self._run_backbone_single(cmp_v, no_grad=True)
             rpn = self.base_detector.proposal_generator
             rpn_was_training = rpn.training

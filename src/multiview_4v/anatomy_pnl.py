@@ -340,17 +340,23 @@ def rotate_view_and_anatomy(
         if len(gb) == 0:
             out_boxes = np.zeros((0, 4), dtype=np.float32)
         else:
+            m00, m01, m02 = float(M_o[0, 0]), float(M_o[0, 1]), float(M_o[0, 2])
+            m10, m11, m12 = float(M_o[1, 0]), float(M_o[1, 1]), float(M_o[1, 2])
             rot_list = []
             for x1, y1, x2, y2 in gb:
-                corners = np.array(
-                    [[x1, y1, 1.0], [x2, y1, 1.0], [x2, y2, 1.0], [x1, y2, 1.0]],
-                    dtype=np.float64,
-                )
-                rc = corners @ M_o.T
-                rx1 = float(np.clip(rc[:, 0].min(), 0.0, float(orig_w)))
-                ry1 = float(np.clip(rc[:, 1].min(), 0.0, float(orig_h)))
-                rx2 = float(np.clip(rc[:, 0].max(), 0.0, float(orig_w)))
-                ry2 = float(np.clip(rc[:, 1].max(), 0.0, float(orig_h)))
+                cx_b = 0.5 * float(x1 + x2)
+                cy_b = 0.5 * float(y1 + y2)
+                a_b = max(0.0, 0.5 * float(x2 - x1))
+                b_b = max(0.0, 0.5 * float(y2 - y1))
+                rcx = m00 * cx_b + m01 * cy_b + m02
+                rcy = m10 * cx_b + m11 * cy_b + m12
+                # Demi-axes exacts de l'ellipse inscrite tournée (0 % d'inflation d'aire sur lésion ronde)
+                ra = math.hypot(m00 * a_b, m01 * b_b)
+                rb = math.hypot(m10 * a_b, m11 * b_b)
+                rx1 = float(np.clip(rcx - ra, 0.0, float(orig_w)))
+                ry1 = float(np.clip(rcy - rb, 0.0, float(orig_h)))
+                rx2 = float(np.clip(rcx + ra, 0.0, float(orig_w)))
+                ry2 = float(np.clip(rcy + rb, 0.0, float(orig_h)))
                 if (rx2 - rx1) >= 2.0 and (ry2 - ry1) >= 2.0:
                     rot_list.append([rx1, ry1, rx2, ry2])
             out_boxes = (

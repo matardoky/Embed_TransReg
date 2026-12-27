@@ -902,3 +902,127 @@ def test_ipsilateral_pair_dataset_synchronous_fliph_preserves_laterality(tmp_pat
         assert side_a == side_b, f"FlipH désynchronisé sur paire ipsilatérale : CC={side_a} vs MLO={side_b}"
         sides_seen.add(side_a)
     assert sides_seen == {"left", "right"}
+
+
+def test_audit_fixes_frozen_droppath_ellipse_rotation_per_param_ema_dropview_and_shuffled_side():
+    from src.multiview_4v.anatomy_pnl import rotate_view_and_anatomy
+    from src.multiview_4v.val_diagnostics import make_shuffled_companion_pairs
+
+    # 1. DropPath / mode .eval() forcé sur les blocs figés de DINOv2 (100 % en LP, 0..4 en FT) même après model.train()
+    vit_net = DINOv2TimmMultiLevel(
+        use_lora=True, lora_start_block=5, lora_rank=4, lora_alpha=8.0,
+        use_mlp_lora=True, mlp_lora_start_block=16, mlp_lora_rank=2, mlp_lora_alpha=4.0,
+        train_pos_embed=False, fuse_layers=(5, 11, 17, 23), use_grad_checkpoint=False,
+        vit_model_override=_MiniViT(depth=24, dim=32),
+    )
+    vit_net.set_progressive_freeze_stage(None)
+    vit_net.train()
+    assert vit_net.training is True
+    assert vit_net.model.training is False and all(not b.training for b in vit_net.model.blocks)
+
+    vit_net.set_progressive_freeze_stage(5)
+    vit_net.train()
+    assert all(not vit_net.model.blocks[i].training for i in range(5))
+    assert all(vit_net.model.blocks[i].training for i in range(5, 24))
+
+    # 2. Rotation par ellipse inscrite : 0 % d'inflation d'aire sur boîte carrée (40x40) tournée de 8°
+    ph = _make_breast_phantom(240, 180).astype(np.float32)
+    anat = compute_anatomical_pnl_maps(ph, "CC")
+    sq_box = np.array([[60.0, 90.0, 100.0, 130.0]], dtype=np.float32)  # 40 x 40 loin des bords
+    _, _, rot_sq = rotate_view_and_anatomy((ph,), anat, angle_deg=8.0, gt_boxes_xyxy=sq_box)
+    w_rot = float(rot_sq[0, 2] - rot_sq[0, 0])
+    h_rot = float(rot_sq[0, 3] - rot_sq[0, 1])
+    assert abs(w_rot - 40.0) < 1e-3 and abs(h_rot - 40.0) < 1e-3
+
+    # 3. Rampe EMA par paramètre actif : pas d'inertie résiduelle au dégel d'un paramètre en Phase 2
+    mod = nn.ModuleDict({"head": nn.Linear(4, 2, bias=False), "lora_B": nn.Linear(4, 2, bias=False)})
+    with torch.no_grad():
+        mod["head"].weight.fill_(1.0)
+        mod["lora_B"].weight.zero_()
+    mod["lora_B"].weight.requires_grad = False
+    ema = TrainableModelEMA(mod, decay=0.995)
+    for _ in range(300):
+        ema.update(mod)
+    assert ema.param_updates["lora_B.weight"] == 0
+    # Dégel Phase 2 FT : lora_B passe à 1.0 -> la rampe démarre à u=1 (pas u=301 !)
+    mod["lora_B"].weight.requires_grad = True
+    with torch.no_grad():
+        mod["lora_B"].weight.fill_(1.0)
+    ema.update(mod)
+    assert ema.param_updates["lora_B.weight"] == 1
+    assert float(ema.shadow["lora_B.weight"].mean().item()) > 0.75
+
+    # 4. Drop-View actif uniquement en Phase 2 (FT) + backbone en .eval() pendant la vue compagne no_grad
+    class _TrackBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.seen_training = []
+
+        def forward(self, x):
+            self.seen_training.append(bool(self.training))
+            return {"p2": x}
+
+    class _TrackRPN(nn.Module):
+        def forward(self, images, features, gt_instances=None):
+            prop = SimpleNamespace(proposal_boxes=SimpleNamespace(tensor=torch.tensor([[10.0, 10.0, 30.0, 30.0]])), objectness_logits=torch.tensor([0.9]))
+            return [prop], ({"loss_rpn_cls": torch.tensor(0.1, requires_grad=True)} if self.training else {})
+
+    class _TrackROIHeads(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.roi_xattn = RoIXAttnCascadeBridge(num_active_stages=2, in_dim=16, proj_dim=16)
+            self._xattn_ctx = None
+            self.seen_ctx = []
+
+        def forward(self, images, features, proposals, targets=None):
+            self.seen_ctx.append(self._xattn_ctx is not None)
+            return None, {"loss_cls": torch.tensor(0.2, requires_grad=True)}
+
+    class _TrackBase(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.backbone = _TrackBackbone()
+            self.proposal_generator = _TrackRPN()
+            self.roi_heads = _TrackROIHeads()
+
+        def preprocess_image(self, batched_inputs):
+            return SimpleNamespace(tensor=batched_inputs[0]["image"].unsqueeze(0))
+
+    det = SiameseRoIXAttnDetector(_TrackBase(), comp_top_k=8, companion_drop_prob=1.0)
+    det.train()
+    dummy_gt = SimpleNamespace(to=lambda dev: SimpleNamespace())
+    v_sup = {"image": torch.zeros(6, 64, 64), "height": 64, "width": 64, "resized_hw": (64, 64), "anatomy": anat, "supervise": True, "instances": dummy_gt}
+    v_cmp = {"image": torch.zeros(6, 64, 64), "height": 64, "width": 64, "resized_hw": (64, 64), "anatomy": anat, "supervise": False}
+
+    # Phase 1 (current_stage_idx == 1) : Drop-View inactif même à prob=1.0, et vue compagne évaluée avec backbone.eval()
+    det.current_stage_idx = 1
+    det.forward_pair(v_sup, v_cmp)
+    assert det.base_detector.roi_heads.seen_ctx == [True]
+    assert det.base_detector.backbone.seen_training == [True, False]
+    assert det.base_detector.backbone.training is True
+
+    # Phase 2 (current_stage_idx == 2) : Drop-View actif (ctx == None)
+    det.current_stage_idx = 2
+    det.forward_pair(v_sup, v_cmp)
+    assert det.base_detector.roi_heads.seen_ctx == [True, False]
+
+    # 5. Shuffled Companion apparie en priorité la même latéralité (L avec L, R avec R) d'une autre patiente
+    pairs_lr = [
+        {"pair_id": "P1_L", "empi_anon": "P1", "side": "L", "pair_mode": "dual_supervised", "n_supervised": 2,
+         "view_a": {"image_id": 1, "canonical_view": "CC", "side": "L", "supervise": True, "file_name": "1.png"},
+         "view_b": {"image_id": 2, "canonical_view": "MLO", "side": "L", "supervise": True, "file_name": "2.png"}},
+        {"pair_id": "P1_R", "empi_anon": "P1", "side": "R", "pair_mode": "dual_supervised", "n_supervised": 2,
+         "view_a": {"image_id": 3, "canonical_view": "CC", "side": "R", "supervise": True, "file_name": "3.png"},
+         "view_b": {"image_id": 4, "canonical_view": "MLO", "side": "R", "supervise": True, "file_name": "4.png"}},
+        {"pair_id": "P2_L", "empi_anon": "P2", "side": "L", "pair_mode": "dual_supervised", "n_supervised": 2,
+         "view_a": {"image_id": 5, "canonical_view": "CC", "side": "L", "supervise": True, "file_name": "5.png"},
+         "view_b": {"image_id": 6, "canonical_view": "MLO", "side": "L", "supervise": True, "file_name": "6.png"}},
+        {"pair_id": "P2_R", "empi_anon": "P2", "side": "R", "pair_mode": "dual_supervised", "n_supervised": 2,
+         "view_a": {"image_id": 7, "canonical_view": "CC", "side": "R", "supervise": True, "file_name": "7.png"},
+         "view_b": {"image_id": 8, "canonical_view": "MLO", "side": "R", "supervise": True, "file_name": "8.png"}},
+    ]
+    shuf_lr = make_shuffled_companion_pairs(pairs_lr, seed=42)
+    assert len(shuf_lr) == 8
+    for item in shuf_lr:
+        assert item["view_a"]["side"] == item["view_b"]["side"]
+        assert item["view_a"]["canonical_view"] != item["view_b"]["canonical_view"]
