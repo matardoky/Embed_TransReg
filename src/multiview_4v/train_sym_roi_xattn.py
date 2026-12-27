@@ -3,7 +3,7 @@
 Fonctionnalités clés :
 - Dataset de paires ipsilatérales `IpsilateralPairDataset16Bit` (dual 16-bit 6 ch, **zéro `LesionCrop`**,
   `ResizeShortestEdge` natif Detectron2, `FlipH` synchro avec cartes PNL).
-- Protocole LP-FT en 2 phases (miroir exact de `08f v3`) : `2` ép. `LP` (`DINOv2 NB 04` gelé) → `12` ép. `FT` (`LoRA attn 5..23 + MLP 16..23`, eval toutes les `0.5` ép.).
+- Protocole LP-FT en 2 phases : `3` ép. `LP` (`DINOv2 NB 04` gelé) → `12` ép. `FT` (`LoRA attn 5..23 + MLP 16..23`, eval toutes les `0.5` ép.).
 - **Accumulation exacte au nombre de vues supervisées (`target_supervised_views_per_step = 16`)** :
   perte de chaque vue supervisée divisée par `16.0` (poids rigoureusement égal entre paires doubles et simples).
 - Optimiseur `AdamW` avec groupes `bridge` (`lr_bridge = 3e-4`), `head` (`1.5e-4`), `backbone` LoRA + LLRD (`0.90`),
@@ -997,7 +997,7 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     rep_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write_json(out_dir / "sym_roi_xattn_params.json", cfg_dict)
 
-    stage_epochs = tuple(float(x) for x in cfg_dict.get("stage_epochs", (2.0, 12.0)))
+    stage_epochs = tuple(float(x) for x in cfg_dict.get("stage_epochs", (3.0, 12.0)))
     assert len(stage_epochs) == 2, f"stage_epochs doit contenir 2 phases (LP, FT), reçu : {stage_epochs}"
     total_epochs = int(math.ceil(sum(stage_epochs)))
     target_views_per_step = int(cfg_dict.get("target_supervised_views_per_step", 16))

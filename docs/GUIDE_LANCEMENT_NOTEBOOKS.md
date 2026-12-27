@@ -9,7 +9,7 @@ Ce guide documente les **modes d'exécution**, **scénarios Colab**, **options C
 | Ordre | Notebook | Runtime | Durée typique | Rôle |
 | :---: | :--- | :---: | :---: | :--- |
 | **1** | [`notebooks/04_build_4view_manifest_16bit.ipynb`](../notebooks/04_build_4view_manifest_16bit.ipynb) | **CPU** | `< 10 s` *(sans décodage)* | Construit `manifest_4view.json` et `exams_4view_{train,val,test}.json` sur **`1class_focal`** (`NB 08b`), vérifie l'invariant `1:1` et `0` fuite patiente. |
-| **2** | [`notebooks/05_train_eval_sym_roi_xattn.ipynb`](../notebooks/05_train_eval_sym_roi_xattn.ipynb) | **GPU** *(L4 / A100 / T4)* | `~15 s` pré-vol · `~3 min` smoke · `~10–14 h` run L4 | Pré-vol géométrique `PNL` (Étape 3.5), entraînement crash-safe `LP-FT 2+12` (Étape 4), courbes 300 DPI (Étape 5), diagnostic causal & calibration `Val` (Étape 5.5), **1 passe officielle `Test Vierge`** (Étape 6), **`6× TTA-WBF`** (Étape 6B) et galerie visuelle continue `08h`-style (Étape 7). |
+| **2** | [`notebooks/05_train_eval_sym_roi_xattn.ipynb`](../notebooks/05_train_eval_sym_roi_xattn.ipynb) | **GPU** *(L4 / A100 / T4)* | `~15 s` pré-vol · `~3 min` smoke · `~10–14 h` run L4 | Pré-vol géométrique `PNL` (Étape 3.5), entraînement crash-safe `LP-FT 3+12` (Étape 4), courbes 300 DPI (Étape 5), diagnostic causal & calibration `Val` (Étape 5.5), **1 passe officielle `Test Vierge`** (Étape 6), **`6× TTA-WBF`** (Étape 6B) et galerie visuelle continue `08h`-style (Étape 7). |
 
 ### Prérequis sur Google Drive
 - Annotations propres `1class_focal` générées par **`NB 08b`** dans :
@@ -66,19 +66,19 @@ RUN_FINAL_TEST_VIERGE          = False
 ```
 > **Point à vérifier en Étape 3.5** : la concordance réelle `|Δd_PNL|` sur les 100 paires `Val` (médiane attendue `~0.08`) et le plafond pectoral MLO (`≤ 18 %`).
 
-#### Scénario 2 — Entraînement officiel `SymRoI-XAttn` (`LP-FT 2 + 12 = 14` époques)
-Comparaison **1:1 rigoureuse** avec `08f v3` et `EC-CrossSE v2` (même backbone SSL `DINOv2 NB 04`, même protocole LP-FT, évaluation `Val` toutes les **`0.5` époque**) :
+#### Scénario 2 — Entraînement officiel `SymRoI-XAttn` (`LP-FT 3 + 12 = 15` époques)
+Même backbone SSL `DINOv2 NB 04`, Phase 1 `LP` portée à `3` époques pour stabiliser `SPM + FPN + RPN + s1 + SymRoI-XAttn` avant dégel LoRA, évaluation `Val` toutes les **`0.5` époque** :
 ```python
 DETECTOR_PRESET                = "mamm_cascade"      # ou "08f_v3" pour ablation tête 4conv1fc-512
-STAGE_EPOCHS                   = (2.0, 12.0)
+STAGE_EPOCHS                   = (3.0, 12.0)
 BBOX_REG_LOSS_TYPE             = "smooth_l1"
 RUN_MODE                       = "train_only"
 SMOKE_TEST_PAIRS               = None
-EARLY_STOPPING_ENABLED         = False               # Termine les 14 ép. du cosine complet
+EARLY_STOPPING_ENABLED         = False               # Termine les 15 ép. du cosine complet
 RUN_VAL_CAUSAL_AND_CALIBRATION = True
 RUN_FINAL_TEST_VIERGE          = False
 ```
-*Phases automatiques* : **Phase 1 `LP`** (`ep 0 → 2`, `DINOv2` gelé, `SPM + FPN + RPN + Cascade + SymRoI-XAttn` actifs) → **Phase 2 `FT`** (`ep 2 → 14`, + `LoRA attn 5..23` + `MLP 16..23`).
+*Phases automatiques* : **Phase 1 `LP`** (`ep 0 → 3`, `DINOv2` gelé, `SPM + FPN + RPN + Cascade + SymRoI-XAttn` actifs) → **Phase 2 `FT`** (`ep 3 → 15`, + `LoRA attn 5..23` + `MLP 16..23`).
 
 #### Scénario 3 — Reprise automatique après coupure Colab
 **Aucune modification nécessaire** : relancez simplement les Étapes 1 → 2 → 3 → 4 avec la **même configuration**.

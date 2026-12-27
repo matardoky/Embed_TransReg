@@ -25,7 +25,7 @@ Image MLO (16-bit 6ch) ──┘                                              �
   * Calcul forcé en **`fp32`** sous AMP (`bf16` sur L4 / `fp16` sur T4).
 * **Géométrie `PNL` à la volée** ([anatomy_pnl.py](src/multiview_4v/anatomy_pnl.py)) : calcul CPU `< 3 ms` de `d_PNL` (distance orthogonale au mamelon normalisée par $L_{\text{PNL}}$) et `r_nipple`, exclusion sécurisée du pectoral `MLO` (`[12°, 55°]`, `≤ 18 %`) + érosion cutanée `3 %` uniquement sur les clés/valeurs compagnes (`kv_eroded_mask`).
 * **Entraînement crash-safe & protocole CLAIM** ([train_sym_roi_xattn.py](src/multiview_4v/train_sym_roi_xattn.py), [val_diagnostics.py](src/multiview_4v/val_diagnostics.py)) :
-  * Protocole **LP-FT 2 phases** (`2` ép. `LP` DINOv2 gelé → `12` ép. `FT` LoRA 5..23 + MLP 16..23), accumulation exacte à `16` vues supervisées/step, `EMA 0.995`, reprise intra-époque atomique + `SIGTERM`.
+  * Protocole **LP-FT 2 phases** (`3` ép. `LP` DINOv2 gelé → `12` ép. `FT` LoRA 5..23 + MLP 16..23), accumulation exacte à `16` vues supervisées/step, `EMA 0.995`, reprise intra-époque atomique + `SIGTERM`.
   * **Pare-feu Test Vierge strict** : `train_only` → `val_calibrate` (test causal `ON / OFF / Shuffled`, taux d'appariement `CC ↔ MLO`, `AUROC(Δlogit)`, sweeps `alpha_scale` & `NMS`, calibration densité `A/B vs C/D`, Platt) → `eval_test_locked` / `eval_tta_test`.
 
 ---
@@ -48,7 +48,7 @@ python -m src.multiview_4v.train_sym_roi_xattn path/to/sym_roi_xattn_params.json
 
 ## Documentation
 
-* **[Guide Technique de Lancement des Notebooks](docs/GUIDE_LANCEMENT_NOTEBOOKS.md)** : procédures Colab (`NB 04`, `NB 05`), scénarios (`smoke-test`, `LP-FT 2+12`, reprise crash-safe, `eval_only`, `Test Vierge` + `6× TTA-WBF`), options CLI et dépannage.
+* **[Guide Technique de Lancement des Notebooks](docs/GUIDE_LANCEMENT_NOTEBOOKS.md)** : procédures Colab (`NB 04`, `NB 05`), scénarios (`smoke-test`, `LP-FT 3+12`, reprise crash-safe, `eval_only`, `Test Vierge` + `6× TTA-WBF`), options CLI et dépannage.
 * **[Archive — Rapport technique `EC-CrossSE` v2](docs/article_architecture_ec_cross_se.md)** : documentation et résultats complets de la baseline précédente au niveau FPN (`EC-CrossSE` v2, conservée comme référence comparative).
 
 ---

@@ -1006,7 +1006,7 @@ def run_locked_test_vierge_eval(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         "schema": "sym_roi_xattn_test_summary_v1",
         "exp_tag": cfg_dict.get("exp_tag", out_dir.name),
         "dataset_variant": cfg_dict.get("dataset_variant", "1class_focal"),
-        "stage_epochs": cfg_dict.get("stage_epochs", [2.0, 12.0]),
+        "stage_epochs": cfg_dict.get("stage_epochs", [3.0, 12.0]),
         "eval_ckpt": eval_ckpt.name,
         "locked_alpha_scale": float(locked_cfg.get("locked_alpha_scale", 1.0)),
         "locked_nms_thresh": locked_nms,
