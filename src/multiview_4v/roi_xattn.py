@@ -2,10 +2,14 @@
 
 Choix dimensionnés pour EMBED (`2 044` paires, DINOv2 ViT-L/14 SSL + FPN + Cascade R-CNN) :
 - **100 % bi-vue** : backbone, FPN `p2..p6` et RPN strictement siamois et partagés entre `CC` et `MLO`.
+- **Pool compagnon `top-64` raffiné par l'étage `s1`** : propositions RPN (`≤ 1000`) régressées et scorées par `s1`
+  (`fg_logit = z_fg - z_bg`), filtrées par `kv_eroded_mask` aux centres `s1`, dédupliquées par NMS (`0.55`) puis tronquées
+  à `top-64`, garantissant l'alignement spatial dans `qk_proj` aux étages `s2` et `s3`.
 - **Cross-attention symétrique `RoI <-> RoI`** aux étages `s2` et `s3` (`~134k` params au total pour `FC_DIM=256`) :
   projection `qk_proj` partagée (`sim(CC, MLO) == sim(MLO, CC)`), `v_proj`, `LayerNorm`, stop-gradient compagnon `top-64`.
-- **A priori géométrique combiné `-λ_d · |Δd_PNL| - λ_r · |Δr_nipple|`** (+ jeton `null` calibré `null_key + null_bias`,
-  initialisé à `log(8)` et exclu du weight decay) : combine l'axe mamelon-pectoral et la distance radiale au mamelon.
+- **A priori géométrique multi-échelles par tête `-λ_{d,h} · |Δd_PNL| - λ_{r,h} · φ_β(|Δr_nipple|)`** :
+  initialisation étagée des 4 têtes (`λ_d = [8.0, 5.0, 3.5, 2.0]`, `λ_r = [4.5, 3.0, 1.5, 0.5]`), pénalité Smooth-L1
+  (`β = 0.15`) absorbant la parallaxe projective de `r_nipple` en périphérie, et jeton `null` calibré (`log(8)`, hors *weight decay*).
 - **Zéro fuite mono-vue** : `zero_cls` ne reçoit que `[ctx, q * ctx, p_match, exp_dd, exp_dr]` (si aucun compagnon ne matche,
   le vecteur tend vers une constante indépendante de `h_t` -> impossible de tricher en mono-vue).
 - **Boîtes 100 % natives Detectron2 (`smooth_l1`)** ; aucune perte auxiliaire fragile.
@@ -19,6 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 ARCH_NAME = "sym_roi_xattn"
 
@@ -50,10 +55,88 @@ def sample_boxes_anatomy(
     return d_t[iy, ix], r_t[iy, ix], m_t[iy, ix] >= 0.5
 
 
+class _BoxListProxy:
+    """Proxy minimal compatible avec `detectron2.structures.Boxes` pour tests CPU sans Detectron2."""
+
+    def __init__(self, tensor: torch.Tensor):
+        self.tensor = tensor
+
+    def __len__(self) -> int:
+        return int(self.tensor.shape[0])
+
+
+class _ProposalsProxy:
+    """Proxy minimal d'`Instances` exposant `proposal_boxes` et `__len__` pour `predict_boxes`."""
+
+    def __init__(self, boxes_tensor: torch.Tensor):
+        self.proposal_boxes = _BoxListProxy(boxes_tensor)
+
+    def __len__(self) -> int:
+        return int(self.proposal_boxes.tensor.shape[0])
+
+
+def _nms_topk_boxes(
+    boxes: torch.Tensor,
+    scores: torch.Tensor,
+    iou_thr: float,
+    top_k: int,
+) -> torch.Tensor:
+    """Déduplique par NMS en ordre décroissant de score puis tronque à `top_k`."""
+    k_max = max(1, int(top_k))
+    n = int(boxes.shape[0])
+    if n <= 1:
+        return torch.arange(n, device=boxes.device, dtype=torch.long)[:k_max]
+    try:
+        from torchvision.ops import nms as _tv_nms
+
+        return _tv_nms(boxes.float(), scores.float(), float(iou_thr))[:k_max]
+    except Exception:
+        order = torch.argsort(scores.float(), descending=True)
+        b = boxes.float()
+        areas = (b[:, 2] - b[:, 0]).clamp(min=0.0) * (b[:, 3] - b[:, 1]).clamp(min=0.0)
+        keep_list: List[int] = []
+        while order.numel() > 0 and len(keep_list) < k_max:
+            i = int(order[0].item())
+            keep_list.append(i)
+            if order.numel() == 1:
+                break
+            rest = order[1:]
+            xx1 = torch.maximum(b[i, 0], b[rest, 0])
+            yy1 = torch.maximum(b[i, 1], b[rest, 1])
+            xx2 = torch.minimum(b[i, 2], b[rest, 2])
+            yy2 = torch.minimum(b[i, 3], b[rest, 3])
+            inter = (xx2 - xx1).clamp(min=0.0) * (yy2 - yy1).clamp(min=0.0)
+            iou = inter / (areas[i] + areas[rest] - inter).clamp(min=1e-6)
+            order = rest[iou <= float(iou_thr)]
+        return torch.tensor(keep_list, device=boxes.device, dtype=torch.long)
+
+
+def _build_staggered_gamma_init(
+    num_heads: int,
+    mults_4h: Tuple[float, float, float, float],
+    param_scale: float,
+    enabled: bool = True,
+) -> torch.Tensor:
+    """Construit l'initialisation `gamma` telle que `lambda_init * exp(scale * gamma) = lambda_init * mult_h`."""
+    h = int(num_heads)
+    if (not enabled) or h <= 1:
+        return torch.zeros(h, dtype=torch.float32)
+    if h == 4:
+        mults = torch.tensor(mults_4h, dtype=torch.float32)
+    else:
+        mults = torch.exp(
+            torch.linspace(math.log(float(mults_4h[0])), math.log(float(mults_4h[-1])), steps=h, dtype=torch.float32)
+        )
+    return torch.log(mults) / float(param_scale)
+
+
 class RoIXAttnHead(nn.Module):
     """Tête de cross-attention symétrique `RoI <-> RoI` (~67k params pour `in_dim=256`)."""
 
     LAMBDA_PARAM_SCALE = 3.0
+    # Pour lambda_d_init=5.0 -> [8.0, 5.0, 3.5, 2.0] ; pour lambda_r_init=3.0 -> [4.5, 3.0, 1.5, 0.5]
+    DEFAULT_HEAD_MULTS_D: Tuple[float, float, float, float] = (1.6, 1.0, 0.7, 0.4)
+    DEFAULT_HEAD_MULTS_R: Tuple[float, float, float, float] = (1.5, 1.0, 0.5, 1.0 / 6.0)
 
     def __init__(
         self,
@@ -64,6 +147,8 @@ class RoIXAttnHead(nn.Module):
         lambda_r_init: float = 3.0,
         null_bias_init: float = math.log(8.0),
         pnl_jitter_std: float = 0.0,
+        head_stagger: bool = True,
+        r_smooth_beta: float = 0.15,
     ):
         super().__init__()
         if proj_dim % num_heads != 0:
@@ -73,6 +158,8 @@ class RoIXAttnHead(nn.Module):
         self.lambda_d_init = float(lambda_d_init)
         self.lambda_r_init = float(lambda_r_init)
         self.pnl_jitter_std = max(0.0, float(pnl_jitter_std))
+        self.head_stagger = bool(head_stagger)
+        self.r_smooth_beta = max(0.0, float(r_smooth_beta))
 
         # Projection Q/K partagée (symétrie CC <-> MLO, -33 % de paramètres)
         self.qk_proj = nn.Linear(in_dim, proj_dim, bias=False)
@@ -80,11 +167,19 @@ class RoIXAttnHead(nn.Module):
         self.qk_norm = nn.LayerNorm(proj_dim)
         self.v_norm = nn.LayerNorm(proj_dim)
 
-        # Jeton « aucune correspondance » + biais géométriques (d_PNL et r_nipple, tous sans weight decay)
+        # Jeton « aucune correspondance » + biais géométriques étagés par tête (tous hors weight decay)
         self.null_key = nn.Parameter(torch.randn(self.num_heads, self.head_dim) * 0.02)
         self.null_bias = nn.Parameter(torch.full((self.num_heads,), float(null_bias_init)))
-        self.gamma_d = nn.Parameter(torch.zeros(self.num_heads))
-        self.gamma_r = nn.Parameter(torch.zeros(self.num_heads))
+        self.gamma_d = nn.Parameter(
+            _build_staggered_gamma_init(
+                self.num_heads, self.DEFAULT_HEAD_MULTS_D, self.LAMBDA_PARAM_SCALE, enabled=self.head_stagger
+            )
+        )
+        self.gamma_r = nn.Parameter(
+            _build_staggered_gamma_init(
+                self.num_heads, self.DEFAULT_HEAD_MULTS_R, self.LAMBDA_PARAM_SCALE, enabled=self.head_stagger
+            )
+        )
 
         # Entrée strictement cross-vue : [ctx, q * ctx, p_match, exp_dd, exp_dr] (zéro fuite mono-vue)
         self.zero_cls = nn.Linear(2 * proj_dim + 3, 1, bias=True)
@@ -96,6 +191,12 @@ class RoIXAttnHead(nn.Module):
 
     def distance_lambda_r(self) -> torch.Tensor:
         return self.lambda_r_init * torch.exp(self.LAMBDA_PARAM_SCALE * self.gamma_r.float())
+
+    def radial_distance_penalty(self, diff_r: torch.Tensor) -> torch.Tensor:
+        """Pénalité Smooth-L1 sur `|Δr_nipple|` : quadratique douce pour `|Δr| < β` (parallaxe), linéaire au-delà."""
+        if self.r_smooth_beta <= 0.0:
+            return diff_r
+        return F.smooth_l1_loss(diff_r, torch.zeros_like(diff_r), beta=self.r_smooth_beta, reduction="none")
 
     def forward(
         self,
@@ -132,12 +233,13 @@ class RoIXAttnHead(nn.Module):
 
             diff_d = (d_tf.unsqueeze(1) - d_cf.unsqueeze(0)).abs()                      # (N_t, N_c)
             diff_r = (r_tf.unsqueeze(1) - r_cf.unsqueeze(0)).abs()                      # (N_t, N_c)
+            pen_r = self.radial_distance_penalty(diff_r)                                # (N_t, N_c)
             lam_d = self.distance_lambda_d().view(H, 1, 1)
             lam_r = self.distance_lambda_r().view(H, 1, 1)
             logits = (
                 torch.matmul(qh, k.transpose(1, 2)) / math.sqrt(D)
                 - lam_d * diff_d.unsqueeze(0)
-                - lam_r * diff_r.unsqueeze(0)
+                - lam_r * pen_r.unsqueeze(0)
             )
             null = (qh * self.null_key.float().unsqueeze(1)).sum(-1, keepdim=True) / math.sqrt(D)
             null = null + self.null_bias.float().view(H, 1, 1)
@@ -179,6 +281,8 @@ class RoIXAttnCascadeBridge(nn.Module):
         lambda_d_init: float = 5.0,
         lambda_r_init: float = 3.0,
         pnl_jitter_std: float = 0.0,
+        head_stagger: bool = True,
+        r_smooth_beta: float = 0.15,
     ):
         super().__init__()
         self.heads = nn.ModuleList(
@@ -190,6 +294,8 @@ class RoIXAttnCascadeBridge(nn.Module):
                     lambda_d_init,
                     lambda_r_init,
                     pnl_jitter_std=pnl_jitter_std,
+                    head_stagger=head_stagger,
+                    r_smooth_beta=r_smooth_beta,
                 )
                 for _ in range(max(1, int(num_active_stages)))
             ]
@@ -211,6 +317,8 @@ class RoIXAttnCascadeBridge(nn.Module):
     def gate_summary(self) -> Dict[str, Any]:
         z = [float(h.zero_cls.weight.detach().float().norm().item()) for h in self.heads]
         p = [float(h.qk_proj.weight.detach().float().norm().item()) for h in self.heads]
+        ld_heads = [[round(float(v), 3) for v in h.distance_lambda_d().detach().cpu().tolist()] for h in self.heads]
+        lr_heads = [[round(float(v), 3) for v in h.distance_lambda_r().detach().cpu().tolist()] for h in self.heads]
         ld = [float(h.distance_lambda_d().detach().mean().item()) for h in self.heads]
         lr = [float(h.distance_lambda_r().detach().mean().item()) for h in self.heads]
         nb = [float(h.null_bias.detach().float().mean().item()) for h in self.heads]
@@ -224,6 +332,10 @@ class RoIXAttnCascadeBridge(nn.Module):
             "lambda_d_s3": round(ld[1] if len(ld) > 1 else ld[0], 3),
             "lambda_r_s2": round(lr[0], 3),
             "lambda_r_s3": round(lr[1] if len(lr) > 1 else lr[0], 3),
+            "lambda_d_heads_s2": ld_heads[0],
+            "lambda_d_heads_s3": ld_heads[1] if len(ld_heads) > 1 else ld_heads[0],
+            "lambda_r_heads_s2": lr_heads[0],
+            "lambda_r_heads_s3": lr_heads[1] if len(lr_heads) > 1 else lr_heads[0],
             "lambda_s2": round(ld[0] + lr[0], 3),
             "lambda_s3": round((ld[1] + lr[1]) if len(ld) > 1 else (ld[0] + lr[0]), 3),
             "null_bias_s2": round(nb[0], 3),
@@ -258,6 +370,8 @@ def register_roixattn_cascade_roi_heads() -> None:
                 lambda_d_init=float(xcfg.LAMBDA_D_INIT),
                 lambda_r_init=float(xcfg.LAMBDA_R_INIT),
                 pnl_jitter_std=float(getattr(xcfg, "PNL_JITTER_STD", 0.0)),
+                head_stagger=bool(getattr(xcfg, "HEAD_STAGGER", True)),
+                r_smooth_beta=float(getattr(xcfg, "R_SMOOTH_BETA", 0.15)),
             )
             self._xattn_ctx: Optional[Dict[str, Any]] = None
             self._last_eval_diag: Optional[Dict[str, Any]] = None
@@ -276,7 +390,12 @@ def register_roixattn_cascade_roi_heads() -> None:
             scores, proposal_deltas = self.box_predictor[stage](box_features)
 
             ctx = self._xattn_ctx
-            if stage >= 1 and ctx is not None and len(proposals) == 1:
+            if (
+                stage >= 1
+                and ctx is not None
+                and len(proposals) == 1
+                and (self.training or float(self.roi_xattn.eval_alpha_scale) != 0.0)
+            ):
                 comp_boxes_t: torch.Tensor = ctx["comp_boxes"]
                 if comp_boxes_t.shape[0] > 0 and box_features.shape[0] > 0:
                     comp_feat_list = [ctx["comp_features"][f] for f in self.box_in_features]
@@ -309,10 +428,18 @@ def register_roixattn_cascade_roi_heads() -> None:
 class SiameseRoIXAttnDetector(nn.Module):
     """Détecteur siamois 100 % bi-vue (`CC <-> MLO`) : Backbone/FPN/RPN Detectron2 + `RoIXAttnCascadeROIHeads`."""
 
-    def __init__(self, base_detector: nn.Module, comp_top_k: int = 64):
+    def __init__(
+        self,
+        base_detector: nn.Module,
+        comp_top_k: int = 64,
+        comp_s1_max_proposals: int = 1000,
+        comp_nms_thresh: float = 0.55,
+    ):
         super().__init__()
         self.base_detector = base_detector
         self.comp_top_k = max(1, int(comp_top_k))
+        self.comp_s1_max_proposals = max(self.comp_top_k, int(comp_s1_max_proposals))
+        self.comp_nms_thresh = float(comp_nms_thresh)
         self.current_stage_idx = 1
 
     @property
@@ -379,6 +506,80 @@ class SiameseRoIXAttnDetector(nn.Module):
         img_b, feat_b = self._run_backbone_single(view_b, no_grad=no_grad)
         return img_a, feat_a, img_b, feat_b
 
+    def _refine_comp_proposals_s1(
+        self,
+        boxes: torch.Tensor,
+        rpn_scores: Optional[torch.Tensor],
+        comp_features: Dict[str, torch.Tensor],
+        resized_hw: Tuple[int, int],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Raffine et score les propositions compagnes via l'étage `s1` (`stage 0`) sous `torch.no_grad()`.
+
+        Retombe proprement sur `(boxes, rpn_scores)` si `roi_heads` est un stub minimal de test sans `s1`.
+        """
+        if int(boxes.shape[0]) == 0:
+            return boxes, rpn_scores
+
+        # Plafonne l'entrée pré-s1 à `comp_s1_max_proposals` (défaut 1000 = POST_NMS_TOPK_TEST -> parité train/eval)
+        if int(boxes.shape[0]) > self.comp_s1_max_proposals:
+            if rpn_scores is not None:
+                pre_idx = torch.topk(rpn_scores.float(), k=self.comp_s1_max_proposals).indices
+            else:
+                pre_idx = slice(None, self.comp_s1_max_proposals)
+            boxes = boxes[pre_idx]
+            if rpn_scores is not None:
+                rpn_scores = rpn_scores[pre_idx]
+
+        rh = getattr(self.base_detector, "roi_heads", None)
+        has_s1 = (
+            rh is not None
+            and hasattr(rh, "box_in_features")
+            and hasattr(rh, "box_pooler")
+            and hasattr(rh, "box_head")
+            and hasattr(rh, "box_predictor")
+            and len(rh.box_head) > 0
+            and len(rh.box_predictor) > 0
+            and all(f in comp_features for f in rh.box_in_features)
+        )
+        if not has_s1:
+            return boxes, rpn_scores
+
+        boxes_f = boxes.detach().float()
+        try:
+            from detectron2.structures import Boxes as _D2Boxes
+
+            pool_boxes: List[Any] = [_D2Boxes(boxes_f)]
+        except ImportError:
+            pool_boxes = [_BoxListProxy(boxes_f)]
+
+        comp_feat_list = [comp_features[f] for f in rh.box_in_features]
+        with torch.no_grad():
+            h_s1 = rh.box_head[0](rh.box_pooler(comp_feat_list, pool_boxes))
+            s1_scores, s1_deltas = rh.box_predictor[0](h_s1)
+            # Log-odds foreground exact (scores[:, 0] - scores[:, 1] en détection 1 classe)
+            fg_scores = s1_scores[:, :-1].float().max(dim=-1).values - s1_scores[:, -1].float()
+            b2b = getattr(rh.box_predictor[0], "box2box_transform", None)
+            if b2b is not None:
+                boxes_s1 = b2b.apply_deltas(s1_deltas.float(), boxes_f)[:, :4]
+            else:
+                boxes_s1 = rh.box_predictor[0].predict_boxes(
+                    (s1_scores.float(), s1_deltas.float()), [_ProposalsProxy(boxes_f)]
+                )[0][:, :4]
+
+        nh, nw = max(int(resized_hw[0]), 1), max(int(resized_hw[1]), 1)
+        boxes_s1 = boxes_s1.detach().float().clone()
+        boxes_s1[:, 0].clamp_(0.0, float(nw))
+        boxes_s1[:, 2].clamp_(0.0, float(nw))
+        boxes_s1[:, 1].clamp_(0.0, float(nh))
+        boxes_s1[:, 3].clamp_(0.0, float(nh))
+        keep_geom = (
+            torch.isfinite(boxes_s1).all(dim=-1)
+            & torch.isfinite(fg_scores)
+            & ((boxes_s1[:, 2] - boxes_s1[:, 0]) >= 1.0)
+            & ((boxes_s1[:, 3] - boxes_s1[:, 1]) >= 1.0)
+        )
+        return boxes_s1[keep_geom], fg_scores.detach()[keep_geom]
+
     def _extract_comp_ctx(
         self,
         comp_proposals,
@@ -389,23 +590,61 @@ class SiameseRoIXAttnDetector(nn.Module):
     ) -> Dict[str, Any]:
         inst = comp_proposals[0]
         boxes = inst.proposal_boxes.tensor.detach()
+        if (not self.training) and float(self.bridge.eval_alpha_scale) == 0.0:
+            empty_f = boxes.new_empty((0,), dtype=torch.float32)
+            return {
+                "comp_boxes": boxes[:0],
+                "comp_d_pnl": empty_f,
+                "comp_r_nipple": empty_f.clone(),
+                "comp_features": comp_features,
+                "target_anatomy": target_view["anatomy"],
+                "target_resized_hw": target_view["resized_hw"],
+                "collect_diag": bool(collect_diag),
+            }
         if boxes.shape[0] > 0:
-            d_all, r_all, valid_kv = sample_boxes_anatomy(boxes, comp_view["resized_hw"], comp_view["anatomy"], use_kv_mask=True)
+            rpn_scores = inst.objectness_logits.detach() if hasattr(inst, "objectness_logits") else None
+            boxes, scores_cand = self._refine_comp_proposals_s1(
+                boxes, rpn_scores, comp_features, comp_view["resized_hw"]
+            )
+        else:
+            scores_cand = None
+
+        if boxes.shape[0] > 0:
+            d_all, r_all, valid_kv = sample_boxes_anatomy(
+                boxes, comp_view["resized_hw"], comp_view["anatomy"], use_kv_mask=True
+            )
             if bool(valid_kv.any().item()):
                 boxes = boxes[valid_kv]
                 d_c = d_all[valid_kv]
                 r_c = r_all[valid_kv]
-                scores_obj = inst.objectness_logits.detach()[valid_kv] if hasattr(inst, "objectness_logits") else None
+                scores_cand = scores_cand[valid_kv] if scores_cand is not None else None
             else:
                 boxes = boxes[:0]
                 d_c = d_all[:0]
                 r_c = r_all[:0]
-                scores_obj = None
-            if boxes.shape[0] > self.comp_top_k:
-                top_idx = torch.topk(scores_obj, k=self.comp_top_k).indices if scores_obj is not None else slice(None, self.comp_top_k)
-                boxes = boxes[top_idx]
-                d_c = d_c[top_idx]
-                r_c = r_c[top_idx]
+                scores_cand = None
+
+            if boxes.shape[0] > 0:
+                if (
+                    scores_cand is not None
+                    and 0.0 < self.comp_nms_thresh < 1.0
+                    and boxes.shape[0] > 1
+                ):
+                    keep_idx = _nms_topk_boxes(
+                        boxes, scores_cand, iou_thr=self.comp_nms_thresh, top_k=self.comp_top_k
+                    )
+                    boxes = boxes[keep_idx]
+                    d_c = d_c[keep_idx]
+                    r_c = r_c[keep_idx]
+                elif boxes.shape[0] > self.comp_top_k:
+                    top_idx = (
+                        torch.topk(scores_cand, k=self.comp_top_k).indices
+                        if scores_cand is not None
+                        else slice(None, self.comp_top_k)
+                    )
+                    boxes = boxes[top_idx]
+                    d_c = d_c[top_idx]
+                    r_c = r_c[top_idx]
         else:
             d_c = boxes.new_empty((0,), dtype=torch.float32)
             r_c = boxes.new_empty((0,), dtype=torch.float32)

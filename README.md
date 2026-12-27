@@ -16,10 +16,11 @@ Image MLO (16-bit 6ch) ──┘                                              �
 ```
 
 * **Backbone & FPN partagés** ([vitdet_v3_backbone.py](src/multiview_4v/vitdet_v3_backbone.py)) : `DINOv2 ViT-L/14 (NB 04)` + LoRA hybride (`attn 5..23` + `MLP 16..23`) + `SPM v3` (canaux `CLAHE16 / Dense16 / Glob16`) + `MultiScaleFPN (p2..p6)`, évalué en batch `B=2` (entraînement & inférence).
-* **Tête Detectron2 `mamm_cascade`** : `FastRCNNConvFCHead` allégée (`2 conv 3×3 + 1 FC 256 + LN`, `13,2M` params — ÷2 vs `08f_v3`) avec ancres mammographiques `[[24,32], [48,64], [96,128], [192,256], [384,512]]` et résolution `896×1536` (`08f_v3` toujours disponible via `DETECTOR_PRESET`).
+* **Tête Detectron2 `mamm_cascade`** : `FastRCNNConvFCHead` allégée (`2 conv 3×3 + 1 FC 256 + LN`, `13,2M` params — ÷2 vs `08f_v3`) avec ancres mammographiques `[[24,32], [48,64], [96,128], [192,256], [384,512]]` et résolution `800×1333` (`[704, 800, 896]` en `6× TTA-WBF` ; `08f_v3` toujours disponible via `DETECTOR_PRESET`).
 * **Module `SymRoI-XAttn` (~134k params)** ([roi_xattn.py](src/multiview_4v/roi_xattn.py)) :
   * Injecté uniquement dans les étages **`s2` et `s3`** du `CascadeROIHeads` natif (correction résiduelle `Δlogit` sur le score foreground ; boîtes 100 % natives `smooth_l1`).
-  * **Projection `qk_proj` symétrique partagée** (`CC ↔ MLO`) + **a priori géométrique anatomique combiné** `−λ_d·|Δd_PNL| − λ_r·|Δr_nipple|` (`λ_d`, `λ_r` appris par tête, hors *weight decay*).
+  * **Pool compagnon `top-64` raffiné par `s1`** : propositions RPN (`≤ 1000`) régressées et scorées par l'étage `s1` (`z_fg − z_bg`), filtrées par `kv_eroded_mask` aux centres `s1` et dédupliquées par NMS (`0.55`) avant troncature `top-64` (alignement exact des distributions spatiales dans `qk_proj`).
+  * **Projection `qk_proj` symétrique partagée** (`CC ↔ MLO`) + **a priori géométrique multi-échelles par tête** `−λ_{d,h}·|Δd_PNL| − λ_{r,h}·φ_β(|Δr_nipple|)` (`λ_d = [8.0, 5.0, 3.5, 2.0]`, `λ_r = [4.5, 3.0, 1.5, 0.5]`, Smooth-$L_1$ `β = 0.15` absorbant la parallaxe périphérique de `r_nipple`, hors *weight decay*).
   * **Jeton `null` calibré** (`null_key + null_bias = log(8)`) et **zéro fuite mono-vue** (`zero_cls([ctx, q ⊙ ctx, p_match, E[|Δd|], E[|Δr|]])` initialisé à zéro).
   * Calcul forcé en **`fp32`** sous AMP (`bf16` sur L4 / `fp16` sur T4).
 * **Géométrie `PNL` à la volée** ([anatomy_pnl.py](src/multiview_4v/anatomy_pnl.py)) : calcul CPU `< 3 ms` de `d_PNL` (distance orthogonale au mamelon normalisée par $L_{\text{PNL}}$) et `r_nipple`, exclusion sécurisée du pectoral `MLO` (`[12°, 55°]`, `≤ 18 %`) + érosion cutanée `3 %` uniquement sur les clés/valeurs compagnes (`kv_eroded_mask`).

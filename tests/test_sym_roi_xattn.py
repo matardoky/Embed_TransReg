@@ -737,3 +737,168 @@ def test_16bit_augmentations_vflip_cc_rotation_spm_photo_and_pnl_jitter(tmp_path
     assert vis1["seed_used"] != vis2["seed_used"]
     assert all(r["air_leak_max"] == 0.0 for r in vis1["records"])
     assert all(not r["do_vflip"] for r in vis1["records"] if r["canonical_view"] == "MLO")
+
+
+def test_staggered_multihead_priors_and_smooth_l1_radial_penalty():
+    # 1. Étagement exact des 4 têtes par défaut : λ_d = [8.0, 5.0, 3.5, 2.0], λ_r = [4.5, 3.0, 1.5, 0.5]
+    head = RoIXAttnHead(in_dim=32, proj_dim=16, num_heads=4, lambda_d_init=5.0, lambda_r_init=3.0)
+    assert torch.allclose(head.distance_lambda_d(), torch.tensor([8.0, 5.0, 3.5, 2.0]), atol=1e-4)
+    assert torch.allclose(head.distance_lambda_r(), torch.tensor([4.5, 3.0, 1.5, 0.5]), atol=1e-4)
+
+    # Généralisation log-espacée pour num_heads != 4 et option head_stagger=False
+    head_2h = RoIXAttnHead(in_dim=32, proj_dim=16, num_heads=2, lambda_d_init=5.0, lambda_r_init=3.0)
+    assert torch.allclose(head_2h.distance_lambda_d(), torch.tensor([8.0, 2.0]), atol=1e-4)
+    assert torch.allclose(head_2h.distance_lambda_r(), torch.tensor([4.5, 0.5]), atol=1e-4)
+
+    head_flat = RoIXAttnHead(
+        in_dim=32, proj_dim=16, num_heads=4, lambda_d_init=5.0, lambda_r_init=3.0, head_stagger=False
+    )
+    assert torch.allclose(head_flat.distance_lambda_d(), torch.full((4,), 5.0))
+    assert torch.allclose(head_flat.distance_lambda_r(), torch.full((4,), 3.0))
+
+    # 2. Smooth-L1 (β=0.15) adoucit fortement la parallaxe périphérique modérée (|Δr|=0.08) tout en rejetant à longue portée
+    dr_small = torch.tensor([0.08])
+    dr_large = torch.tensor([0.70])
+    pen_small = head.radial_distance_penalty(dr_small)
+    pen_large = head.radial_distance_penalty(dr_large)
+    assert torch.allclose(pen_small, (dr_small ** 2) / (2.0 * 0.15), atol=1e-6)
+    assert float(pen_small.item()) < 0.30 * float(dr_small.item())
+    assert torch.allclose(pen_large, dr_large - 0.5 * 0.15, atol=1e-6)
+
+    head_l1 = RoIXAttnHead(in_dim=32, proj_dim=16, num_heads=4, r_smooth_beta=0.0)
+    assert torch.equal(head_l1.radial_distance_penalty(dr_small), dr_small)
+
+    # 3. AdamW step 0 (quand zero_cls == 0 -> grad gamma == 0) préserve exactement l'étagement grâce à wd=0.0
+    br = RoIXAttnCascadeBridge(num_active_stages=2, in_dim=32, proj_dim=16, num_heads=4)
+    gs0 = br.gate_summary()
+    assert gs0["lambda_d_heads_s2"] == [8.0, 5.0, 3.5, 2.0]
+    assert gs0["lambda_r_heads_s2"] == [4.5, 3.0, 1.5, 0.5]
+    params_no_wd = [p for n, p in br.named_parameters() if _is_no_decay_param(n)]
+    params_wd = [p for n, p in br.named_parameters() if not _is_no_decay_param(n)]
+    opt = torch.optim.AdamW(
+        [{"params": params_no_wd, "lr": 3e-4, "weight_decay": 0.0}, {"params": params_wd, "lr": 3e-4, "weight_decay": 0.05}]
+    )
+    h_t = torch.randn(4, 32, requires_grad=True)
+    h_c = torch.randn(8, 32)
+    d_t, r_t = torch.rand(4), torch.rand(4)
+    d_c, r_c = torch.rand(8), torch.rand(8)
+    opt.zero_grad()
+    br.forward_stage(0, h_t, d_t, r_t, h_c, d_c, r_c)[0].sub(1.0).pow(2).mean().backward()
+    opt.step()
+    assert torch.allclose(br.heads[0].distance_lambda_d(), torch.tensor([8.0, 5.0, 3.5, 2.0]), atol=1e-5)
+    assert torch.allclose(br.heads[0].distance_lambda_r(), torch.tensor([4.5, 3.0, 1.5, 0.5]), atol=1e-5)
+
+
+def test_s1_companion_pool_refinement_scoring_kv_mask_and_nms():
+    """Vérifie que `_extract_comp_ctx` construit le pool compagnon via `s1` (boîtes régressées + score fg + NMS)."""
+    ph_mlo = _make_breast_phantom(240, 180, with_pectoral=True, bad_pectoral=False)
+    anat_mlo = compute_anatomical_pnl_maps(ph_mlo, canonical_view="MLO", skin_erosion_frac=0.03)
+    anat_cc = compute_anatomical_pnl_maps(_make_breast_phantom(240, 180, with_pectoral=False), canonical_view="CC")
+
+    # 4 propositions RPN compagnes :
+    # - #0 & #1 : fort score RPN, toutes deux régressées par s1 vers la MÊME boîte [70, 110, 110, 150] -> dédupliquées par NMS(0.55)
+    # - #2 : fort score RPN dans le parenchyme, mais régressée par s1 DANS le muscle pectoral [5, 10, 25, 40] -> exclue par kv_eroded_mask
+    # - #3 : FAIBLE score RPN (-2.0), mais fort score foreground s1 (+4.0) sur une 2e lésion [80, 150, 115, 185] -> sauvée dans top_k=2 !
+    rpn_boxes = torch.tensor([
+        [66.0, 106.0, 106.0, 146.0],
+        [72.0, 112.0, 112.0, 152.0],
+        [50.0, 60.0, 80.0, 90.0],
+        [78.0, 148.0, 113.0, 183.0],
+    ], dtype=torch.float32)
+    rpn_obj = torch.tensor([5.0, 4.5, 4.0, -2.0], dtype=torch.float32)
+
+    target_s1_boxes = torch.tensor([
+        [70.0, 110.0, 110.0, 150.0],
+        [71.0, 111.0, 111.0, 151.0],  # IoU > 0.90 avec #0 -> supprimée par NMS 0.55
+        [5.0, 10.0, 25.0, 40.0],      # centre (15, 25) dans le triangle pectoral MLO -> kv_eroded_mask == 0
+        [80.0, 150.0, 115.0, 185.0],  # 2e lésion distincte sauvée par s1 !
+    ], dtype=torch.float32)
+    # Logits s1 (fg, bg) : marges fg = [+3.0, +2.5, +5.0 (mais dans pectoral!), +4.0]
+    s1_cls_logits = torch.tensor([
+        [2.0, -1.0],
+        [1.5, -1.0],
+        [3.0, -2.0],
+        [2.5, -1.5],
+    ], dtype=torch.float32)
+
+    class _MockPooler(nn.Module):
+        def forward(self, feat_list, box_lists):
+            n = len(box_lists[0])
+            return torch.arange(n, dtype=torch.float32).unsqueeze(1)
+
+    class _MockBoxHead0(nn.Module):
+        def forward(self, x):
+            return x
+
+    class _MockB2B:
+        def apply_deltas(self, deltas, boxes):
+            return deltas
+
+    class _MockPredictor0(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.box2box_transform = _MockB2B()
+
+        def forward(self, h):
+            idx = h.squeeze(1).long()
+            return s1_cls_logits[idx], target_s1_boxes[idx]
+
+    class _MockCascadeROIHeads(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.box_in_features = ["p2"]
+            self.box_pooler = _MockPooler()
+            self.box_head = nn.ModuleList([_MockBoxHead0()])
+            self.box_predictor = nn.ModuleList([_MockPredictor0()])
+            self.roi_xattn = RoIXAttnCascadeBridge(num_active_stages=2, in_dim=16, proj_dim=16)
+
+    class _MockBaseDet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.roi_heads = _MockCascadeROIHeads()
+
+    det = SiameseRoIXAttnDetector(_MockBaseDet(), comp_top_k=2, comp_s1_max_proposals=1000, comp_nms_thresh=0.55)
+    prop = SimpleNamespace(proposal_boxes=SimpleNamespace(tensor=rpn_boxes), objectness_logits=rpn_obj)
+    comp_view = {"resized_hw": (240, 180), "anatomy": anat_mlo}
+    tgt_view = {"resized_hw": (240, 180), "anatomy": anat_cc}
+
+    ctx = det._extract_comp_ctx([prop], {"p2": torch.zeros(1, 8, 60, 45)}, comp_view, tgt_view)
+    # #2 exclu (pectoral), #1 supprimé par NMS vs #0, #3 classé n°1 (fg=+4.0) devant #0 (fg=+3.0) !
+    expected_boxes = torch.stack([target_s1_boxes[3], target_s1_boxes[0]], dim=0)
+    assert torch.allclose(ctx["comp_boxes"], expected_boxes)
+
+    # Vérifie que (d_c, r_c) sont bien échantillonnés aux centres régressés par s1 (et non RPN)
+    from src.multiview_4v.roi_xattn import sample_boxes_anatomy
+    d_exp, r_exp, valid_exp = sample_boxes_anatomy(expected_boxes, (240, 180), anat_mlo, use_kv_mask=True)
+    assert bool(valid_exp.all().item()) is True
+    assert torch.allclose(ctx["comp_d_pnl"], d_exp)
+    assert torch.allclose(ctx["comp_r_nipple"], r_exp)
+
+    # Bypass rapide en eval lorsque eval_alpha_scale == 0.0 (Bridge OFF)
+    det.eval()
+    det.bridge.eval_alpha_scale = 0.0
+    ctx_off = det._extract_comp_ctx([prop], {"p2": torch.zeros(1, 8, 60, 45)}, comp_view, tgt_view)
+    assert int(ctx_off["comp_boxes"].shape[0]) == 0
+
+
+def test_ipsilateral_pair_dataset_synchronous_fliph_preserves_laterality(tmp_path: Path):
+    from src.multiview_4v.train_sym_roi_xattn import IpsilateralPairDataset16Bit
+
+    cv2.imwrite(str(tmp_path / "l_cc.png"), _make_breast_phantom(200, 150, with_pectoral=False))
+    cv2.imwrite(str(tmp_path / "l_mlo.png"), _make_breast_phantom(200, 150, with_pectoral=True))
+    pair = {
+        "pair_id": "P1_L",
+        "pair_mode": "dual_supervised",
+        "n_supervised": 2,
+        "view_a": {"image_id": 1, "file_name": "l_cc.png", "canonical_view": "CC", "side": "L", "supervise": False},
+        "view_b": {"image_id": 2, "file_name": "l_mlo.png", "canonical_view": "MLO", "side": "L", "supervise": False},
+    }
+    ds = IpsilateralPairDataset16Bit([pair], [tmp_path], is_train=True, min_sizes=(160,), max_size=260, flip_prob=0.5, seed=11)
+    sides_seen = set()
+    for _ in range(24):
+        sample = ds[0]
+        side_a = sample["view_a"]["anatomy"]["chest_side"]
+        side_b = sample["view_b"]["anatomy"]["chest_side"]
+        assert side_a == side_b, f"FlipH désynchronisé sur paire ipsilatérale : CC={side_a} vs MLO={side_b}"
+        sides_seen.add(side_a)
+    assert sides_seen == {"left", "right"}

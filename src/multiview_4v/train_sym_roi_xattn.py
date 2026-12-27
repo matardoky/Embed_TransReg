@@ -407,7 +407,12 @@ class IpsilateralPairDataset16Bit(Dataset):
     def __len__(self) -> int:
         return len(self.pairs)
 
-    def _build_one_view(self, vmeta: Optional[Dict[str, Any]], min_sz: int) -> Optional[Dict[str, Any]]:
+    def _build_one_view(
+        self,
+        vmeta: Optional[Dict[str, Any]],
+        min_sz: int,
+        do_flip: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
         if vmeta is None:
             return None
         fp = _resolve_image_path(vmeta["file_name"], self.search_dirs)
@@ -419,7 +424,10 @@ class IpsilateralPairDataset16Bit(Dataset):
 
         cview = str(vmeta.get("canonical_view", "CC"))
         is_cc = "MLO" not in cview.upper()
-        do_flip = bool(self.is_train and float(self._rng.random()) < self.flip_prob)
+        if do_flip is None:
+            eff_flip = bool(self.is_train and float(self._rng.random()) < self.flip_prob)
+        else:
+            eff_flip = bool(do_flip)
         do_vflip = bool(self.is_train and is_cc and float(self._rng.random()) < self.vflip_cc_prob)
         rot_deg = (
             float(self._rng.uniform(-self.max_rotate_deg, self.max_rotate_deg))
@@ -436,7 +444,7 @@ class IpsilateralPairDataset16Bit(Dataset):
             canonical_view=cview,
             min_size=min_sz,
             max_size=self.max_size,
-            do_flip=do_flip,
+            do_flip=eff_flip,
             do_vflip=do_vflip,
             rotate_deg=rot_deg,
             photometric_prob=self.photometric_prob,
@@ -491,8 +499,11 @@ class IpsilateralPairDataset16Bit(Dataset):
             if (self.is_train and len(self.min_sizes) > 1)
             else int(self.min_sizes[-1])
         )
-        va = self._build_one_view(pair["view_a"], min_sz)
-        vb = self._build_one_view(pair["view_b"], min_sz)
+        # FlipH tiré une seule fois par paire ipsilatérale : conserve la même latéralité (paroi du même côté)
+        # entre CC et MLO en entraînement, comme en Val, Test et 6x TTA-WBF.
+        pair_do_flip = bool(self.is_train and float(self._rng.random()) < self.flip_prob)
+        va = self._build_one_view(pair["view_a"], min_sz, do_flip=pair_do_flip)
+        vb = self._build_one_view(pair["view_b"], min_sz, do_flip=pair_do_flip)
         if va is None:
             raise FileNotFoundError(f"Image supervisée introuvable : {pair['view_a']['file_name']}")
         if pair.get("view_b") is not None and vb is None:
@@ -550,6 +561,8 @@ def build_siamese_detector(
     model = SiameseRoIXAttnDetector(
         base_detector=base_det,
         comp_top_k=int(eff_cfg.get("comp_top_k", 64)),
+        comp_s1_max_proposals=int(eff_cfg.get("comp_s1_max_proposals", 1000)),
+        comp_nms_thresh=float(eff_cfg.get("comp_nms_thresh", 0.55)),
     )
     return model.to(torch.device("cuda" if torch.cuda.is_available() else "cpu")), d2_cfg
 
