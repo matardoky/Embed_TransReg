@@ -226,10 +226,11 @@ class RoIXAttnHead(nn.Module):
             d_cf, r_cf = d_c.float(), r_c.float()
             if self.training and self.pnl_jitter_std > 0.0:
                 std = float(self.pnl_jitter_std)
-                d_tf = (d_tf + torch.randn_like(d_tf) * std).clamp_(0.0, 1.3)
-                r_tf = (r_tf + torch.randn_like(r_tf) * std).clamp_(0.0, 1.6)
-                d_cf = (d_cf + torch.randn_like(d_cf) * std).clamp_(0.0, 1.3)
-                r_cf = (r_cf + torch.randn_like(r_cf) * std).clamp_(0.0, 1.6)
+                # Bornes [0.0, 3.0] / [0.0, 3.5] alignées sur anatomy_pnl.py (ne tronque pas les grands seins en mode mm : 30/35 cm)
+                d_tf = (d_tf + torch.randn_like(d_tf) * std).clamp_(0.0, 3.0)
+                r_tf = (r_tf + torch.randn_like(r_tf) * std).clamp_(0.0, 3.5)
+                d_cf = (d_cf + torch.randn_like(d_cf) * std).clamp_(0.0, 3.0)
+                r_cf = (r_cf + torch.randn_like(r_cf) * std).clamp_(0.0, 3.5)
 
             diff_d = (d_tf.unsqueeze(1) - d_cf.unsqueeze(0)).abs()                      # (N_t, N_c)
             diff_r = (r_tf.unsqueeze(1) - r_cf.unsqueeze(0)).abs()                      # (N_t, N_c)
