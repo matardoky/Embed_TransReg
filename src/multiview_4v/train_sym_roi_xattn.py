@@ -88,6 +88,96 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False))
 
 
+def _append_jsonl(path: Path, record: Dict[str, Any]) -> None:
+    """Ajoute une ligne JSON compacte et flushée (crash-safe pour reprise Colab / Drive)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.flush()
+
+
+_D2_TELEMETRY_KEYS: Tuple[str, ...] = (
+    "roi_head/num_fg_samples",
+    "roi_head/num_bg_samples",
+    "stage1/roi_head/num_fg_samples",
+    "stage1/roi_head/num_bg_samples",
+    "stage2/roi_head/num_fg_samples",
+    "stage2/roi_head/num_bg_samples",
+    "stage0/fast_rcnn/fg_cls_accuracy",
+    "stage1/fast_rcnn/fg_cls_accuracy",
+    "stage2/fast_rcnn/fg_cls_accuracy",
+    "stage0/fast_rcnn/false_negative",
+    "stage1/fast_rcnn/false_negative",
+    "stage2/fast_rcnn/false_negative",
+    "stage0/fast_rcnn/cls_accuracy",
+    "stage1/fast_rcnn/cls_accuracy",
+    "stage2/fast_rcnn/cls_accuracy",
+    "rpn/num_pos_anchors",
+    "rpn/num_neg_anchors",
+)
+
+
+def _extract_d2_storage_metrics(storage: Any, window: int = 20) -> Dict[str, float]:
+    """Extrait la médiane glissante des métriques Cascade/RPN depuis Detectron2 `EventStorage`."""
+    if storage is None or not hasattr(storage, "histories"):
+        return {}
+    try:
+        hist = storage.histories()
+    except Exception:
+        return {}
+    out: Dict[str, float] = {}
+    for key in _D2_TELEMETRY_KEYS:
+        buf = hist.get(key)
+        if buf is None:
+            continue
+        try:
+            val = float(buf.median(int(window)))
+        except Exception:
+            continue
+        if math.isfinite(val):
+            out[key] = round(val, 4)
+    return out
+
+
+def _compute_stage1_iou_recall(
+    preds_all: Sequence[Dict[str, Any]],
+    tgts_all: Sequence[Dict[str, Any]],
+) -> Dict[str, float]:
+    """Rappel plafond Stage-1 (meilleure IoU atteinte par GT, toutes prédictions confondues)."""
+    best_ious: List[float] = []
+    for pred, tgt in zip(preds_all, tgts_all):
+        gts = np.asarray(tgt.get("boxes", []), dtype=np.float32).reshape(-1, 4)
+        if len(gts) == 0:
+            continue
+        pbs = np.asarray(pred.get("boxes", []), dtype=np.float32).reshape(-1, 4)
+        if len(pbs) == 0:
+            best_ious.extend([0.0] * len(gts))
+            continue
+        p_area = np.maximum(0.0, pbs[:, 2] - pbs[:, 0]) * np.maximum(0.0, pbs[:, 3] - pbs[:, 1])
+        for gb in gts:
+            g_area = max(0.0, float(gb[2] - gb[0])) * max(0.0, float(gb[3] - gb[1]))
+            ix1 = np.maximum(gb[0], pbs[:, 0])
+            iy1 = np.maximum(gb[1], pbs[:, 1])
+            ix2 = np.minimum(gb[2], pbs[:, 2])
+            iy2 = np.minimum(gb[3], pbs[:, 3])
+            inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+            union = np.maximum(g_area + p_area - inter, 1e-6)
+            best_ious.append(float((inter / union).max()))
+    if not best_ious:
+        return {
+            "stage1_recall_iou020": 0.0,
+            "stage1_recall_iou050": 0.0,
+            "stage1_recall_iou075": 0.0,
+        }
+    arr = np.asarray(best_ious, dtype=np.float32)
+    return {
+        "stage1_recall_iou020": round(float((arr >= 0.20).mean()), 4),
+        "stage1_recall_iou050": round(float((arr >= 0.50).mean()), 4),
+        "stage1_recall_iou075": round(float((arr >= 0.75).mean()), 4),
+    }
+
+
 def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -818,11 +908,14 @@ def evaluate_predictions_clinical(
 
     m50 = compute_ap_and_froc(preds_all, tgts_all, iou_ap=0.50, iou_froc=0.20, cancer_only=False)
     m25 = compute_ap_and_froc(preds_all, tgts_all, iou_ap=0.25, iou_froc=0.20, cancer_only=False)
+    m75 = compute_ap_and_froc(preds_all, tgts_all, iou_ap=0.75, iou_froc=0.20, cancer_only=False)
     mcan = compute_ap_and_froc(preds_all, tgts_all, iou_ap=0.50, iou_froc=0.20, cancer_only=True)
+    s1_rec = _compute_stage1_iou_recall(preds_all, tgts_all)
 
     froc = 0.0 if math.isnan(m50["froc_mean"]) else float(m50["froc_mean"])
     ap50 = 0.0 if math.isnan(m50["ap"]) else float(m50["ap"])
     ap25 = 0.0 if math.isnan(m25["ap"]) else float(m25["ap"])
+    ap75 = 0.0 if math.isnan(m75["ap"]) else float(m75["ap"])
     select_score = float(select_froc_weight) * froc + float(select_ap50_weight) * ap50
 
     clinical = {
@@ -838,6 +931,8 @@ def evaluate_predictions_clinical(
         "cancer_sens_2.0fp": round(0.0 if math.isnan(mcan["sens@2.0"]) else float(mcan["sens@2.0"]), 4),
         "ap50": round(ap50, 4),
         "ap25": round(ap25, 4),
+        "ap75": round(ap75, 4),
+        **s1_rec,
         "composite": round(0.5 * froc + 0.5 * ap50, 4),
     }
 
@@ -1247,6 +1342,7 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                 acc_views = 0
                 has_backward_in_step = False
                 running_loss = 0.0
+                running_loss_terms: Dict[str, float] = {}
                 pairs_seen = p_start
                 ep_train_time = 0.0
                 ep_pairs_processed = 0
@@ -1290,10 +1386,16 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                     _lv = float(loss_sum.detach().item()) if torch.is_tensor(loss_sum) else float(loss_sum)
                     if math.isfinite(_lv):
                         running_loss += _lv
+                    for _lk, _lt in loss_dict.items():
+                        _ltv = float(_lt.detach().item()) if torch.is_tensor(_lt) else float(_lt)
+                        if math.isfinite(_ltv):
+                            _lks = str(_lk)
+                            running_loss_terms[_lks] = running_loss_terms.get(_lks, 0.0) + _ltv
                     acc_views += int(n_sup)
                     pairs_seen += 1
 
                     if acc_views >= target_views_per_step or pairs_seen >= len(train_pairs):
+                        grad_norm_val: Optional[float] = None
                         if has_backward_in_step:
                             # Si dernier reliquat < target_views_per_step, renormalise exactement les gradients
                             if acc_views > 0 and acc_views != target_views_per_step:
@@ -1308,12 +1410,15 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
 
                             if scaler is not None:
                                 scaler.unscale_(optimizer)
-                                torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg_dict.get("clip_grad_norm", 1.0)))
+                                _gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg_dict.get("clip_grad_norm", 1.0)))
                                 scaler.step(optimizer)
                                 scaler.update()
                             else:
-                                torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg_dict.get("clip_grad_norm", 1.0)))
+                                _gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg_dict.get("clip_grad_norm", 1.0)))
                                 optimizer.step()
+                            _gnf = float(_gn.detach().item()) if torch.is_tensor(_gn) else float(_gn)
+                            if math.isfinite(_gnf):
+                                grad_norm_val = round(_gnf, 4)
 
                             optimizer.zero_grad(set_to_none=True)
                             ema.update(model)
@@ -1321,7 +1426,16 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                         global_opt_step += 1
                         _d2_storage.step()
 
-                        step_loss = running_loss / max(acc_views, 1)
+                        denom_views = float(max(acc_views, 1))
+                        step_loss = running_loss / denom_views
+                        loss_terms = {k: round(v / denom_views, 5) for k, v in sorted(running_loss_terms.items())}
+                        box_reg_total = sum(v for k, v in loss_terms.items() if "loss_box_reg" in k)
+                        cls_total = sum(v for k, v in loss_terms.items() if "loss_cls" in k)
+                        box_reg_share = (
+                            round(box_reg_total / (box_reg_total + cls_total), 4)
+                            if (box_reg_total + cls_total) > 0.0
+                            else None
+                        )
                         loss_window.append(step_loss)
                         step_dt = max(1e-6, time.perf_counter() - t_step_start)
                         ep_train_time += step_dt
@@ -1333,11 +1447,38 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             med_loss = float(np.median(loss_window))
                             sec_per_pair = ep_train_time / max(1, ep_pairs_processed)
                             eta_ep = sec_per_pair * max(0, len(train_pairs) - pairs_seen)
-                            lr_active = max(
-                                (float(pg["lr"]) for pg in optimizer.param_groups if any(p.requires_grad for p in pg["params"])),
-                                default=0.0,
-                            )
+                            lr_by_role: Dict[str, float] = {}
+                            for pg in optimizer.param_groups:
+                                if any(p.requires_grad for p in pg["params"]):
+                                    rname = str(pg.get("role", "other"))
+                                    lr_v = float(pg["lr"])
+                                    if rname not in lr_by_role or lr_v > lr_by_role[rname]:
+                                        lr_by_role[rname] = lr_v
+                            lr_active = max(lr_by_role.values(), default=0.0)
                             g = model.bridge.gate_summary()
+                            d2_m = _extract_d2_storage_metrics(_d2_storage, window=20)
+                            mem_gb = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 2) if torch.cuda.is_available() else 0.0
+                            _append_jsonl(
+                                rep_dir / "train_metrics.jsonl",
+                                {
+                                    "epoch": round(ep_now, 4),
+                                    "step": int(global_opt_step),
+                                    "stage": int(cur_stage),
+                                    "pairs_seen": int(pairs_seen),
+                                    "total_loss": round(step_loss, 5),
+                                    "med20_loss": round(med_loss, 5),
+                                    "loss_terms": loss_terms,
+                                    "box_reg_total": round(box_reg_total, 5),
+                                    "cls_total": round(cls_total, 5),
+                                    "box_reg_share": box_reg_share,
+                                    "grad_norm": grad_norm_val,
+                                    "lr_by_role": {k: float(f"{v:.3e}") for k, v in lr_by_role.items()},
+                                    "d2": d2_m,
+                                    "gates": g,
+                                    "sec_per_pair": round(sec_per_pair, 3),
+                                    "mem_gb": mem_gb,
+                                },
+                            )
                             gate_str = f"w_s2/s3: {g['w_norm_s2']:.3f}/{g['w_norm_s3']:.3f} | λd: {g['lambda_d_s2']:.1f}/{g['lambda_d_s3']:.1f} | λr: {g['lambda_r_s2']:.1f}/{g['lambda_r_s3']:.1f}"
                             print(
                                 f"[ep {ep_now:.2f}/{total_epochs} | step {global_opt_step}/{total_opt_steps} | pair {pairs_seen}/{len(train_pairs)}] "
@@ -1350,6 +1491,7 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                         acc_views = 0
                         has_backward_in_step = False
                         running_loss = 0.0
+                        running_loss_terms = {}
 
                         if next_eval_idx < len(eval_milestones) and pairs_seen >= eval_milestones[next_eval_idx]:
                             while next_eval_idx < len(eval_milestones) and pairs_seen >= eval_milestones[next_eval_idx]:
@@ -1369,8 +1511,8 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             val_gate_str = f"w_s2/s3={gates['w_norm_s2']:.3f}/{gates['w_norm_s3']:.3f} | λd={gates['lambda_d_s2']:.1f}/{gates['lambda_d_s3']:.1f} | λr={gates['lambda_r_s2']:.1f}/{gates['lambda_r_s3']:.1f}"
                             print(
                                 f"📊 [Val @ ep {ep_tag:.2f} | Phase {cur_stage}/2] FROC={100*cl['froc_mean']:.2f}% "
-                                f"| AP50={100*cl['ap50']:.2f}% | Select={100*cl['select_score']:.2f}% "
-                                f"| Can@1FP={100*cl['cancer_sens_1.0fp']:.1f}% | {val_gate_str}",
+                                f"| AP50={100*cl['ap50']:.2f}% | AP75={100*cl['ap75']:.2f}% | Select={100*cl['select_score']:.2f}% "
+                                f"| Can@1FP={100*cl['cancer_sens_1.0fp']:.1f}% | R@0.2/0.5={100*cl['stage1_recall_iou020']:.1f}/{100*cl['stage1_recall_iou050']:.1f}% | {val_gate_str}",
                                 flush=True,
                             )
                             if cl["select_score"] > best_score:

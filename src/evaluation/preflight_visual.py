@@ -315,7 +315,7 @@ def plot_training_curves_300dpi(
         ax1_r.plot(eps, [r["gates"].get("lambda_d_s3", r["gates"].get("lambda_s3", 8.0)) for r in hist], ":", color="#d81b60", label="λd_s3")
         if any("lambda_r_s2" in r["gates"] for r in hist):
             ax1_r.plot(eps, [r["gates"].get("lambda_r_s2", 3.0) for r in hist], "-.", color="#00897b", label="λr_s2")
-            ax1_r.plot(eps, [r["gates"].get("lambda_r_s3", 3.0) for r in hist], (0, (3, 1, 1, 1)), color="#5e35b1", label="λr_s3")
+            ax1_r.plot(eps, [r["gates"].get("lambda_r_s3", 3.0) for r in hist], linestyle=(0, (3, 1, 1, 1)), color="#5e35b1", label="λr_s3")
         ax1_r.set_ylabel("λ (d_PNL & r_nipple)")
         axes[1].set_title("Dynamique SymRoI-XAttn (~134k params, s2/s3)")
         axes[1].set_xlabel("Époque")
@@ -327,7 +327,9 @@ def plot_training_curves_300dpi(
         axes[2].plot(eps, [100 * r.get("cancer_sens_1.0fp", 0.0) for r in hist], "d-", color="#d81b60", label="Can@1FP")
         axes[2].plot(eps, [100 * r.get("cancer_froc_mean", 0.0) for r in hist], "o--", color="#fb8c00", label="CanFROC")
         axes[2].plot(eps, [100 * r.get("ap25", 0.0) for r in hist], "s:", color="#3949ab", label="AP25")
-        axes[2].set_title("Sensibilité Cancer & Localisation AP25")
+        if any("ap75" in r for r in hist):
+            axes[2].plot(eps, [100 * r.get("ap75", 0.0) for r in hist], "^-.", color="#00897b", label="AP75")
+        axes[2].set_title("Sensibilité Cancer & Localisation AP25/AP75")
         axes[2].set_xlabel("Époque")
         axes[2].set_ylabel("%")
         axes[2].grid(alpha=0.3)
@@ -335,6 +337,101 @@ def plot_training_curves_300dpi(
 
         plt.tight_layout()
         plt.savefig(saved_fig, dpi=300)
+        plt.show()
+        plt.close(fig)
+
+    # Planche 2 (v2 diagnostics) : télémétrie par étage Cascade + 4 têtes SymRoI-XAttn + grad_norm
+    saved_diag_fig = fig_dir / "cascade_diagnostics_300dpi.png"
+    diag_path = rep_dir / "train_metrics.jsonl"
+    diag_rows: List[Dict[str, Any]] = []
+    if diag_path.is_file():
+        for ln in diag_path.read_text(encoding="utf-8").splitlines():
+            ln = ln.strip()
+            if ln:
+                try:
+                    diag_rows.append(json.loads(ln))
+                except json.JSONDecodeError:
+                    continue
+    if diag_rows:
+        d_eps = [float(r.get("epoch", idx)) for idx, r in enumerate(diag_rows)]
+        fig, axes = plt.subplots(1, 3, figsize=(17, 4.6), dpi=150)
+
+        # Panneau 1 : Pertes box_reg vs cls par étage + part box_reg (%)
+        for s_idx, col in ((0, "#1e88e5"), (1, "#fb8c00"), (2, "#d81b60")):
+            bk = f"loss_box_reg_stage{s_idx}"
+            ck = f"loss_cls_stage{s_idx}"
+            if any(bk in r.get("loss_terms", {}) for r in diag_rows):
+                axes[0].plot(d_eps, [r.get("loss_terms", {}).get(bk, np.nan) for r in diag_rows], "-", color=col, alpha=0.9, label=f"box_s{s_idx}")
+            if any(ck in r.get("loss_terms", {}) for r in diag_rows):
+                axes[0].plot(d_eps, [r.get("loss_terms", {}).get(ck, np.nan) for r in diag_rows], "--", color=col, alpha=0.75, label=f"cls_s{s_idx}")
+        ax0_r = axes[0].twinx()
+        shares = [100.0 * r["box_reg_share"] if r.get("box_reg_share") is not None else np.nan for r in diag_rows]
+        if any(np.isfinite(v) for v in shares):
+            ax0_r.plot(d_eps, shares, ":", color="#424242", lw=1.4, label="box_share %")
+            ax0_r.set_ylabel("Part box_reg (%)")
+        axes[0].set_title("Pertes Cascade par étage (box vs cls)")
+        axes[0].set_xlabel("Époque")
+        axes[0].set_ylabel("Loss / vue")
+        axes[0].grid(alpha=0.3)
+        h1, l1 = axes[0].get_legend_handles_labels()
+        h2, l2 = ax0_r.get_legend_handles_labels()
+        if h1 or h2:
+            axes[0].legend(h1 + h2, l1 + l2, fontsize=7, ncol=2)
+
+        # Panneau 2 : Santé des 3 étages (num_fg_samples & fg_cls_accuracy)
+        fg_specs = (
+            ("roi_head/num_fg_samples", "stage0/fast_rcnn/fg_cls_accuracy", "s0", "#1e88e5"),
+            ("stage1/roi_head/num_fg_samples", "stage1/fast_rcnn/fg_cls_accuracy", "s1", "#fb8c00"),
+            ("stage2/roi_head/num_fg_samples", "stage2/fast_rcnn/fg_cls_accuracy", "s2", "#d81b60"),
+        )
+        ax1_r = axes[1].twinx()
+        for k_fg, k_acc, lbl, col in fg_specs:
+            if any(k_fg in r.get("d2", {}) for r in diag_rows):
+                axes[1].plot(d_eps, [r.get("d2", {}).get(k_fg, np.nan) for r in diag_rows], "-", color=col, label=f"fg_{lbl}")
+            if any(k_acc in r.get("d2", {}) for r in diag_rows):
+                ax1_r.plot(d_eps, [100.0 * r.get("d2", {}).get(k_acc, np.nan) if k_acc in r.get("d2", {}) else np.nan for r in diag_rows], "--", color=col, alpha=0.75, label=f"acc_{lbl}%")
+        axes[1].set_title("Santé Cascade (num_fg & fg_cls_acc)")
+        axes[1].set_xlabel("Époque")
+        axes[1].set_ylabel("num_fg_samples (méd20)")
+        ax1_r.set_ylabel("fg_cls_accuracy (%)")
+        axes[1].grid(alpha=0.3)
+        h1, l1 = axes[1].get_legend_handles_labels()
+        h2, l2 = ax1_r.get_legend_handles_labels()
+        if h1 or h2:
+            axes[1].legend(h1 + h2, l1 + l2, fontsize=7, ncol=2)
+
+        # Panneau 3 : 4 têtes λd (s2), null_bias_s2/s3 & grad_norm (log)
+        head_cols = ("#1e88e5", "#43a047", "#fb8c00", "#8e24aa")
+        if any("lambda_d_heads_s2" in r.get("gates", {}) for r in diag_rows):
+            n_h = max(len(r.get("gates", {}).get("lambda_d_heads_s2", [])) for r in diag_rows)
+            for hi in range(n_h):
+                vals = [
+                    r.get("gates", {}).get("lambda_d_heads_s2", [np.nan] * (hi + 1))[hi]
+                    if len(r.get("gates", {}).get("lambda_d_heads_s2", [])) > hi else np.nan
+                    for r in diag_rows
+                ]
+                axes[2].plot(d_eps, vals, "-", color=head_cols[hi % len(head_cols)], alpha=0.9, label=f"λd_s2_h{hi}")
+        if any("null_bias_s2" in r.get("gates", {}) for r in diag_rows):
+            axes[2].plot(d_eps, [r.get("gates", {}).get("null_bias_s2", np.nan) for r in diag_rows], ":", color="#00897b", label="null_s2")
+        if any("null_bias_s3" in r.get("gates", {}) for r in diag_rows):
+            axes[2].plot(d_eps, [r.get("gates", {}).get("null_bias_s3", np.nan) for r in diag_rows], "-.", color="#d81b60", label="null_s3")
+        ax2_r = axes[2].twinx()
+        gnorms = [r["grad_norm"] if (r.get("grad_norm") is not None and r["grad_norm"] > 0.0) else np.nan for r in diag_rows]
+        if any(np.isfinite(v) for v in gnorms):
+            ax2_r.plot(d_eps, gnorms, "-", color="#424242", alpha=0.45, lw=1.0, label="grad_norm")
+            ax2_r.set_yscale("log")
+            ax2_r.set_ylabel("grad_norm pré-clip (log)")
+        axes[2].set_title("Têtes SymRoI-XAttn (s2), null_bias & grad_norm")
+        axes[2].set_xlabel("Époque")
+        axes[2].set_ylabel("λd / null_bias")
+        axes[2].grid(alpha=0.3)
+        h1, l1 = axes[2].get_legend_handles_labels()
+        h2, l2 = ax2_r.get_legend_handles_labels()
+        if h1 or h2:
+            axes[2].legend(h1 + h2, l1 + l2, fontsize=7, ncol=2)
+
+        plt.tight_layout()
+        plt.savefig(saved_diag_fig, dpi=300)
         plt.show()
         plt.close(fig)
 
@@ -364,7 +461,13 @@ def plot_training_curves_300dpi(
             display(pd.DataFrame(rows))
         except ImportError:
             print(pd.DataFrame(rows).to_string(index=False))
-    return {"saved_fig": str(saved_fig) if hist else "", "n_evals": len(hist), "comparison_rows": rows}
+    return {
+        "saved_fig": str(saved_fig) if hist else "",
+        "saved_diag_fig": str(saved_diag_fig) if diag_rows else "",
+        "n_evals": len(hist),
+        "n_diag_steps": len(diag_rows),
+        "comparison_rows": rows,
+    }
 
 
 def visualize_random_augmentations(
