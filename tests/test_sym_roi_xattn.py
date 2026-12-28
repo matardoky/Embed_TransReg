@@ -619,17 +619,38 @@ def test_gallery_viewer_08h_style_streaming_matching_and_filters(tmp_path: Path)
     assert st_ov["n_selected"] == 4 and st_ov["n_tp"] == 1 and len(st_ov["saved_files"]) == 1
 
 
-def test_detector_presets_mamm_cascade_and_08f_v3():
+def test_detector_presets_and_notebook05_independence():
+    from src.multiview_4v.vitdet_v3_backbone import resolve_detector_preset
+
+    assert resolve_detector_preset("vitdet_4conv_fc512") == (4, 512)
+    assert resolve_detector_preset("vitdet_4conv_fc256") == (4, 256)
+    assert resolve_detector_preset("mamm_cascade") == (2, 256)
+    assert resolve_detector_preset("08f_v3") == (4, 512)
+    with pytest.raises(ValueError):
+        resolve_detector_preset("inconnu")
+
+    # Notebook 05 doit être 100 % indépendant de 08f v3 et utiliser vitdet_4conv_fc512 par défaut
+    nb05_text = (
+        Path(__file__).resolve().parents[1] / "notebooks" / "05_train_eval_sym_roi_xattn.ipynb"
+    ).read_text(encoding="utf-8")
+    assert "08f" not in nb05_text.lower()
+    assert 'DETECTOR_PRESET                = \\"vitdet_4conv_fc512\\"' in nb05_text
+
+
+def test_detector_presets_detectron2_cfg():
     pytest.importorskip("detectron2")
     from src.multiview_4v.vitdet_v3_backbone import build_vitdet_v3_cfg
 
     default_cfg = build_vitdet_v3_cfg({"device": "cpu"})
-    assert (default_cfg.MODEL.ROI_BOX_HEAD.NUM_CONV, default_cfg.MODEL.ROI_BOX_HEAD.NUM_FC, default_cfg.MODEL.ROI_BOX_HEAD.FC_DIM, default_cfg.MODEL.ROI_BOX_HEAD.NORM) == (2, 1, 256, "LN")
+    assert (default_cfg.MODEL.ROI_BOX_HEAD.NUM_CONV, default_cfg.MODEL.ROI_BOX_HEAD.NUM_FC, default_cfg.MODEL.ROI_BOX_HEAD.FC_DIM, default_cfg.MODEL.ROI_BOX_HEAD.NORM) == (4, 1, 512, "LN")
     assert [list(s) for s in default_cfg.MODEL.ANCHOR_GENERATOR.SIZES] == [[24, 32], [48, 64], [96, 128], [192, 256], [384, 512]]
     assert default_cfg.MODEL.ROI_HEADS.NAME == "RoIXAttnCascadeROIHeads"
 
-    legacy_cfg = build_vitdet_v3_cfg({"detector_preset": "08f_v3", "device": "cpu"})
-    assert (legacy_cfg.MODEL.ROI_BOX_HEAD.NUM_CONV, legacy_cfg.MODEL.ROI_BOX_HEAD.NUM_FC, legacy_cfg.MODEL.ROI_BOX_HEAD.FC_DIM, legacy_cfg.MODEL.ROI_BOX_HEAD.NORM) == (4, 1, 512, "LN")
+    ablat_cfg = build_vitdet_v3_cfg({"detector_preset": "vitdet_4conv_fc256", "device": "cpu"})
+    assert (ablat_cfg.MODEL.ROI_BOX_HEAD.NUM_CONV, ablat_cfg.MODEL.ROI_BOX_HEAD.NUM_FC, ablat_cfg.MODEL.ROI_BOX_HEAD.FC_DIM, ablat_cfg.MODEL.ROI_BOX_HEAD.NORM) == (4, 1, 256, "LN")
+
+    slim_cfg = build_vitdet_v3_cfg({"detector_preset": "mamm_cascade", "device": "cpu"})
+    assert (slim_cfg.MODEL.ROI_BOX_HEAD.NUM_CONV, slim_cfg.MODEL.ROI_BOX_HEAD.NUM_FC, slim_cfg.MODEL.ROI_BOX_HEAD.FC_DIM, slim_cfg.MODEL.ROI_BOX_HEAD.NORM) == (2, 1, 256, "LN")
     with pytest.raises(ValueError):
         build_vitdet_v3_cfg({"detector_preset": "inconnu", "device": "cpu"})
 

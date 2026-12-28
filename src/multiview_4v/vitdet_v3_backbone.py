@@ -614,8 +614,26 @@ def register_vitdet_v3_backbone() -> None:
         )
 
 
+DETECTOR_PRESETS: Dict[str, Tuple[int, int]] = {
+    # (num_conv, fc_dim) pour FastRCNNConvFCHead + LN (100 % natif Detectron2)
+    "vitdet_4conv_fc512": (4, 512),  # Défaut recommandé : champ réceptif complet 9x9 sur RoI 7x7 (~26.4M params)
+    "vitdet_4conv_fc256": (4, 256),  # Ablation anti-overfitting : garde 4 conv spatiales, fc1 ÷2 (~16.7M params)
+    "mamm_cascade": (2, 256),        # Tête allégée : 2 conv 3x3 + 1 FC 256 (~13.2M params)
+    "08f_v3": (4, 512),              # Alias rétro-compatible pour anciens checkpoints / configs
+}
+
+
+def resolve_detector_preset(preset: str) -> Tuple[int, int]:
+    """Résout un nom de préréglage détecteur en `(num_conv, fc_dim)`."""
+    key = str(preset or "vitdet_4conv_fc512").lower()
+    if key not in DETECTOR_PRESETS:
+        valid = ", ".join(repr(k) for k in ("vitdet_4conv_fc512", "vitdet_4conv_fc256", "mamm_cascade"))
+        raise ValueError(f"detector_preset inconnu : {key!r} (attendu {valid})")
+    return DETECTOR_PRESETS[key]
+
+
 def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
-    """Construit la config Detectron2 exactement alignée sur `08f v3` (`800x1333`, `Cascade 0.45/0.58/0.70`)."""
+    """Construit la config Detectron2 ViTDet + Cascade R-CNN (`800x1333`, `IoUs 0.45/0.58/0.70`)."""
     from detectron2 import model_zoo
     from detectron2.config import CfgNode as CN, get_cfg
 
@@ -662,14 +680,14 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
     else:
         reg_w = 10.0 if reg_type in ("giou", "diou", "ciou") else 1.0
 
-    # Préréglage détecteur (100 % natif Detectron2 FastRCNNConvFCHead) :
-    # - "mamm_cascade" (défaut calibré 2 044 paires) : 2 conv 3x3 + 1 FC 256 + LN (~13.2M params, ÷2 vs 08f_v3),
-    #   conserve la structure spatiale 7x7 (spicules/distorsions), la stabilité LN ViTDet et l'ancre 24 sur P2.
-    # - "08f_v3" (historique) : 4 conv 3x3 + 1 FC 512 + LN (~26.4M params).
-    preset = str(params_cfg.get("detector_preset", "mamm_cascade")).lower()
-    if preset not in ("mamm_cascade", "08f_v3"):
-        raise ValueError(f"detector_preset inconnu : {preset} (attendu 'mamm_cascade' ou '08f_v3')")
-    is_legacy_08f = preset == "08f_v3"
+    # Préréglage détecteur (100 % natif Detectron2 FastRCNNConvFCHead + LN) :
+    # - "vitdet_4conv_fc512" (défaut recommandé) : 4 conv 3x3 + 1 FC 512 + LN (~26.4M params),
+    #   champ réceptif complet sur la grille RoI 7x7 (spicules/distorsions) et stabilité LN ViTDet.
+    # - "vitdet_4conv_fc256" (ablation anti-overfitting) : 4 conv 3x3 + 1 FC 256 + LN (~16.7M params).
+    # - "mamm_cascade" (allégé) : 2 conv 3x3 + 1 FC 256 + LN (~13.2M params).
+    default_num_conv, default_fc_dim = resolve_detector_preset(
+        str(params_cfg.get("detector_preset", "vitdet_4conv_fc512"))
+    )
     cfg.MODEL.ANCHOR_GENERATOR.SIZES = [[24, 32], [48, 64], [96, 128], [192, 256], [384, 512]]
     cfg.MODEL.ANCHOR_GENERATOR.ASPECT_RATIOS = [[0.5, 1.0, 2.0]]
 
@@ -696,10 +714,10 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
     cfg.MODEL.ROI_BOX_CASCADE_HEAD.IOUS = cascade_ious
     cfg.MODEL.ROI_BOX_HEAD.CLS_AGNOSTIC_BBOX_REG = True
     cfg.MODEL.ROI_BOX_HEAD.NAME = "FastRCNNConvFCHead"
-    cfg.MODEL.ROI_BOX_HEAD.NUM_CONV = int(params_cfg.get("roi_head_num_conv", 4 if is_legacy_08f else 2))
+    cfg.MODEL.ROI_BOX_HEAD.NUM_CONV = int(params_cfg.get("roi_head_num_conv", default_num_conv))
     cfg.MODEL.ROI_BOX_HEAD.CONV_DIM = 256
     cfg.MODEL.ROI_BOX_HEAD.NUM_FC = int(params_cfg.get("roi_head_num_fc", 1))
-    cfg.MODEL.ROI_BOX_HEAD.FC_DIM = int(params_cfg.get("roi_head_fc_dim", 512 if is_legacy_08f else 256))
+    cfg.MODEL.ROI_BOX_HEAD.FC_DIM = int(params_cfg.get("roi_head_fc_dim", default_fc_dim))
     cfg.MODEL.ROI_BOX_HEAD.NORM = "LN"
     cfg.MODEL.ROI_BOX_HEAD.BBOX_REG_LOSS_TYPE = reg_type
     cfg.MODEL.ROI_BOX_HEAD.BBOX_REG_LOSS_WEIGHT = reg_w
@@ -723,10 +741,14 @@ def build_vitdet_v3_cfg(params_cfg: Dict[str, Any]):
     return cfg
 
 
-def build_08f_v3_base_detector(params_cfg: Dict[str, Any]) -> Tuple[nn.Module, Any]:
-    """Instancie le détecteur `08f v3` complet initialisé depuis `DINOv2 NB 04`."""
+def build_vitdet_v3_base_detector(params_cfg: Dict[str, Any]) -> Tuple[nn.Module, Any]:
+    """Instancie le détecteur ViTDet + Cascade R-CNN initialisé depuis `DINOv2 NB 04`."""
     from detectron2.modeling import build_model
 
     cfg = build_vitdet_v3_cfg(params_cfg)
     model = build_model(cfg)
     return model, cfg
+
+
+# Alias rétro-compatible pour imports existants
+build_08f_v3_base_detector = build_vitdet_v3_base_detector

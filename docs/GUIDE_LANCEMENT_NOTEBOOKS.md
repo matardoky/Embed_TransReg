@@ -57,7 +57,7 @@ Le notebook applique un **protocole CLAIM strict en 3 étages** :
 #### Scénario 1 — Pré-vol visuel + Smoke-test GPU (`~5 min`, avant un premier run)
 Valide les cartes `PNL`/pectoral, le `FlipH`, la VRAM et la reprise crash-safe sur 16 paires :
 ```python
-DETECTOR_PRESET                = "mamm_cascade"
+DETECTOR_PRESET                = "vitdet_4conv_fc512"
 RUN_MODE                       = "train_only"
 SMOKE_TEST_PAIRS               = 16
 RUN_PREFLIGHT_VISUAL_CHECK     = True
@@ -69,12 +69,12 @@ RUN_FINAL_TEST_VIERGE          = False
 #### Scénario 2 — Entraînement officiel `SymRoI-XAttn` (`LP-FT 3 + 12 = 15` époques)
 Même backbone SSL `DINOv2 NB 04`, Phase 1 `LP` portée à `3` époques pour stabiliser `SPM + FPN + RPN + s1 + SymRoI-XAttn` avant dégel LoRA, évaluation `Val` toutes les **`0.5` époque** :
 ```python
-DETECTOR_PRESET                = "mamm_cascade"      # ou "08f_v3" pour ablation tête 4conv1fc-512
+DETECTOR_PRESET                = "vitdet_4conv_fc512"  # ou "vitdet_4conv_fc256" (16.7M) | "mamm_cascade" (13.2M)
 STAGE_EPOCHS                   = (3.0, 12.0)
 BBOX_REG_LOSS_TYPE             = "smooth_l1"
 RUN_MODE                       = "train_only"
 SMOKE_TEST_PAIRS               = None
-EARLY_STOPPING_ENABLED         = False               # Termine les 15 ép. du cosine complet
+EARLY_STOPPING_ENABLED         = False                 # Termine les 15 ép. du cosine complet
 RUN_VAL_CAUSAL_AND_CALIBRATION = True
 RUN_FINAL_TEST_VIERGE          = False
 ```

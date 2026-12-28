@@ -45,7 +45,7 @@ from src.multiview_4v.anatomy_pnl import (
     rotate_view_and_anatomy,
 )
 from src.multiview_4v.roi_xattn import SiameseRoIXAttnDetector
-from src.multiview_4v.vitdet_v3_backbone import build_08f_v3_base_detector
+from src.multiview_4v.vitdet_v3_backbone import build_vitdet_v3_base_detector
 
 
 # ==============================================================================
@@ -557,7 +557,7 @@ def build_siamese_detector(
     if use_grad_checkpoint_override is not None:
         eff_cfg["use_grad_checkpoint"] = bool(use_grad_checkpoint_override)
 
-    base_det, d2_cfg = build_08f_v3_base_detector(eff_cfg)
+    base_det, d2_cfg = build_vitdet_v3_base_detector(eff_cfg)
     model = SiameseRoIXAttnDetector(
         base_detector=base_det,
         comp_top_k=int(eff_cfg.get("comp_top_k", 64)),
