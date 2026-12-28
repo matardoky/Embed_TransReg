@@ -111,12 +111,13 @@ def test_plot_training_curves_300dpi_with_and_without_jsonl(tmp_path: Path):
     assert r1["saved_diag_fig"] == ""
     assert r1["n_diag_steps"] == 0
 
-    # Cas 2 : avec train_metrics.jsonl
+    # Cas 2 : avec train_metrics.jsonl incluant un doublon de reprise crash-safe (step 5 puis retour step 5)
     jm = rep / "train_metrics.jsonl"
-    for ep, bn, gn in ((0.2, 0.55, 2.1), (0.6, 0.61, 1.4), (1.0, 0.63, 0.9)):
+    for step_i, ep, bn, gn in ((1, 0.2, 0.55, 2.1), (5, 0.6, 0.61, 1.4), (5, 0.6, 0.60, 1.8), (10, 1.0, 0.63, 0.9)):
         _append_jsonl(
             jm,
             {
+                "step": step_i,
                 "epoch": ep,
                 "loss_terms": {
                     "loss_box_reg_stage0": 0.12, "loss_cls_stage0": 0.11,
@@ -125,6 +126,7 @@ def test_plot_training_curves_300dpi_with_and_without_jsonl(tmp_path: Path):
                 },
                 "box_reg_share": bn,
                 "grad_norm": gn,
+                "grad_norm_max": gn * 1.2,
                 "d2": {
                     "roi_head/num_fg_samples": 24.0,
                     "stage1/roi_head/num_fg_samples": 20.0,

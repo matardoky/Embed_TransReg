@@ -1343,6 +1343,7 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                 has_backward_in_step = False
                 running_loss = 0.0
                 running_loss_terms: Dict[str, float] = {}
+                grad_norm_window: List[float] = []
                 pairs_seen = p_start
                 ep_train_time = 0.0
                 ep_pairs_processed = 0
@@ -1419,6 +1420,7 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                             _gnf = float(_gn.detach().item()) if torch.is_tensor(_gn) else float(_gn)
                             if math.isfinite(_gnf):
                                 grad_norm_val = round(_gnf, 4)
+                                grad_norm_window.append(grad_norm_val)
 
                             optimizer.zero_grad(set_to_none=True)
                             ema.update(model)
@@ -1472,6 +1474,7 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                                     "cls_total": round(cls_total, 5),
                                     "box_reg_share": box_reg_share,
                                     "grad_norm": grad_norm_val,
+                                    "grad_norm_max": round(max(grad_norm_window), 4) if grad_norm_window else grad_norm_val,
                                     "lr_by_role": {k: float(f"{v:.3e}") for k, v in lr_by_role.items()},
                                     "d2": d2_m,
                                     "gates": g,
@@ -1487,6 +1490,7 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                                 f"{sec_per_pair:.2f}s/pair | mem: {_gpu_mem_str()}",
                                 flush=True,
                             )
+                            grad_norm_window.clear()
 
                         acc_views = 0
                         has_backward_in_step = False

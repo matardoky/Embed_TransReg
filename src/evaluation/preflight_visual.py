@@ -352,6 +352,10 @@ def plot_training_curves_300dpi(
                     diag_rows.append(json.loads(ln))
                 except json.JSONDecodeError:
                     continue
+    # Déduplique par step en gardant la dernière écriture (propre après reprise crash-safe Colab)
+    if diag_rows and all("step" in r for r in diag_rows):
+        by_step = {int(r["step"]): r for r in diag_rows}
+        diag_rows = [by_step[s] for s in sorted(by_step)]
     if diag_rows:
         d_eps = [float(r.get("epoch", idx)) for idx, r in enumerate(diag_rows)]
         fig, axes = plt.subplots(1, 3, figsize=(17, 4.6), dpi=150)
@@ -416,7 +420,13 @@ def plot_training_curves_300dpi(
         if any("null_bias_s3" in r.get("gates", {}) for r in diag_rows):
             axes[2].plot(d_eps, [r.get("gates", {}).get("null_bias_s3", np.nan) for r in diag_rows], "-.", color="#d81b60", label="null_s3")
         ax2_r = axes[2].twinx()
-        gnorms = [r["grad_norm"] if (r.get("grad_norm") is not None and r["grad_norm"] > 0.0) else np.nan for r in diag_rows]
+        gnorms = [
+            float(r["grad_norm_max"] if r.get("grad_norm_max") is not None else r.get("grad_norm", np.nan))
+            if (r.get("grad_norm_max") is not None or r.get("grad_norm") is not None)
+            else np.nan
+            for r in diag_rows
+        ]
+        gnorms = [v if (np.isfinite(v) and v > 0.0) else np.nan for v in gnorms]
         if any(np.isfinite(v) for v in gnorms):
             ax2_r.plot(d_eps, gnorms, "-", color="#424242", alpha=0.45, lw=1.0, label="grad_norm")
             ax2_r.set_yscale("log")
