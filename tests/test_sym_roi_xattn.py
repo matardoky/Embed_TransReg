@@ -129,7 +129,21 @@ def test_pnl_anatomy_pectoral_mask_skin_erosion_and_fliph():
 
     ph_bad = _make_breast_phantom(with_pectoral=True, bad_pectoral=True)
     a_bad = compute_anatomical_pnl_maps(ph_bad, canonical_view="MLO", skin_erosion_frac=0.03)
-    assert a_bad["pectoral_detected"] is False and a_bad["pectoral_area_frac"] == 0.0
+    assert a_bad["pectoral_detected"] is False
+
+    # Cas réaliste MLO étroit avec grand pectoral (~23 %) et mamelon inférieur : doit détecter le pectoral et viser la pointe basse
+    h_n, w_n = 320, 140
+    ph_narrow = np.zeros((h_n, w_n), dtype=np.uint16)
+    yy_n, xx_n = np.mgrid[0:h_n, 0:w_n]
+    body = ((xx_n / (0.85 * w_n)) ** 2 + ((yy_n - 0.56 * h_n) / (0.42 * h_n)) ** 2) <= 1.0
+    nip_bump = ((xx_n - 0.85 * w_n) ** 2 + (yy_n - 0.68 * h_n) ** 2) <= (12.0 ** 2)
+    x_top_n, y_wall_n = 0.58 * w_n, 0.62 * h_n
+    pect_tri = xx_n <= x_top_n * (1.0 - yy_n / y_wall_n)
+    ph_narrow[body | nip_bump | pect_tri] = 2000
+    ph_narrow[pect_tri] = 5400
+    a_narrow = compute_anatomical_pnl_maps(ph_narrow, canonical_view="MLO", skin_erosion_frac=0.03)
+    assert a_narrow["pectoral_detected"] is True and 0.18 < a_narrow["pectoral_area_frac"] <= 0.30
+    assert a_narrow["nipple_xy"][1] > 0.60 * h_n and a_narrow["nipple_xy"][0] > 0.78 * w_n and a_bad["pectoral_area_frac"] == 0.0
 
 
 def test_progressive_lora_freeze_stages():

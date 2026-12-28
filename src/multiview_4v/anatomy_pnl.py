@@ -1,9 +1,11 @@
 """Géométrie anatomique mammaire `PNL` (Nipple-to-Pectoral Line) pour l'appariement `CC <-> MLO`.
 
 Garanties cliniques :
-- Détection bornée du muscle pectoral en MLO (angle [12°, 55°], intercepts contrôlés, aire <= 18 %).
+- Détection bornée du muscle pectoral en MLO (angle [12°, 55°], intercepts contrôlés, aire <= 30 % pour l'axe PNL ;
+  masque K/V en léger retrait pour ne pas mordre sur les lésions juxtapectorales).
+- Localisation du mamelon sur le pic du contour antérieur lissé (zéro dérive interne ni biais d'aire remplie).
 - `parenchyma_mask` couvre 100 % du sein (pectoral inclus -> aucune query cible perdue).
-- `kv_eroded_mask` exclut le pectoral MLO et érode le contour peau/air de `3 %` de `L_PNL`.
+- `kv_eroded_mask` exclut le cœur du pectoral MLO et érode le contour peau/air de `3 %` de `L_PNL`.
 - Coordonnées `d_pnl_map` normalisées par `L_PNL`, invariantes au `Resize` et au `FlipH`.
 """
 
@@ -25,8 +27,8 @@ def _detect_mlo_pectoral_triangle_left(
     total_area = float(max(int(tissue_mask_left.sum()), 1))
     empty = np.zeros((sh, sw), dtype=bool)
 
-    qh = max(16, int(round(0.70 * sh)))
-    qw = max(16, int(round(0.65 * sw)))
+    qh = max(16, int(round(0.78 * sh)))
+    qw = max(16, int(round(0.72 * sw)))
     roi = (np.clip(norm_img_left[:qh, :qw], 0.0, 1.0) * 255.0).astype(np.uint8)
     roi_blur = cv2.GaussianBlur(roi, (5, 5), 0)
 
@@ -76,12 +78,13 @@ def _detect_mlo_pectoral_triangle_left(
         slope_xy = dx / dy
         x_top = x1 - slope_xy * y1
         y_wall = y1 - x1 / slope_xy
-        if not (0.05 * sw <= x_top <= 0.55 * sw) or not (0.10 * sh <= y_wall <= 0.65 * sh):
+        # Bornes élargies (seins étroits en MLO : pectoral jusqu'à 30 % de l'aire pour l'axe PNL)
+        if not (0.05 * sw <= x_top <= 0.65 * sw) or not (0.10 * sh <= y_wall <= 0.75 * sh):
             continue
 
         tri_mask = tissue_mask_left & (xx_grid <= x_top * (1.0 - yy_grid / max(y_wall, 1.0)))
         area_frac = float(tri_mask.sum()) / total_area
-        if area_frac <= 0.005 or area_frac > 0.18:
+        if area_frac <= 0.005 or area_frac > 0.30:
             continue
 
         mean_in = float(norm_img_left[tri_mask].mean())
@@ -186,26 +189,76 @@ def compute_anatomical_pnl_maps(
         nx, ny = 1.0, 0.0
         dist_all_pts = xs_l.astype(np.float32) - x_wall_min
 
-    thr_ant = float(np.percentile(dist_all_pts, 98.0))
-    ant_sel = dist_all_pts >= thr_ant
-    nip_x_l = float(np.median(xs_l[ant_sel]))
-    nip_y_l = float(np.median(ys_l[ant_sel]))
-    l_pnl_s = max(float(np.median(dist_all_pts[ant_sel])), 0.20 * breast_w, 8.0)
+    # Localisation du mamelon sur le pic du contour antérieur lissé (paroi à gauche -> x max par ligne y)
+    # Évite la dérive vers l'intérieur et le biais d'aire remplie du 98e percentile sur les seins étroits.
+    row_has_tissue = non_pect_l.any(axis=1)
+    valid_rows = np.where(row_has_tissue)[0]
+    nip_found = False
+    if len(valid_rows) >= 12:
+        y_min_b, y_max_b = int(valid_rows[0]), int(valid_rows[-1])
+        bh = max(y_max_b - y_min_b + 1, 1)
+        # Exclut les 8 % extrêmes haut/bas (creux axillaire et pli sous-mammaire)
+        y_lo = y_min_b + int(round(0.08 * bh))
+        y_hi = y_max_b - int(round(0.08 * bh))
+        cand_rows = valid_rows[(valid_rows >= y_lo) & (valid_rows <= y_hi)]
+        if len(cand_rows) < 5:
+            cand_rows = valid_rows
+        # x_front(y) = pixel tissulaire le plus antérieur sur chaque ligne y
+        rev_mask = non_pect_l[cand_rows, ::-1]
+        x_front = (sw - 1 - np.argmax(rev_mask, axis=1)).astype(np.float32)
+        y_front = cand_rows.astype(np.float32)
+        if pect_detected and pect_line_norm is not None:
+            d_front = (x_front * nx_raw + y_front * ny_raw - 1.0) / nlen
+        else:
+            d_front = x_front - x_wall_min
+        # Lissage 1D doux (sigma ≈ 1.5 % de la hauteur mammaire) pour ignorer tout pic isolé (bille BB)
+        k_smooth = max(3, int(round(0.03 * bh)) | 1)
+        if len(d_front) >= k_smooth:
+            d_smooth = cv2.GaussianBlur(d_front.reshape(-1, 1), (1, k_smooth), 0, borderType=cv2.BORDER_REPLICATE).reshape(-1)
+        else:
+            d_smooth = d_front
+        peak_val = float(d_smooth.max())
+        near_peak = d_smooth >= (peak_val - max(1.0, 0.012 * breast_w))
+        nip_x_l = float(np.median(x_front[near_peak]))
+        nip_y_l = float(np.median(y_front[near_peak]))
+        l_pnl_s = max(float(np.median(d_front[near_peak])), 0.20 * breast_w, 8.0)
+        nip_found = True
+
+    if not nip_found:
+        thr_ant = float(np.percentile(dist_all_pts, 98.0))
+        ant_sel = dist_all_pts >= thr_ant
+        nip_x_l = float(np.median(xs_l[ant_sel]))
+        nip_y_l = float(np.median(ys_l[ant_sel]))
+        l_pnl_s = max(float(np.median(dist_all_pts[ant_sel])), 0.20 * breast_w, 8.0)
 
     yy_l, xx_l = np.mgrid[0:sh, 0:sw].astype(np.float32)
     d_pnl_l = np.clip(((nip_x_l - xx_l) * nx + (nip_y_l - yy_l) * ny) / l_pnl_s, 0.0, 1.3).astype(np.float32)
     r_nip_l = np.clip(np.sqrt((xx_l - nip_x_l) ** 2 + (yy_l - nip_y_l) ** 2) / l_pnl_s, 0.0, 1.6).astype(np.float32)
 
+    # Masque K/V : retire le cœur du pectoral (léger retrait de 2 % côté parenchyme pour ne pas mordre sur une lésion juxtapectorale)
+    if pect_detected and np.any(pect_mask_l):
+        retreat_px = max(1, int(round(0.02 * l_pnl_s)))
+        kr = 2 * retreat_px + 1
+        pad_p = np.pad(pect_mask_l.astype(np.uint8), ((retreat_px, retreat_px), (retreat_px, retreat_px)), mode="constant", constant_values=0)
+        pad_p[:retreat_px, :] = 1
+        pad_p[:, :retreat_px] = 1
+        pect_core_l = cv2.erode(pad_p, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kr, kr)))[
+            retreat_px:retreat_px + sh, retreat_px:retreat_px + sw
+        ].astype(bool)
+        non_pect_kv_l = tmask_l & (~pect_core_l)
+    else:
+        non_pect_kv_l = non_pect_l
+
     erode_px = max(1, int(round(float(skin_erosion_frac) * l_pnl_s)))
     k_sz = 2 * erode_px + 1
-    pad_t = np.pad(non_pect_l.astype(np.uint8), ((erode_px, erode_px), (erode_px, erode_px)), mode="constant", constant_values=0)
+    pad_t = np.pad(non_pect_kv_l.astype(np.uint8), ((erode_px, erode_px), (erode_px, erode_px)), mode="constant", constant_values=0)
     pad_t[:, :erode_px] = 1
     eroded_l = cv2.erode(pad_t, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz)))[
         erode_px:erode_px + sh, erode_px:erode_px + sw
     ].astype(bool)
-    eroded_l = eroded_l & non_pect_l
-    if int(eroded_l.sum()) < max(16, int(0.10 * int(non_pect_l.sum()))):
-        eroded_l = non_pect_l
+    eroded_l = eroded_l & non_pect_kv_l
+    if int(eroded_l.sum()) < max(16, int(0.10 * int(non_pect_kv_l.sum()))):
+        eroded_l = non_pect_kv_l
 
     if chest_side == "left":
         d_pnl_map, r_nipple_map = d_pnl_l, r_nip_l
