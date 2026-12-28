@@ -26,18 +26,39 @@ def run_preflight_visual_check(
     skin_erosion_frac: float = 0.03,
     band_in: float = 0.12,
     band_out: float = 0.25,
+    pixel_spacing_cache: Optional[Union[str, Path, Dict[str, float]]] = None,
+    pnl_norm_mode: str = "pnl",
+    mm_scale_ref: float = 100.0,
 ) -> Dict[str, Any]:
     """Audit géométrique + planches visuelles `PNL` / bande épipolaire / `FlipH` avant entraînement."""
     import matplotlib.patches as patches
     import matplotlib.pyplot as plt
 
     from src.data.build_4view_manifest import collect_ipsilateral_pairs
+    from src.data.extract_pixel_spacing import load_pixel_spacing_cache
     from src.multiview_4v.anatomy_pnl import compute_anatomical_pnl_maps
     from src.multiview_4v.train_sym_roi_xattn import (
         _compute_resize_hw,
         _resolve_image_path,
         build_dual_16bit_view_and_anatomy,
     )
+
+    if isinstance(pixel_spacing_cache, dict):
+        ps_cache: Dict[str, float] = {str(k): float(v) for k, v in pixel_spacing_cache.items()}
+    else:
+        ps_cache = load_pixel_spacing_cache(pixel_spacing_cache)
+    eff_mode = str(pnl_norm_mode or "pnl").lower()
+    eff_mm_ref = float(mm_scale_ref)
+
+    def _anat_for(raw_arr, vm):
+        return compute_anatomical_pnl_maps(
+            raw_arr,
+            canonical_view=vm.get("canonical_view", "CC"),
+            skin_erosion_frac=skin_erosion_frac,
+            pixel_spacing_mm=ps_cache.get(str(vm.get("file_name", ""))),
+            pnl_norm_mode=eff_mode,
+            mm_scale_ref=eff_mm_ref,
+        )
 
     preflight_dir = Path(out_dir) / "preflight_check"
     preflight_dir.mkdir(parents=True, exist_ok=True)
@@ -126,7 +147,7 @@ def run_preflight_visual_check(
                     axes[r_idx, c_idx].set_title(f"{vm['file_name']} (introuvable)")
                     axes[r_idx, c_idx].axis("off")
                     continue
-                anat = compute_anatomical_pnl_maps(raw, canonical_view=vm.get("canonical_view", "CC"), skin_erosion_frac=skin_erosion_frac)
+                anat = _anat_for(raw, vm)
                 _draw_anatomy_panel(axes[r_idx, c_idx], raw, vm, anat)
         plt.suptitle("Pré-Vol 1 — PNL (cyan/jaune/orange), Mamelon (★), Pectoral MLO (jaune), Exclu K/V (cyan), GT (vert/rouge)", fontsize=10, y=1.002)
         plt.tight_layout()
@@ -146,8 +167,8 @@ def run_preflight_visual_check(
             raw_a, raw_b = _load_raw16(va), _load_raw16(vb)
             if raw_a is None or raw_b is None:
                 continue
-            an_a = compute_anatomical_pnl_maps(raw_a, canonical_view=va.get("canonical_view", "CC"), skin_erosion_frac=skin_erosion_frac)
-            an_b = compute_anatomical_pnl_maps(raw_b, canonical_view=vb.get("canonical_view", "MLO"), skin_erosion_frac=skin_erosion_frac)
+            an_a = _anat_for(raw_a, va)
+            an_b = _anat_for(raw_b, vb)
             oha, owa = raw_a.shape[:2]
             sha, swa = an_a["d_pnl_map"].shape[:2]
             ohb, owb = raw_b.shape[:2]
@@ -180,15 +201,15 @@ def run_preflight_visual_check(
         plt.show()
         plt.close(fig)
 
-    # Planche 3 : Mini-audit quantitatif sur Val
+    # Planche 3 : Mini-audit quantitatif sur Val (incluant conformité clinique ACR/IARC |PNL_MLO - PNL_CC| <= 10 mm)
     n_audit = min(int(audit_n_val), len(val_pairs_pf))
-    pect_flags, pect_fracs, dd_list, dr_list = [], [], [], []
+    pect_flags, pect_fracs, dd_list, dr_list, dd_mm_list, pnl_diff_mm_list = [], [], [], [], [], []
     for pair in val_pairs_pf[:n_audit]:
         va, vb = pair["view_a"], pair["view_b"]
         raw_a = _load_raw16(va)
         if raw_a is None:
             continue
-        an_a = compute_anatomical_pnl_maps(raw_a, canonical_view=va.get("canonical_view", "CC"), skin_erosion_frac=skin_erosion_frac)
+        an_a = _anat_for(raw_a, va)
         if va.get("canonical_view") == "MLO":
             pect_flags.append(bool(an_a["pectoral_detected"]))
             if an_a["pectoral_detected"]:
@@ -196,16 +217,19 @@ def run_preflight_visual_check(
         if vb is not None:
             raw_b = _load_raw16(vb)
             if raw_b is not None:
-                an_b = compute_anatomical_pnl_maps(raw_b, canonical_view=vb.get("canonical_view", "MLO"), skin_erosion_frac=skin_erosion_frac)
+                an_b = _anat_for(raw_b, vb)
                 if vb.get("canonical_view") == "MLO":
                     pect_flags.append(bool(an_b["pectoral_detected"]))
                     if an_b["pectoral_detected"]:
                         pect_fracs.append(float(an_b["pectoral_area_frac"]))
+                if an_a.get("l_pnl_mm") is not None and an_b.get("l_pnl_mm") is not None:
+                    pnl_diff_mm_list.append(abs(float(an_a["l_pnl_mm"]) - float(an_b["l_pnl_mm"])))
                 if va.get("gt_boxes") and vb.get("gt_boxes"):
                     oha, owa = raw_a.shape[:2]
                     sha, swa = an_a["d_pnl_map"].shape[:2]
                     ohb, owb = raw_b.shape[:2]
                     shb, swb = an_b["d_pnl_map"].shape[:2]
+                    both_mm = (an_a.get("pnl_norm_mode") == "mm") and (an_b.get("pnl_norm_mode") == "mm")
                     pts_a = [
                         (
                             float(an_a["d_pnl_map"][int(np.clip(round(0.5 * (bx[1] + bx[3]) * sha / max(oha, 1)), 0, sha - 1)), int(np.clip(round(0.5 * (bx[0] + bx[2]) * swa / max(owa, 1)), 0, swa - 1))]),
@@ -224,6 +248,8 @@ def run_preflight_visual_check(
                         best_d, best_r = min(((abs(da - db), abs(ra - rb)) for db, rb in pts_b), key=lambda z: z[0] + z[1])
                         dd_list.append(best_d)
                         dr_list.append(best_r)
+                        if both_mm:
+                            dd_mm_list.append(best_d * eff_mm_ref)
 
     stats = {
         "n_audit": n_audit,
@@ -231,8 +257,21 @@ def run_preflight_visual_check(
         "pectoral_mean_frac": float(np.mean(pect_fracs)) if pect_fracs else 0.0,
         "median_abs_dd": float(np.median(dd_list)) if dd_list else None,
         "p75_abs_dd": float(np.percentile(dd_list, 75)) if dd_list else None,
+        "n_pnl_mm_pairs": len(pnl_diff_mm_list),
+        "acr_10mm_rate": float(np.mean(np.asarray(pnl_diff_mm_list) <= 10.0)) if pnl_diff_mm_list else None,
+        "median_abs_dpnl_mm": float(np.median(pnl_diff_mm_list)) if pnl_diff_mm_list else None,
+        "p75_abs_dpnl_mm": float(np.percentile(pnl_diff_mm_list, 75)) if pnl_diff_mm_list else None,
+        "median_abs_dd_mm": float(np.median(dd_mm_list)) if dd_mm_list else None,
+        "p75_abs_dd_mm": float(np.percentile(dd_mm_list, 75)) if dd_mm_list else None,
     }
-    print(f"\n🔎 [Pré-vol 3/3] Audit géométrique ({n_audit} paires Val) : pectoral={100 * stats['pectoral_rate']:.1f}% (aire moy={100 * stats['pectoral_mean_frac']:.1f}%) | |Δd_PNL| méd={stats['median_abs_dd']:.3f}, p75={stats['p75_abs_dd']:.3f}" if dd_list else f"\n🔎 [Pré-vol 3/3] Audit géométrique ({n_audit} paires Val) : pectoral={100 * stats['pectoral_rate']:.1f}%")
+    parts = [f"pectoral={100 * stats['pectoral_rate']:.1f}% (aire moy={100 * stats['pectoral_mean_frac']:.1f}%)"]
+    if dd_list:
+        parts.append(f"|Δd_PNL| méd={stats['median_abs_dd']:.3f}, p75={stats['p75_abs_dd']:.3f}")
+    if dd_mm_list:
+        parts.append(f"|Δd_PNL|(mm) méd={stats['median_abs_dd_mm']:.1f}mm, p75={stats['p75_abs_dd_mm']:.1f}mm")
+    if pnl_diff_mm_list:
+        parts.append(f"ACR |PNL_MLO-PNL_CC|≤10mm={100 * stats['acr_10mm_rate']:.1f}% (méd={stats['median_abs_dpnl_mm']:.1f}mm, p75={stats['p75_abs_dpnl_mm']:.1f}mm, n={len(pnl_diff_mm_list)})")
+    print(f"\n🔎 [Pré-vol 3/3] Audit géométrique ({n_audit} paires Val) : " + " | ".join(parts))
     print(f"💾 Figures sauvegardées dans : {preflight_dir}")
     return stats
 

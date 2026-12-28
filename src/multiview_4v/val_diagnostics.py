@@ -653,6 +653,7 @@ def _pick_report_file(rep_dir: Path, primary: str, legacy: str) -> Path:
 
 
 def _build_eval_model_and_loaders(cfg_dict: Dict[str, Any]):
+    from src.data.extract_pixel_spacing import load_pixel_spacing_cache
     from src.multiview_4v.train_sym_roi_xattn import (
         IpsilateralPairDataset16Bit,
         build_siamese_detector,
@@ -671,10 +672,21 @@ def _build_eval_model_and_loaders(cfg_dict: Dict[str, Any]):
     min_t = (int(d2_cfg.INPUT.MIN_SIZE_TEST),)
     max_t = int(d2_cfg.INPUT.MAX_SIZE_TEST)
     erode = float(cfg_dict.get("skin_erosion_frac", 0.03))
+    ps_cache = load_pixel_spacing_cache(cfg_dict.get("pixel_spacing_cache_path"))
+    pnl_norm_mode = str(cfg_dict.get("pnl_norm_mode", "pnl")).lower()
+    mm_scale_ref = float(cfg_dict.get("mm_scale_ref", 100.0))
     nw = int(cfg_dict.get("num_workers", min(4, os.cpu_count() or 2)))
 
-    val_ds = IpsilateralPairDataset16Bit(val_pairs, search_dirs, is_train=False, min_sizes=min_t, max_size=max_t, skin_erosion_frac=erode)
-    test_ds = IpsilateralPairDataset16Bit(test_pairs, search_dirs, is_train=False, min_sizes=min_t, max_size=max_t, skin_erosion_frac=erode)
+    val_ds = IpsilateralPairDataset16Bit(
+        val_pairs, search_dirs, is_train=False, min_sizes=min_t, max_size=max_t,
+        skin_erosion_frac=erode, pixel_spacing_cache=ps_cache,
+        pnl_norm_mode=pnl_norm_mode, mm_scale_ref=mm_scale_ref,
+    )
+    test_ds = IpsilateralPairDataset16Bit(
+        test_pairs, search_dirs, is_train=False, min_sizes=min_t, max_size=max_t,
+        skin_erosion_frac=erode, pixel_spacing_cache=ps_cache,
+        pnl_norm_mode=pnl_norm_mode, mm_scale_ref=mm_scale_ref,
+    )
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=nw, collate_fn=pair_collate_fn)
     test_loader = DataLoader(test_ds, batch_size=1, shuffle=False, num_workers=nw, collate_fn=pair_collate_fn)
     return model, val_pairs, test_pairs, val_loader, test_loader, search_dirs
@@ -830,6 +842,9 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         min_sizes=tuple(val_loader.dataset.min_sizes),
         max_size=int(val_loader.dataset.max_size),
         skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
+        pixel_spacing_cache=getattr(val_loader.dataset, "pixel_spacing_cache", None),
+        pnl_norm_mode=str(getattr(val_loader.dataset, "pnl_norm_mode", "pnl")),
+        mm_scale_ref=float(getattr(val_loader.dataset, "mm_scale_ref", 100.0)),
     )
     nw = int(cfg_dict.get("num_workers", min(4, os.cpu_count() or 2)))
     shuf_loader = DataLoader(shuf_ds, batch_size=1, shuffle=False, num_workers=nw, collate_fn=pair_collate_fn)
@@ -1194,6 +1209,9 @@ def _prepare_raw_view_for_tta(
     vmeta: Optional[Dict[str, Any]],
     search_dirs: Sequence[Path],
     skin_erosion_frac: float = 0.03,
+    pixel_spacing_mm: Optional[float] = None,
+    pnl_norm_mode: str = "pnl",
+    mm_scale_ref: float = 100.0,
 ) -> Optional[Dict[str, Any]]:
     """Lit un cliché 16-bit une seule fois et précalcule canaux `dual_16bit` pleine rés. + anatomie/flip."""
     from src.multiview_4v.anatomy_pnl import compute_anatomical_pnl_maps, flip_anatomy_maps_horizontal
@@ -1211,7 +1229,12 @@ def _prepare_raw_view_for_tta(
     orig_h, orig_w = int(img.shape[0]), int(img.shape[1])
 
     anat_orig = compute_anatomical_pnl_maps(
-        img, canonical_view=str(vmeta.get("canonical_view", "CC")), skin_erosion_frac=float(skin_erosion_frac)
+        img,
+        canonical_view=str(vmeta.get("canonical_view", "CC")),
+        skin_erosion_frac=float(skin_erosion_frac),
+        pixel_spacing_mm=pixel_spacing_mm,
+        pnl_norm_mode=pnl_norm_mode,
+        mm_scale_ref=mm_scale_ref,
     )
     anat_flip = flip_anatomy_maps_horizontal(anat_orig, orig_width=float(orig_w))
 
@@ -1261,6 +1284,9 @@ class _TTAPairDataset16Bit(Dataset):
         base_max_size: int = 1333,
         hflip: bool = True,
         skin_erosion_frac: float = 0.03,
+        pixel_spacing_cache: Optional[Dict[str, float]] = None,
+        pnl_norm_mode: str = "pnl",
+        mm_scale_ref: float = 100.0,
     ):
         self.pairs = list(pairs)
         self.search_dirs = [Path(d) for d in search_dirs]
@@ -1269,6 +1295,9 @@ class _TTAPairDataset16Bit(Dataset):
         self.base_max_size = max(1, int(base_max_size))
         self.hflip = bool(hflip)
         self.skin_erosion_frac = float(skin_erosion_frac)
+        self.pixel_spacing_cache: Dict[str, float] = dict(pixel_spacing_cache) if pixel_spacing_cache else {}
+        self.pnl_norm_mode = str(pnl_norm_mode or "pnl").lower()
+        self.mm_scale_ref = float(mm_scale_ref)
 
     def __len__(self) -> int:
         return len(self.pairs)
@@ -1299,10 +1328,18 @@ class _TTAPairDataset16Bit(Dataset):
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         pair = self.pairs[idx]
-        prep_a = _prepare_raw_view_for_tta(pair["view_a"], self.search_dirs, self.skin_erosion_frac)
+        ps_a = self.pixel_spacing_cache.get(str(pair["view_a"]["file_name"]))
+        prep_a = _prepare_raw_view_for_tta(
+            pair["view_a"], self.search_dirs, self.skin_erosion_frac,
+            pixel_spacing_mm=ps_a, pnl_norm_mode=self.pnl_norm_mode, mm_scale_ref=self.mm_scale_ref,
+        )
         if prep_a is None:
             raise FileNotFoundError(f"Image supervisée introuvable : {pair['view_a']['file_name']}")
-        prep_b = _prepare_raw_view_for_tta(pair["view_b"], self.search_dirs, self.skin_erosion_frac)
+        ps_b = self.pixel_spacing_cache.get(str(pair["view_b"]["file_name"])) if pair.get("view_b") is not None else None
+        prep_b = _prepare_raw_view_for_tta(
+            pair["view_b"], self.search_dirs, self.skin_erosion_frac,
+            pixel_spacing_mm=ps_b, pnl_norm_mode=self.pnl_norm_mode, mm_scale_ref=self.mm_scale_ref,
+        )
         if pair.get("view_b") is not None and prep_b is None:
             raise FileNotFoundError(f"Image compagne introuvable : {pair['view_b']['file_name']}")
 
@@ -1397,11 +1434,13 @@ def _collect_tta_views_for_pairs(
     log_every_pairs: int = 25,
     desc: str = "TTA SymRoI-XAttn",
 ) -> Dict[str, List[Dict[str, Any]]]:
+    from src.data.extract_pixel_spacing import load_pixel_spacing_cache
     from src.multiview_4v.train_sym_roi_xattn import _format_eta, pair_collate_fn
 
     model.eval()
     device = model.device
     prev_nms = set_detector_nms_thresh(model, float(pre_nms), topk_per_image=150)
+    ps_cache = load_pixel_spacing_cache(cfg_dict.get("pixel_spacing_cache_path"))
 
     tta_ds = _TTAPairDataset16Bit(
         pairs=pairs,
@@ -1411,6 +1450,9 @@ def _collect_tta_views_for_pairs(
         base_max_size=int(base_max_size if base_max_size is not None else cfg_dict.get("max_size_test", 1333)),
         hflip=bool(hflip),
         skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
+        pixel_spacing_cache=ps_cache,
+        pnl_norm_mode=str(cfg_dict.get("pnl_norm_mode", "pnl")).lower(),
+        mm_scale_ref=float(cfg_dict.get("mm_scale_ref", 100.0)),
     )
     nw = int(cfg_dict.get("num_workers", min(4, os.cpu_count() or 2)))
     loader = DataLoader(tta_ds, batch_size=1, shuffle=False, num_workers=nw, collate_fn=pair_collate_fn)

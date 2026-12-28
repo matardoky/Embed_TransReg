@@ -37,6 +37,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from src.data.build_4view_manifest import collect_ipsilateral_pairs
+from src.data.extract_pixel_spacing import load_pixel_spacing_cache
 from src.evaluation.clinical_froc import compute_ap_and_froc, evaluate_at_fixed_threshold
 from src.multiview_4v.anatomy_pnl import (
     compute_anatomical_pnl_maps,
@@ -276,6 +277,9 @@ def build_dual_16bit_view_and_anatomy(
     photometric_target: str = "spm_only",
     rng: Optional[np.random.Generator] = None,
     skin_erosion_frac: float = 0.03,
+    pixel_spacing_mm: Optional[float] = None,
+    pnl_norm_mode: str = "pnl",
+    mm_scale_ref: float = 100.0,
     gt_boxes_xyxy: Optional[np.ndarray] = None,
     return_aug_meta: bool = False,
 ):
@@ -299,7 +303,14 @@ def build_dual_16bit_view_and_anatomy(
         boxes_cur = np.asarray(gt_boxes_xyxy, dtype=np.float32).reshape(-1, 4).copy()
 
     # 1. Cartes anatomiques calculées sur l'image complète native uint16
-    anat = compute_anatomical_pnl_maps(img, canonical_view=cview, skin_erosion_frac=skin_erosion_frac)
+    anat = compute_anatomical_pnl_maps(
+        img,
+        canonical_view=cview,
+        skin_erosion_frac=skin_erosion_frac,
+        pixel_spacing_mm=pixel_spacing_mm,
+        pnl_norm_mode=pnl_norm_mode,
+        mm_scale_ref=mm_scale_ref,
+    )
 
     # 2. Flips sans perte (FlipV interdit sur MLO)
     if do_flip:
@@ -388,6 +399,9 @@ class IpsilateralPairDataset16Bit(Dataset):
         photometric_prob: float = 0.0,
         photometric_target: str = "spm_only",
         skin_erosion_frac: float = 0.03,
+        pixel_spacing_cache: Optional[Dict[str, float]] = None,
+        pnl_norm_mode: str = "pnl",
+        mm_scale_ref: float = 100.0,
         seed: int = 42,
     ):
         self.pairs = list(pairs)
@@ -402,6 +416,9 @@ class IpsilateralPairDataset16Bit(Dataset):
         self.photometric_prob = float(photometric_prob) if is_train else 0.0
         self.photometric_target = str(photometric_target or "spm_only").lower()
         self.skin_erosion_frac = float(skin_erosion_frac)
+        self.pixel_spacing_cache: Dict[str, float] = dict(pixel_spacing_cache) if pixel_spacing_cache else {}
+        self.pnl_norm_mode = str(pnl_norm_mode or "pnl").lower()
+        self.mm_scale_ref = float(mm_scale_ref)
         self._rng = np.random.default_rng(seed)
 
     def __len__(self) -> int:
@@ -439,6 +456,7 @@ class IpsilateralPairDataset16Bit(Dataset):
             if (self.is_train and bool(vmeta.get("supervise", False)))
             else None
         )
+        ps_mm = self.pixel_spacing_cache.get(str(vmeta["file_name"]))
         tensor6, anat, (oh, ow), (nh, nw), aug_meta = build_dual_16bit_view_and_anatomy(
             raw_img=raw,
             canonical_view=cview,
@@ -451,6 +469,9 @@ class IpsilateralPairDataset16Bit(Dataset):
             photometric_target=self.photometric_target,
             rng=self._rng,
             skin_erosion_frac=self.skin_erosion_frac,
+            pixel_spacing_mm=ps_mm,
+            pnl_norm_mode=self.pnl_norm_mode,
+            mm_scale_ref=self.mm_scale_ref,
             gt_boxes_xyxy=gt_raw,
             return_aug_meta=True,
         )
@@ -1067,11 +1088,23 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if use_scaler else None
     ema = TrainableModelEMA(model, decay=float(cfg_dict.get("ema_decay", 0.995)))
 
+    ps_cache = load_pixel_spacing_cache(cfg_dict.get("pixel_spacing_cache_path"))
+    pnl_norm_mode = str(cfg_dict.get("pnl_norm_mode", "pnl")).lower()
+    mm_scale_ref = float(cfg_dict.get("mm_scale_ref", 100.0))
+    if pnl_norm_mode == "mm":
+        if ps_cache:
+            print(f"📏 Calibration physique PNL=mm active (ref={mm_scale_ref:.1f} mm → 0.10 = 1 cm) | cache={len(ps_cache):,} vues")
+        else:
+            print("⚠️ pnl_norm_mode='mm' demandé mais pixel_spacing_cache vide/introuvable → repli sur mode 'pnl'.")
+
     val_ds = IpsilateralPairDataset16Bit(
         val_pairs, search_dirs, is_train=False,
         min_sizes=(min_test_d2,),
         max_size=max_test_d2,
         skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
+        pixel_spacing_cache=ps_cache,
+        pnl_norm_mode=pnl_norm_mode,
+        mm_scale_ref=mm_scale_ref,
     )
     num_workers = int(cfg_dict.get("num_workers", min(4, os.cpu_count() or 2)))
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=num_workers, collate_fn=pair_collate_fn)
@@ -1200,6 +1233,9 @@ def run_sym_roi_xattn_training(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
                     photometric_prob=float(cfg_dict.get("photometric_aug_prob", 0.0)),
                     photometric_target=str(cfg_dict.get("photometric_target", "spm_only")),
                     skin_erosion_frac=float(cfg_dict.get("skin_erosion_frac", 0.03)),
+                    pixel_spacing_cache=ps_cache,
+                    pnl_norm_mode=pnl_norm_mode,
+                    mm_scale_ref=mm_scale_ref,
                     seed=seed + ep,
                 )
                 tr_loader = DataLoader(

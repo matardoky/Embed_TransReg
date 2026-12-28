@@ -110,11 +110,22 @@ def compute_anatomical_pnl_maps(
     canonical_view: str = "CC",
     skin_erosion_frac: float = 0.03,
     max_work_dim: int = 512,
+    pixel_spacing_mm: Optional[float] = None,
+    pnl_norm_mode: str = "pnl",
+    mm_scale_ref: float = 100.0,
 ) -> Dict[str, Any]:
-    """Calcule `(d_pnl_map, r_nipple_map, parenchyma_mask, kv_eroded_mask)` sur cliché natif."""
+    """Calcule `(d_pnl_map, r_nipple_map, parenchyma_mask, kv_eroded_mask)` sur cliché natif.
+
+    - `pnl_norm_mode="pnl"` (défaut) : distances normalisées par `L_PNL` (sans dimension).
+    - `pnl_norm_mode="mm"` (si `pixel_spacing_mm > 0`) : distances physiques en décimètres
+      (`px * pixel_spacing_mm / mm_scale_ref`), où `0.10 == 1.0 cm` exactement (règle ACR / IARC).
+    """
     img = raw_img[:, :, 0] if raw_img.ndim == 3 else raw_img
     orig_h, orig_w = int(img.shape[0]), int(img.shape[1])
     cview = "MLO" if "MLO" in str(canonical_view or "").upper() else "CC"
+    ps_valid = float(pixel_spacing_mm) if (pixel_spacing_mm is not None and float(pixel_spacing_mm) > 0.0) else None
+    use_mm = (str(pnl_norm_mode or "pnl").lower() == "mm") and (ps_valid is not None)
+    mm_ref = max(float(mm_scale_ref), 1.0)
 
     scale = min(1.0, float(max_work_dim) / float(max(orig_h, orig_w, 1)))
     sw = max(16, int(round(orig_w * scale)))
@@ -150,6 +161,10 @@ def compute_anatomical_pnl_maps(
             "chest_side": "left",
             "nipple_xy": (float(orig_w - 1), 0.5 * float(orig_h)),
             "l_pnl_px": float(orig_w),
+            "l_pnl_mm": float(orig_w * ps_valid) if ps_valid is not None else None,
+            "pixel_spacing_mm": ps_valid,
+            "pnl_norm_mode": "mm" if use_mm else "pnl",
+            "mm_scale_ref": mm_ref,
             "pectoral_detected": False,
             "pectoral_line_norm": None,
             "pectoral_area_frac": 0.0,
@@ -232,8 +247,16 @@ def compute_anatomical_pnl_maps(
         l_pnl_s = max(float(np.median(dist_all_pts[ant_sel])), 0.20 * breast_w, 8.0)
 
     yy_l, xx_l = np.mgrid[0:sh, 0:sw].astype(np.float32)
-    d_pnl_l = np.clip(((nip_x_l - xx_l) * nx + (nip_y_l - yy_l) * ny) / l_pnl_s, 0.0, 1.3).astype(np.float32)
-    r_nip_l = np.clip(np.sqrt((xx_l - nip_x_l) ** 2 + (yy_l - nip_y_l) ** 2) / l_pnl_s, 0.0, 1.6).astype(np.float32)
+    l_pnl_px = float(l_pnl_s * (float(orig_w) / float(sw)))
+    l_pnl_mm = float(l_pnl_px * ps_valid) if ps_valid is not None else None
+    if use_mm and ps_valid is not None:
+        # px_s -> px_natif -> mm -> décimètres (0.10 == 1 cm exactement)
+        px_s_to_mm = ps_valid / max(float(scale), 1e-6)
+        d_pnl_l = np.clip(((nip_x_l - xx_l) * nx + (nip_y_l - yy_l) * ny) * px_s_to_mm / mm_ref, 0.0, 3.0).astype(np.float32)
+        r_nip_l = np.clip(np.sqrt((xx_l - nip_x_l) ** 2 + (yy_l - nip_y_l) ** 2) * px_s_to_mm / mm_ref, 0.0, 3.5).astype(np.float32)
+    else:
+        d_pnl_l = np.clip(((nip_x_l - xx_l) * nx + (nip_y_l - yy_l) * ny) / l_pnl_s, 0.0, 1.3).astype(np.float32)
+        r_nip_l = np.clip(np.sqrt((xx_l - nip_x_l) ** 2 + (yy_l - nip_y_l) ** 2) / l_pnl_s, 0.0, 1.6).astype(np.float32)
 
     # Masque K/V : retire le cœur du pectoral (léger retrait de 2 % côté parenchyme pour ne pas mordre sur une lésion juxtapectorale)
     if pect_detected and np.any(pect_mask_l):
@@ -278,7 +301,11 @@ def compute_anatomical_pnl_maps(
         "kv_eroded_mask": kv_eroded_mask,
         "chest_side": chest_side,
         "nipple_xy": (float(nip_x_orig), float(nip_y_orig)),
-        "l_pnl_px": float(l_pnl_s * (float(orig_w) / float(sw))),
+        "l_pnl_px": l_pnl_px,
+        "l_pnl_mm": l_pnl_mm,
+        "pixel_spacing_mm": ps_valid,
+        "pnl_norm_mode": "mm" if use_mm else "pnl",
+        "mm_scale_ref": mm_ref,
         "pectoral_detected": bool(pect_detected),
         "pectoral_line_norm": pect_line_norm,
         "pectoral_area_frac": round(float(pect_area_frac), 4),
