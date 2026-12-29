@@ -145,3 +145,46 @@ def test_plot_training_curves_300dpi_with_and_without_jsonl(tmp_path: Path):
     r2 = plot_training_curves_300dpi(tmp_path, show_table=False)
     assert Path(r2["saved_diag_fig"]).is_file()
     assert r2["n_diag_steps"] == 3
+
+
+def test_delta_logit_distribution_summary_and_300dpi_plot(tmp_path: Path):
+    from src.multiview_4v.val_diagnostics import (
+        plot_delta_logit_distribution_300dpi,
+        summarize_delta_logit_distribution,
+    )
+
+    rng = np.random.default_rng(7)
+    # 20 RoIs GT + 40 RoIs BG (10x100 espace 100x100)
+    gt_box = np.array([[10.0, 10.0, 40.0, 40.0]], dtype=np.float32)
+    gt_rois = np.tile(gt_box, (20, 1))
+    bg_rois = np.tile(np.array([[60.0, 60.0, 90.0, 90.0]], dtype=np.float32), (40, 1))
+    boxes = np.vstack([gt_rois, bg_rois])
+
+    # GT : p_match élevé => delta_logit positif ; BG : p_match bas => delta_logit négatif
+    gt_pm = np.linspace(0.1, 0.95, 20, dtype=np.float32)
+    gt_ds = (1.2 * (gt_pm - 0.35) + rng.normal(0.0, 0.05, size=20)).astype(np.float32)
+    bg_pm = np.linspace(0.05, 0.75, 40, dtype=np.float32)
+    bg_ds = (-0.4 + 0.1 * bg_pm + rng.normal(0.0, 0.05, size=40)).astype(np.float32)
+
+    sample = (
+        boxes,
+        np.concatenate([gt_ds, bg_ds]),
+        np.concatenate([gt_pm, bg_pm]),
+        np.ones((60,), dtype=bool),
+        gt_box,
+        (100, 100),
+        (100, 100),
+    )
+    doc = summarize_delta_logit_distribution([sample], match_thr=0.50, return_raw=True)
+    assert doc["gt"]["n"] == 20
+    assert doc["bg"]["n"] == 40
+    assert doc["gt_matched"]["p50"] > 0.2
+    assert doc["gt_matched"]["frac_pos"] > 0.9
+    assert doc["bg_unmatched"]["p50"] < -0.2
+    assert doc["bg_unmatched"]["frac_neg"] > 0.9
+    assert doc["gt"]["spearman_pmatch"] > 0.8
+
+    out_png = tmp_path / "delta_logit_distribution_val_300dpi.png"
+    saved = plot_delta_logit_distribution_300dpi({"s2": doc["_raw"], "s3": doc["_raw"]}, out_png)
+    assert Path(saved).is_file()
+    assert Path(saved).stat().st_size > 10_000

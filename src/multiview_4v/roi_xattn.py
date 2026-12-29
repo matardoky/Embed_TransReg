@@ -376,9 +376,11 @@ def register_roixattn_cascade_roi_heads() -> None:
             )
             self._xattn_ctx: Optional[Dict[str, Any]] = None
             self._last_eval_diag: Optional[Dict[str, Any]] = None
+            self._last_eval_stages: Dict[str, Dict[str, Any]] = {}
 
         def _forward_box(self, features, proposals, targets=None):
             self._last_eval_diag = None
+            self._last_eval_stages = {}
             return super()._forward_box(features, proposals, targets)
 
         def _run_stage(self, features, proposals, stage):
@@ -412,8 +414,8 @@ def register_roixattn_cascade_roi_heads() -> None:
                     if not aux.get("empty", True):
                         scores = scores.clone()
                         scores[:, 0] = scores[:, 0] + delta_logit.to(scores.dtype)
-                        if (not self.training) and bool(ctx.get("collect_diag", False)) and stage == (self.num_cascade_stages - 1):
-                            self._last_eval_diag = {
+                        if (not self.training) and bool(ctx.get("collect_diag", False)):
+                            stage_diag = {
                                 "roi_boxes_rs": t_boxes.detach().float().cpu(),
                                 "delta_s": aux["delta_s"].detach().float().cpu(),
                                 "has_in": aux["has_in"].detach().cpu(),
@@ -423,6 +425,9 @@ def register_roixattn_cascade_roi_heads() -> None:
                                 "match_prob": aux["match_prob"].float().cpu(),
                                 "comp_boxes_rs": comp_boxes_t.detach().float().cpu(),
                             }
+                            self._last_eval_stages[f"s{stage + 1}"] = stage_diag
+                            if stage == (self.num_cascade_stages - 1):
+                                self._last_eval_diag = {**stage_diag, "stages": dict(self._last_eval_stages)}
             return scores, proposal_deltas
 
 

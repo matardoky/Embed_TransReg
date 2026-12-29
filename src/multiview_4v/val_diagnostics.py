@@ -24,7 +24,7 @@ import os
 import random
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -277,6 +277,222 @@ def compute_roi_delta_s_auroc(
         "n_gt_rois": int(pos_all.size),
         "n_bg_rois": int(neg_all.size),
     }
+
+
+def _spearman_corr_np(x: np.ndarray, y: np.ndarray) -> Optional[float]:
+    """Corrélation de Spearman en NumPy pur (sans dépendance scipy)."""
+    xv = np.asarray(x, dtype=np.float64).reshape(-1)
+    yv = np.asarray(y, dtype=np.float64).reshape(-1)
+    m = np.isfinite(xv) & np.isfinite(yv)
+    xv, yv = xv[m], yv[m]
+    if xv.size < 3:
+        return None
+    if float(np.std(xv)) < 1e-12 or float(np.std(yv)) < 1e-12:
+        return None
+    rx = np.argsort(np.argsort(xv)).astype(np.float64)
+    ry = np.argsort(np.argsort(yv)).astype(np.float64)
+    rx -= rx.mean()
+    ry -= ry.mean()
+    denom = float(np.sqrt((rx * rx).sum() * (ry * ry).sum()))
+    return round(float((rx * ry).sum() / denom), 4) if denom > 1e-12 else None
+
+
+def _summarize_delta_array(vals: np.ndarray, pm_vals: Optional[np.ndarray] = None) -> Dict[str, Any]:
+    arr = np.asarray(vals, dtype=np.float64).reshape(-1)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return {
+            "n": 0, "mean": None, "std": None,
+            "p05": None, "p25": None, "p50": None, "p75": None, "p95": None,
+            "frac_pos": None, "frac_neg": None, "spearman_pmatch": None,
+        }
+    p05, p25, p50, p75, p95 = np.percentile(arr, (5, 25, 50, 75, 95))
+    return {
+        "n": int(arr.size),
+        "mean": round(float(arr.mean()), 4),
+        "std": round(float(arr.std()), 4),
+        "p05": round(float(p05), 4),
+        "p25": round(float(p25), 4),
+        "p50": round(float(p50), 4),
+        "p75": round(float(p75), 4),
+        "p95": round(float(p95), 4),
+        "frac_pos": round(float((arr > 0.0).mean()), 4),
+        "frac_neg": round(float((arr < 0.0).mean()), 4),
+        "spearman_pmatch": _spearman_corr_np(pm_vals, vals) if pm_vals is not None else None,
+    }
+
+
+def summarize_delta_logit_distribution(
+    dist_samples: Sequence[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, Tuple[int, int], Tuple[int, int]]],
+    iou_pos: float = 0.20,
+    iou_neg: float = 0.10,
+    match_thr: float = 0.50,
+    return_raw: bool = False,
+) -> Dict[str, Any]:
+    """Résume la distribution complète de `delta_logit` stratifiée `GT / BG × Match / Null`."""
+    all_d, all_p = [], []
+    gt_d, gt_p = [], []
+    bg_d, bg_p = [], []
+    for boxes_rs, ds_arr, pm_arr, has_in_arr, gt_boxes, (nh, nw), (oh, ow) in dist_samples:
+        if len(boxes_rs) == 0:
+            continue
+        ds_v = np.asarray(ds_arr, dtype=np.float32).reshape(-1)
+        pm_v = np.asarray(pm_arr, dtype=np.float32).reshape(-1)
+        hin = np.asarray(has_in_arr, dtype=bool).reshape(-1)
+        n_m = min(len(boxes_rs), len(ds_v), len(pm_v), len(hin))
+        if n_m == 0:
+            continue
+        b_rs = np.asarray(boxes_rs[:n_m], dtype=np.float32).reshape(-1, 4).copy()
+        ds_v, pm_v, hin = ds_v[:n_m], pm_v[:n_m], hin[:n_m]
+        if not np.any(hin):
+            continue
+        all_d.append(ds_v[hin])
+        all_p.append(pm_v[hin])
+
+        g_b = np.asarray(gt_boxes, dtype=np.float32).reshape(-1, 4)
+        if len(g_b) == 0:
+            bg_d.append(ds_v[hin])
+            bg_p.append(pm_v[hin])
+            continue
+        b_rs[:, [0, 2]] *= float(ow) / max(float(nw), 1.0)
+        b_rs[:, [1, 3]] *= float(oh) / max(float(nh), 1.0)
+        max_iou = _box_iou_matrix(b_rs, g_b).max(axis=1)
+        pos_m = hin & (max_iou >= float(iou_pos))
+        neg_m = hin & (max_iou < float(iou_neg))
+        if np.any(pos_m):
+            gt_d.append(ds_v[pos_m])
+            gt_p.append(pm_v[pos_m])
+        if np.any(neg_m):
+            bg_d.append(ds_v[neg_m])
+            bg_p.append(pm_v[neg_m])
+
+    empty_f = np.zeros((0,), dtype=np.float32)
+    a_d = np.concatenate(all_d) if all_d else empty_f
+    a_p = np.concatenate(all_p) if all_p else empty_f
+    g_d = np.concatenate(gt_d) if gt_d else empty_f
+    g_p = np.concatenate(gt_p) if gt_p else empty_f
+    b_d = np.concatenate(bg_d) if bg_d else empty_f
+    b_p = np.concatenate(bg_p) if bg_p else empty_f
+
+    thr = float(match_thr)
+    gm = g_p >= thr
+    bm = b_p >= thr
+    summary = {
+        "match_thr": thr,
+        "all": _summarize_delta_array(a_d, a_p),
+        "gt": _summarize_delta_array(g_d, g_p),
+        "bg": _summarize_delta_array(b_d, b_p),
+        "gt_matched": _summarize_delta_array(g_d[gm], g_p[gm]),
+        "gt_unmatched": _summarize_delta_array(g_d[~gm], g_p[~gm]),
+        "bg_matched": _summarize_delta_array(b_d[bm], b_p[bm]),
+        "bg_unmatched": _summarize_delta_array(b_d[~bm], b_p[~bm]),
+    }
+    if return_raw:
+        summary["_raw"] = {
+            "gt_d": g_d, "gt_p": g_p, "bg_d": b_d, "bg_p": b_p, "match_thr": thr,
+        }
+    return summary
+
+
+def plot_delta_logit_distribution_300dpi(
+    raw_by_stage: Dict[str, Dict[str, Any]],
+    out_path: Union[str, Path],
+) -> str:
+    """Trace la planche 300 DPI de distribution `delta_logit` (`GT/BG`, 2×2 `Match/Null`, courbe `vs p_match`)."""
+    import matplotlib.pyplot as plt
+
+    stages = [k for k in ("s2", "s3") if k in raw_by_stage and (len(raw_by_stage[k]["gt_d"]) > 0 or len(raw_by_stage[k]["bg_d"]) > 0)]
+    if not stages:
+        return ""
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    fig, axes = plt.subplots(len(stages), 3, figsize=(16.5, 4.4 * len(stages)), dpi=150, squeeze=False)
+    for row_i, st in enumerate(stages):
+        rd = raw_by_stage[st]
+        g_d, g_p = rd["gt_d"], rd["gt_p"]
+        b_d, b_p = rd["bg_d"], rd["bg_p"]
+        thr = float(rd.get("match_thr", 0.50))
+
+        # Panneau 1 : Histogrammes GT vs BG
+        ax0 = axes[row_i, 0]
+        pooled = np.concatenate([v for v in (g_d, b_d) if v.size > 0])
+        lo, hi = np.percentile(pooled, (1, 99)) if pooled.size > 1 else (-1.0, 1.0)
+        if abs(hi - lo) < 1e-4:
+            lo, hi = lo - 0.1, hi + 0.1
+        bins = np.linspace(float(lo), float(hi), 40)
+        if b_d.size > 0:
+            ax0.hist(b_d, bins=bins, density=True, alpha=0.45, color="#78909c", label=f"BG (n={b_d.size:,}, méd={np.median(b_d):+.3f})")
+            ax0.axvline(float(np.median(b_d)), color="#455a64", linestyle="--", lw=1.4)
+        if g_d.size > 0:
+            ax0.hist(g_d, bins=bins, density=True, alpha=0.55, color="#e53935", label=f"GT (n={g_d.size:,}, méd={np.median(g_d):+.3f})")
+            ax0.axvline(float(np.median(g_d)), color="#b71c1c", linestyle="-", lw=1.6)
+        ax0.axvline(0.0, color="black", linestyle=":", lw=1.2)
+        ax0.set_title(f"[{st.upper()}] Distribution Δlogit : GT vs BG")
+        ax0.set_xlabel("delta_logit")
+        ax0.set_ylabel("Densité")
+        ax0.grid(alpha=0.25)
+        ax0.legend(fontsize=7.5)
+
+        # Panneau 2 : Boxplots 2×2 (GT/BG × Match/Null)
+        ax1 = axes[row_i, 1]
+        gm = g_p >= thr if g_p.size > 0 else np.zeros((0,), dtype=bool)
+        bm = b_p >= thr if b_p.size > 0 else np.zeros((0,), dtype=bool)
+        groups = [
+            ("GT+Match", g_d[gm], "#2e7d32"),
+            ("GT+Null", g_d[~gm], "#fb8c00"),
+            ("BG+Match", b_d[bm], "#5e35b1"),
+            ("BG+Null", b_d[~bm], "#546e7a"),
+        ]
+        non_empty = [(lbl, vals, col) for lbl, vals, col in groups if vals.size > 0]
+        if non_empty:
+            bp = ax1.boxplot(
+                [vals for _, vals, _ in non_empty],
+                tick_labels=[f"{lbl}\n(n={vals.size:,})" for lbl, vals, _ in non_empty],
+                showfliers=False,
+                patch_artist=True,
+                medianprops={"color": "black", "linewidth": 1.6},
+            )
+            for patch, (_, _, col) in zip(bp["boxes"], non_empty):
+                patch.set_facecolor(col)
+                patch.set_alpha(0.55)
+        ax1.axhline(0.0, color="black", linestyle=":", lw=1.2)
+        ax1.set_title(f"[{st.upper()}] Amplification vs Pénalité (p_match ≥ {thr:.2f})")
+        ax1.set_ylabel("delta_logit")
+        ax1.grid(alpha=0.25, axis="y")
+
+        # Panneau 3 : Courbe moyennée par tranches delta_logit vs p_match
+        ax2 = axes[row_i, 2]
+        edges = np.linspace(0.0, 1.0, 11)
+        for lbl, d_v, p_v, col in (("GT", g_d, g_p, "#e53935"), ("BG", b_d, b_p, "#546e7a")):
+            if d_v.size == 0:
+                continue
+            xs, ys, q25, q75 = [], [], [], []
+            for bi in range(len(edges) - 1):
+                lo_e, hi_e = edges[bi], edges[bi + 1]
+                sel = (p_v >= lo_e) & (p_v <= hi_e if bi == len(edges) - 2 else p_v < hi_e)
+                if int(sel.sum()) >= 5:
+                    sub = d_v[sel]
+                    xs.append(0.5 * (lo_e + hi_e))
+                    ys.append(float(np.median(sub)))
+                    q25.append(float(np.percentile(sub, 25)))
+                    q75.append(float(np.percentile(sub, 75)))
+            if xs:
+                ax2.plot(xs, ys, "o-", color=col, lw=1.6, label=f"{lbl} (méd ± IQR)")
+                ax2.fill_between(xs, q25, q75, color=col, alpha=0.18)
+        ax2.axhline(0.0, color="black", linestyle=":", lw=1.2)
+        ax2.axvline(thr, color="#757575", linestyle="--", lw=1.0, alpha=0.7)
+        ax2.set_title(f"[{st.upper()}] Δlogit en fonction de p_match")
+        ax2.set_xlabel("p_match (probabilité d'attention compagne)")
+        ax2.set_ylabel("delta_logit (médiane ± IQR)")
+        ax2.set_xlim(0.0, 1.0)
+        ax2.grid(alpha=0.25)
+        ax2.legend(fontsize=8)
+
+    plt.tight_layout()
+    fig.savefig(out_p, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    return str(out_p)
 
 
 def _find_tau_for_fppi(preds: List[Dict[str, Any]], tgts: List[Dict[str, Any]], target_fppi: float, iou_froc: float = 0.20) -> Tuple[float, float]:
@@ -717,6 +933,7 @@ def _eval_with_internal_metrics(
 
     dlogit_list: List[float] = []
     roi_samples = []
+    dist_samples_by_stage: Dict[str, List[Any]] = {"s2": [], "s3": []}
     corr_hits, corr_chance, corr_total, corr_pairs = 0, 0.0, 0, 0
     corr_pm: List[float] = []
     t0 = time.perf_counter()
@@ -745,15 +962,29 @@ def _eval_with_internal_metrics(
                 v_match = batch["view_a"] if int(batch["view_a"]["image_id"]) == iid else batch["view_b"]
                 tg = gt_by_id.get(iid)
                 xd = att.get("xattn")
-                if xd is not None and v_match is not None and tg is not None and len(tg["boxes"]) > 0:
-                    roi_samples.append((
-                        xd["roi_boxes_rs"].numpy(),
-                        xd["delta_s"].numpy(),
-                        xd["has_in"].numpy(),
-                        tg["boxes"],
-                        tuple(xd["resized_hw"]),
-                        (int(v_match["height"]), int(v_match["width"])),
-                    ))
+                if xd is not None and v_match is not None and tg is not None:
+                    oh_v, ow_v = int(v_match["height"]), int(v_match["width"])
+                    if len(tg["boxes"]) > 0:
+                        roi_samples.append((
+                            xd["roi_boxes_rs"].numpy(),
+                            xd["delta_s"].numpy(),
+                            xd["has_in"].numpy(),
+                            tg["boxes"],
+                            tuple(xd["resized_hw"]),
+                            (oh_v, ow_v),
+                        ))
+                    st_map = xd.get("stages") or {"s3": xd}
+                    for st_k, st_d in st_map.items():
+                        if st_k in dist_samples_by_stage and "match_prob" in st_d:
+                            dist_samples_by_stage[st_k].append((
+                                st_d["roi_boxes_rs"].numpy(),
+                                st_d["delta_s"].numpy(),
+                                st_d["match_prob"].numpy(),
+                                st_d["has_in"].numpy(),
+                                tg["boxes"],
+                                tuple(st_d["resized_hw"]),
+                                (oh_v, ow_v),
+                            ))
 
         if idx % step_log == 0 or idx == total_pairs:
             elapsed = time.perf_counter() - t0
@@ -764,10 +995,20 @@ def _eval_with_internal_metrics(
                 eta_s = sec_per_pair * (total_pairs - idx)
                 print(f"[{desc}] {idx}/{total_pairs} | {sec_per_pair:.2f}s/pair | ETA: {_format_eta(eta_s)}", flush=True)
 
+    dist_summary: Dict[str, Any] = {}
+    dist_raw: Dict[str, Any] = {}
+    for st_k, st_samples in dist_samples_by_stage.items():
+        if st_samples:
+            s_doc = summarize_delta_logit_distribution(st_samples, return_raw=True)
+            dist_raw[st_k] = s_doc.pop("_raw")
+            dist_summary[st_k] = s_doc
+
     eval_res = evaluate_predictions_clinical(tgts_all, preds_by_id)
     internal = {
         "delta_logit_abs_mean": round(float(np.mean(dlogit_list)), 4) if dlogit_list else None,
         "delta_s_spatial_p4": compute_roi_delta_s_auroc(roi_samples) if roi_samples else None,
+        "delta_logit_distribution": dist_summary if dist_summary else None,
+        "_delta_logit_raw": dist_raw,
         "correspondence_val": (
             summarize_correspondence(corr_hits, corr_chance, corr_total, corr_pairs, corr_pm)
             if collect_internal else None
@@ -853,6 +1094,13 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         collect_internal=False, log_every_pairs=eval_log_every, desc="Val Diag Shuffled",
     )
 
+    dist_fig_path = ""
+    if internal_on.get("_delta_logit_raw"):
+        dist_fig_path = plot_delta_logit_distribution_300dpi(
+            internal_on["_delta_logit_raw"],
+            out_dir / "figures_300dpi" / "delta_logit_distribution_val_300dpi.png",
+        )
+
     causal_doc = {
         "checkpoint": best_ckpt_name,
         "ckpt_comparison": ckpt_scores,
@@ -861,6 +1109,8 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         "shuffled_companion": ev_shuf["clinical"],
         "delta_logit_abs_mean": internal_on["delta_logit_abs_mean"],
         "delta_s_spatial_p4": internal_on["delta_s_spatial_p4"],
+        "delta_logit_distribution": internal_on.get("delta_logit_distribution"),
+        "delta_logit_distribution_fig": dist_fig_path,
         "correspondence_val": corr_val,
         "gates": gates,
     }
@@ -947,6 +1197,20 @@ def run_val_causal_and_calibration(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
         f"| λd={gates.get('lambda_d_s2', gates.get('lambda_s2'))}/{gates.get('lambda_d_s3', gates.get('lambda_s3'))} "
         f"| λr={gates.get('lambda_r_s2')}/{gates.get('lambda_r_s3')}"
     )
+    for st_k, st_dist in (internal_on.get("delta_logit_distribution") or {}).items():
+        gm_s = st_dist.get("gt_matched") or {}
+        bn_s = st_dist.get("bg_unmatched") or {}
+        gt_s = st_dist.get("gt") or {}
+        print(
+            f"  • Distribution Δlogit {st_k.upper()} : "
+            f"GT+Match méd={gm_s.get('p50')} (%pos={100 * gm_s['frac_pos']:.1f}% n={gm_s.get('n', 0)}) | "
+            f"BG+Null méd={bn_s.get('p50')} (%neg={100 * bn_s['frac_neg']:.1f}% n={bn_s.get('n', 0)}) | "
+            f"Spearman(GT, p_match)={gt_s.get('spearman_pmatch')}"
+            if (gm_s.get("frac_pos") is not None and bn_s.get("frac_neg") is not None)
+            else f"  • Distribution Δlogit {st_k.upper()} : GT méd={gt_s.get('p50')} (n={gt_s.get('n', 0)}) | BG méd={(st_dist.get('bg') or {}).get('p50')}"
+        )
+    if dist_fig_path:
+        print(f"  • Figure Δlogit 300 DPI : {dist_fig_path}")
     ds_cal = density_cal.get("dense_logit_shift") or {}
     if ds_cal:
         print(
