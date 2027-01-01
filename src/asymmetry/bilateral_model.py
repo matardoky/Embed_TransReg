@@ -49,7 +49,7 @@ class BilateralModelConfig:
     use_multiscale: bool = True
     use_cc_mlo_concordance: bool = True
     use_null_token: bool = True
-    use_lite_spm: bool = False
+    use_lite_spm: bool = True
     use_lora: bool = False
 
     # Hyperparamètres géométriques / SPM / LoRA
@@ -82,7 +82,7 @@ class BilateralModelConfig:
                 use_multiscale=False,
                 use_cc_mlo_concordance=False,
                 use_null_token=False,
-                use_lite_spm=False,
+                use_lite_spm=True,
                 use_lora=False,
                 token_dropout_prob=0.0,
                 pnl_jitter_std=0.0,

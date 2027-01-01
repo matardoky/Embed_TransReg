@@ -110,14 +110,14 @@ flowchart TD
     V["4 vues canonisées (L_CC, R_CC, L_MLO, R_MLO)<br/>Image 6 ch (H_pad x W_pad) + d_PNL (mm) + y_rel + kv_mask"]
     BB["Backbone DINOv2 ViT-L/14 NB04 (SHA256 f92392deb26cb5d9)<br/>Combinaison apprise (4 scalaires) couches (5, 11, 17, 23)<br/>Run 0/1: Gelé | Run 2: LoRA blocs 18..23 (r=4, qkv+proj)"]
     E1["Étage 1 — Projection & s14 -> s28 (1 couche)<br/>LN2d(1024) -> Conv1x1(128) -> LN2d -> GELU -> AvgPool2x2"]
-    SPM["Lite-SPM 16-bit (Run 1 & Run 2, ~155k params)<br/>3 Conv GN+GELU (s2/s4/s8) + MultiScaleSpiculeBlock(128)<br/>Fusion résiduelle: z + gamma_SPM * LiteSPM (gamma_init=0.05)"]
+    SPM["Lite-SPM 16-bit (Run 0, Run 1 & Run 2, ~155k params)<br/>3 Conv GN+GELU (s2/s4/s8) + MultiScaleSpiculeBlock(128)<br/>Fusion résiduelle: z + gamma_SPM * LiteSPM (gamma_init=0.05)"]
     E2["Étage 2 — Contexte local & Pyramide (Run 1/2)<br/>MultiScaleSpiculeBlock(128) (d=1 & d=2)<br/>Pyramide masquée: s28 (local ~7mm) + s56 (régional ~14mm)"]
     E3["Étage 3 — Cross-Attention Bilatérale Partagée L <-> R (1 couche, 4 têtes)<br/>in_norm -> q_L k_R^T / sqrt(32) - lambda_d |Δd_PNL| - lambda_y |Δy_rel| + M_kv + null_kv<br/>v_proj init I => diff = z_L,n - z_tilde_R : [diff || |diff| || p_null]"]
     E4["Étage 4 — Scorer Local -> Heatmap intrinsèque (2 couches)<br/>Linear(260->64) -> LN -> GELU -> Drop(0.2) -> Linear(64->1)<br/>Fusion w28*A_s28 + w56*Up(A_s56) => Heatmaps (A_L, A_R)"]
     E5["Étage 5 — Agrégation Multi-Vues & Examen<br/>Top-K Mean (K=6) sur kv_mask -> s_L_CC, s_L_MLO, s_R_CC, s_R_MLO<br/>Sein: 0.5*(CC+MLO) + tanh(sp(α_3D))·σ(s_CC)·σ(s_MLO)·exp(-|Δd_peak|/σ)<br/>Examen: LogSumExp_beta(s_L, s_R)"]
 
     V --> BB --> E1
-    V -.->|"ch3..5 (Run 1 & 2)"| SPM --> E1
+    V -.->|"ch3..5 (Run 0, 1 & 2)"| SPM --> E1
     E1 --> E2 --> E3 --> E4 --> E5
 ```
 
@@ -141,7 +141,7 @@ flowchart TD
 
 | Run (`notebooks/asym/`) | Backbone DINOv2 | Couches après DINOv2 | Géométrie & Convolutions | Params entraînables |
 |---|---|---|---|---:|
-| **`01_run0_baseline_frozen.ipynb`** | NB04 **gelé** (`no_grad`) | **4 couches** (`Proj 1×1`, `1 XAttn`, `MLP 2 couches`) | 1 échelle `s28`, sans `d_PNL` ni `kv_mask`, BCE seule | `~200k` |
+| **`01_run0_baseline_frozen.ipynb`** | NB04 **gelé** (`no_grad`) + **`Lite-SPM`** | **4 couches** + **`Lite-SPM`** (`Proj 1×1`, `1 XAttn`, `MLP 2 couches`) | Même backbone unifié que `Run 1/2`, 1 échelle `s28`, sans `d_PNL`, sans `kv_mask`, sans `null_kv` ni 3D, BCE seule | `~355k` |
 | **`02_run1_anat_mm_ms_frozen.ipynb`** | NB04 **gelé** (`no_grad`) + **`Lite-SPM`** | **6 couches** + **`Lite-SPM`** (`4` blocs conv 16-bit) | + `d_PNL (mm)`, `kv_eroded_mask`, pyramide `s28+s56`, concordance `CC↔MLO`, ranking `s_ipsi > s_contra`, hautes fréquences CLAHE 16-bit | `~445k` |
 | **`03_run2_anat_mm_spm_lora.ipynb`** | **Même backbone (`DINOv2 + Lite-SPM`) warm-start `Run 1` → + LoRA (`18..23`, `r=4`)** | **6 couches** + **`Lite-SPM`** (identique `Run 1`) | Ablation pure : identique à `Run 1` + adaptation LoRA conservatrice sur les 6 derniers blocs | `~641k` *(0.2 % de DINOv2)* |
 
