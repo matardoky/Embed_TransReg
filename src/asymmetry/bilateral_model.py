@@ -93,7 +93,7 @@ class BilateralModelConfig:
                 use_spicule_block=True,
                 use_multiscale=True,
                 use_cc_mlo_concordance=True,
-                use_lite_spm=False,
+                use_lite_spm=True,
                 use_lora=False,
             )
         elif p in ("run2", "run2_lora", "run2_anat_mm_spm_lora"):
