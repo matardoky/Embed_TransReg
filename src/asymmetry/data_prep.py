@@ -387,6 +387,7 @@ def build_unified_cohort_zip(
     out_zip_path: str | Path,
     png_dirs: Sequence[str | Path] = (),
     source_zip_paths: Sequence[str | Path] = (),
+    fallback_png_dirs: Sequence[str | Path] = (),
     manifest_path: Optional[str | Path] = None,
     staging_dir: Optional[str | Path] = None,
     skip_if_complete: bool = True,
@@ -457,6 +458,22 @@ def build_unified_cohort_zip(
                         break
         if chosen_infos:
             zip_plan.append((zp, chosen_infos))
+
+    # 1c. Lookup direct O(1) (zéro rglob FUSE) dans `fallback_png_dirs` pour les seuls fichiers absents des .zip
+    if remaining_pre and fallback_png_dirs:
+        fb_recovered = 0
+        for bn in sorted(list(remaining_pre)):
+            for fdir in fallback_png_dirs:
+                cand = Path(fdir) / bn
+                if cand.is_file() and cand.stat().st_size > 0:
+                    local_lookup[bn] = cand
+                    pre_found.add(bn)
+                    remaining_pre.remove(bn)
+                    estimated_bytes += int(cand.stat().st_size)
+                    fb_recovered += 1
+                    break
+        if fb_recovered > 0:
+            print(f"ℹ️ {fb_recovered} PNG absents des .zip récupérés directement depuis fallback_png_dirs.")
 
     pre_missing = sorted(needed - pre_found)
     if strict and pre_missing:

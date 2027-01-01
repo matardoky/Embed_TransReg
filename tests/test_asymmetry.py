@@ -612,6 +612,22 @@ def test_build_unified_cohort_zip_selective_and_idempotent(tmp_path: Path):
     assert list(tmp_path.glob("bad.zip*")) == []
     assert list(staging_dir.glob("*")) == []
 
+    # Récupération directe O(1) via fallback_png_dirs lorsqu'un PNG est absent du .zip source
+    fb_dir = tmp_path / "fallback_08a_images"
+    fb_dir.mkdir(parents=True)
+    cv2.imwrite(str(fb_dir / "missing_999.png"), np.full((16, 16), 3000, dtype=np.uint16))
+    s_fb = build_unified_cohort_zip(
+        cohort_df=cohort_missing,
+        out_zip_path=tmp_path / "recovered.zip",
+        png_dirs=[delta_dir],
+        source_zip_paths=[src_zip],
+        fallback_png_dirs=[fb_dir],
+        manifest_path=tmp_path / "recovered_mf.json",
+        strict=True,
+    )
+    assert s_fb["status"] == "ok" and s_fb["written_count"] == 4 and s_fb["missing_count"] == 0
+    assert s_fb["source_counts"].get("fallback_08a_images") == 1
+
 
 def test_exam_loader_preserves_sampler_order_and_epoch_propagation():
     class _EpochAwareDS(torch.utils.data.Dataset):
