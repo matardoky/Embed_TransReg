@@ -81,15 +81,28 @@ def pad_to_patch_multiple(
     y_rel: torch.Tensor,
     kv_mask: torch.Tensor,
     patch_size: int = 14,
+    pad_values: Optional[Sequence[float]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Tuple[int, int]]:
-    """Ajoute un padding minimal `0..(patch_size-1)` en bas et à droite (côté air) pour la grille ViT."""
-    _, h, w = tensor_6ch.shape
+    """Ajoute un padding minimal `0..(patch_size-1)` en bas et à droite (air exact normalisé) pour la grille ViT."""
+    c, h, w = tensor_6ch.shape
     pad_h = (patch_size - (h % patch_size)) % patch_size
     pad_w = (patch_size - (w % patch_size)) % patch_size
     if pad_h == 0 and pad_w == 0:
         return tensor_6ch, d_pnl, y_rel, kv_mask, (h, w)
 
-    t_pad = torch.nn.functional.pad(tensor_6ch, (0, pad_w, 0, pad_h), mode="constant", value=0.0)
+    # Valeur exacte d'air noir après normalisation (pixel=0 -> -mean/std), jamais 0.0 (gris moyen)
+    if pad_values is None:
+        if c == len(PIXEL_MEAN_6CH):
+            air_vals = [-float(m) / float(s) for m, s in zip(PIXEL_MEAN_6CH, PIXEL_STD_6CH)]
+        else:
+            air_vals = [0.0] * int(c)
+    else:
+        air_vals = [float(v) for v in pad_values]
+
+    t_pad = torch.empty((c, h + pad_h, w + pad_w), dtype=tensor_6ch.dtype, device=tensor_6ch.device)
+    for ci, aval in enumerate(air_vals):
+        t_pad[ci].fill_(aval)
+    t_pad[:, :h, :w] = tensor_6ch
     # Les zones paddées sont strictement hors masque (`kv_mask = 0`)
     d_pad = torch.nn.functional.pad(d_pnl.unsqueeze(0), (0, pad_w, 0, pad_h), mode="replicate").squeeze(0)
     y_pad = torch.nn.functional.pad(y_rel.unsqueeze(0), (0, pad_w, 0, pad_h), mode="replicate").squeeze(0)

@@ -22,7 +22,6 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import cv2
 import matplotlib
 matplotlib.use("Agg")
-import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -616,16 +615,33 @@ def plot_bilateral_heatmaps_300dpi(
     for r_idx, sample in enumerate(vis_samples):
         tag = sample.get("tag", "")
         meta = sample.get("subtitle", "")
+
+        # Préparer les cartes redimensionnées et calculer une échelle COMMUNE par paire bilatérale (L, R)
+        # afin que le contraste vrai L <-> R reste visible sans étirer le sein sain en rouge vif.
+        resized_hm: Dict[str, np.ndarray] = {}
+        resized_mk: Dict[str, np.ndarray] = {}
+        for vkey in view_order:
+            img = sample["images"][vkey]
+            hmap = sample["heatmaps"][vkey]
+            mask = sample["masks"][vkey]
+            resized_hm[vkey] = cv2.resize(hmap.astype(np.float32), (img.shape[1], img.shape[0]), interpolation=cv2.INTER_LINEAR)
+            resized_mk[vkey] = cv2.resize(mask.astype(np.float32), (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST) > 0.5
+
+        pair_scales: Dict[str, Tuple[float, float]] = {}
+        for v_l, v_r in (("L_CC", "R_CC"), ("L_MLO", "R_MLO")):
+            vals_l = resized_hm[v_l][resized_mk[v_l]] if np.any(resized_mk[v_l]) else resized_hm[v_l].reshape(-1)
+            vals_r = resized_hm[v_r][resized_mk[v_r]] if np.any(resized_mk[v_r]) else resized_hm[v_r].reshape(-1)
+            both = np.concatenate([vals_l, vals_r]) if (len(vals_l) > 0 or len(vals_r) > 0) else np.array([0.0, 1.0])
+            lo, hi = np.percentile(both, [5.0, 99.5])
+            pair_scales[v_l] = (float(lo), float(hi))
+            pair_scales[v_r] = (float(lo), float(hi))
+
         for c_idx, vkey in enumerate(view_order):
             ax = axes[r_idx, c_idx]
             img = sample["images"][vkey]  # (H, W) float in [0, 1]
-            hmap = sample["heatmaps"][vkey]  # (Hm, Wm)
-            mask = sample["masks"][vkey]  # (Hm, Wm)
-
-            hm_rs = cv2.resize(hmap.astype(np.float32), (img.shape[1], img.shape[0]), interpolation=cv2.INTER_LINEAR)
-            mk_rs = cv2.resize(mask.astype(np.float32), (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST) > 0.5
-            valid_vals = hm_rs[mk_rs] if np.any(mk_rs) else hm_rs.reshape(-1)
-            lo, hi = np.percentile(valid_vals, [5.0, 99.0]) if len(valid_vals) > 0 else (0.0, 1.0)
+            hm_rs = resized_hm[vkey]
+            mk_rs = resized_mk[vkey]
+            lo, hi = pair_scales[vkey]
             hm_norm = np.clip((hm_rs - lo) / max(float(hi - lo), 1e-6), 0.0, 1.0)
             hm_norm = np.where(mk_rs, hm_norm, np.nan)
 

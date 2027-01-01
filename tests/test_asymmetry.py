@@ -46,8 +46,11 @@ from src.asymmetry.metrics import (
     compute_confusion_metrics,
     evaluate_predictions_comprehensive,
     fit_temperature_scaling,
+    plot_bilateral_heatmaps_300dpi,
 )
 from src.asymmetry.preprocessing import (
+    PIXEL_MEAN_6CH,
+    PIXEL_STD_6CH,
     BilateralExamDataset16Bit,
     compute_isotropic_resize_hw,
     prepare_single_view_16bit,
@@ -589,6 +592,219 @@ def test_bilateral_loss_gradient_signs_and_ranking_margin():
     )
     assert float(out_h["loss_rank"]) == 0.0
     assert float(out_bi["loss_rank"]) == 0.0
+
+
+def test_preprocessing_rot_photometric_air_padding_and_dataset_lr_swap(tmp_path: Path):
+    # 1. Rotation + jitter photométrique + padding air EXACT (-mean/std, jamais 0.0)
+    raw = _make_synthetic_breast_u16(230, 120, chest_side="right", bright_blob=True)
+    rng = np.random.default_rng(123)
+    v = prepare_single_view_16bit(
+        raw,
+        "MLO",
+        min_size=115,  # volontairement non multiple de 14 -> pad_w > 0 et pad_h > 0
+        max_size=215,
+        pixel_spacing_mm=0.0652,
+        pnl_norm_mode="mm",
+        rotate_deg=4.5,
+        photometric_prob=1.0,
+        rng=rng,
+    )
+    rh, rw = v["resized_hw"]
+    ph, pw = v["padded_hw"]
+    assert ph > rh or pw > rw, "Le cas de test doit déclencher un padding multiple de 14"
+    assert torch.isfinite(v["image_6ch"]).all()
+    assert float(v["d_pnl_map"].min()) >= 0.0
+    assert set(torch.unique(v["kv_eroded_mask"]).tolist()).issubset({0.0, 1.0})
+
+    expected_air = torch.tensor([-m / s for m, s in zip(PIXEL_MEAN_6CH, PIXEL_STD_6CH)], dtype=torch.float32)
+    if ph > rh:
+        pad_strip_h = v["image_6ch"][:, rh:, :]
+        for ci in range(6):
+            assert torch.allclose(pad_strip_h[ci], torch.full_like(pad_strip_h[ci], float(expected_air[ci])), atol=1e-5)
+    if pw > rw:
+        pad_strip_w = v["image_6ch"][:, :, rw:]
+        for ci in range(6):
+            assert torch.allclose(pad_strip_w[ci], torch.full_like(pad_strip_w[ci], float(expected_air[ci])), atol=1e-5)
+
+    # 2. Swap L <-> R dans BilateralExamDataset16Bit synchronise vues ET labels (y_left <-> y_right)
+    img_dir = tmp_path / "swap_imgs"
+    img_dir.mkdir(parents=True)
+    names = {}
+    for vk, side, blob in [("L_CC", "right", True), ("R_CC", "left", False), ("L_MLO", "right", True), ("R_MLO", "left", False)]:
+        fn = f"swap_{vk}.png"
+        cv2.imwrite(str(img_dir / fn), _make_synthetic_breast_u16(224, 112, side, bright_blob=blob))
+        names[f"resolved_png_{vk}"] = fn
+    df = pd.DataFrame([{
+        "acc_str": "acc_swap", "pid_str": "pid_swap", "split": "train", "cohort_role": "positive_t0",
+        "y_exam": 1, "y_left": 1, "y_right": 0, **names,
+    }])
+    ds_no = BilateralExamDataset16Bit(df, [img_dir], is_train=True, min_sizes_train=(112,), max_size_train=224, swap_lr_prob=0.0, rotate_deg_max=0.0, photometric_prob=0.0, seed=7)
+    ds_sw = BilateralExamDataset16Bit(df, [img_dir], is_train=True, min_sizes_train=(112,), max_size_train=224, swap_lr_prob=1.0, rotate_deg_max=0.0, photometric_prob=0.0, seed=7)
+    s_no, s_sw = ds_no[0], ds_sw[0]
+    assert s_no["swapped_lr"] is False and s_sw["swapped_lr"] is True
+    assert (s_no["y_left"], s_no["y_right"]) == (1, 0)
+    assert (s_sw["y_left"], s_sw["y_right"]) == (0, 1)
+    assert torch.allclose(s_no["views"]["L_CC"]["image_6ch"], s_sw["views"]["R_CC"]["image_6ch"], atol=1e-5)
+    assert torch.allclose(s_no["views"]["R_MLO"]["image_6ch"], s_sw["views"]["L_MLO"]["image_6ch"], atol=1e-5)
+
+
+def test_inference_predict_from_features_parity():
+    torch.manual_seed(41)
+    cfg = BilateralModelConfig.from_preset("run1_anat_mm_ms", embed_dim=64, proj_dim=32, num_heads=4, use_grad_checkpoint=False)
+    model = BilateralAsymmetryNet(cfg, vit_model_override=_DummyViT(dim=64, depth=24, patch_size=14)).eval()
+    engine = AsymmetryInferenceEngine(
+        model=model,
+        calibration={"temperature": 1.25, "thresholds": {"youden": 0.45, "sens90": 0.30, "spec90": 0.70}},
+        device=torch.device("cpu"),
+        use_bf16=False,
+    )
+    views = {
+        "L_CC": prepare_single_view_16bit(_make_synthetic_breast_u16(224, 98, "right", True), "CC", min_size=112, max_size=224, pixel_spacing_mm=0.065),
+        "R_CC": prepare_single_view_16bit(_make_synthetic_breast_u16(224, 140, "left", False), "CC", min_size=112, max_size=224, pixel_spacing_mm=0.065),
+        "L_MLO": prepare_single_view_16bit(_make_synthetic_breast_u16(224, 112, "right", True), "MLO", min_size=112, max_size=224, pixel_spacing_mm=0.065),
+        "R_MLO": prepare_single_view_16bit(_make_synthetic_breast_u16(224, 140, "left", False), "MLO", min_size=112, max_size=224, pixel_spacing_mm=0.065),
+    }
+    res_views = engine.predict_from_views_tensors(views, return_heatmaps=True)
+
+    views_feats = {}
+    with torch.no_grad():
+        for vk, vd in views.items():
+            g14, x_spm = model.extract_backbone_grid14(vd["image_6ch"])
+            views_feats[vk] = {
+                "grid14": g14,
+                "x_spm": x_spm,
+                "d_pnl_map": vd["d_pnl_map"],
+                "y_rel_map": vd["y_rel_map"],
+                "kv_eroded_mask": vd["kv_eroded_mask"],
+            }
+    res_feats = engine.predict_from_features(views_feats, return_heatmaps=True)
+
+    for key in ("p_exam", "p_left", "p_right", "logit_exam", "logit_left", "logit_right"):
+        assert abs(res_views[key] - res_feats[key]) < 1e-5
+    for vk in ("L_CC", "R_CC", "L_MLO", "R_MLO"):
+        assert np.allclose(res_views["heatmaps"][vk], res_feats["heatmaps"][vk], atol=1e-5)
+
+
+def test_metrics_interval_isolation_fixed_sealed_calibration_and_shared_heatmap_scale(tmp_path: Path):
+    rows = []
+    for i in range(10):
+        rows.append({
+            "acc_anon": f"p{i}", "cohort_role": "positive_t0", "y_exam": 1, "y_left": 1, "y_right": 0,
+            "logit_exam": 2.0 + 0.1 * i, "logit_left": 2.0 + 0.1 * i, "logit_right": -1.5,
+        })
+    for i in range(20):
+        rows.append({
+            "acc_anon": f"n{i}", "cohort_role": "neg_healthy_1yr" if i < 12 else "neg_false_recall",
+            "y_exam": 0, "y_left": 0, "y_right": 0,
+            "logit_exam": -2.0 + 0.05 * i, "logit_left": -2.0, "logit_right": -2.0,
+        })
+    df_clean = pd.DataFrame(rows)
+    df_with_int = pd.concat([
+        df_clean,
+        pd.DataFrame([
+            {"acc_anon": "int0", "cohort_role": "interval_stress_test", "y_exam": 1, "y_left": 0, "y_right": 1,
+             "logit_exam": -9.0, "logit_left": -9.0, "logit_right": -9.0},
+            {"acc_anon": "int1", "cohort_role": "interval_stress_test", "y_exam": 1, "y_left": 1, "y_right": 0,
+             "logit_exam": 9.0, "logit_left": 9.0, "logit_right": -2.0},
+        ]),
+    ], ignore_index=True)
+
+    m_clean, _ = evaluate_predictions_comprehensive(df_clean, n_boot=30, seed=42)
+    m_int, _ = evaluate_predictions_comprehensive(df_with_int, n_boot=30, seed=42)
+    # Les cancers d'intervalle ne doivent JAMAIS contaminer exam_global, calibration ni thresholds
+    assert m_clean["exam_global"] == m_int["exam_global"]
+    assert m_clean["calibration"]["temperature"] == m_int["calibration"]["temperature"]
+    assert m_clean["thresholds"] == m_int["thresholds"]
+    assert m_int["interval_stress_test"]["n_interval_cancers"] == 2
+
+    # Mode Test Vierge scellé : température et seuils figés respectés exactement
+    fixed_thr = {"youden": 0.42, "sens90": 0.21, "spec90": 0.77}
+    m_sealed, _ = evaluate_predictions_comprehensive(
+        df_with_int, temperature=1.75, fixed_thresholds=fixed_thr, n_boot=30, seed=42
+    )
+    assert m_sealed["calibration"]["temperature"] == 1.75
+    assert m_sealed["thresholds"] == fixed_thr
+
+    # Planche heatmaps 4 vues avec échelle bilatérale partagée (L chaud +4.5, R calme -2.5)
+    vis = [{
+        "tag": "TP-L",
+        "subtitle": "sL=4.50 sR=-2.50",
+        "images": {vk: np.full((32, 32), 0.5, dtype=np.float32) for vk in ("L_CC", "R_CC", "L_MLO", "R_MLO")},
+        "heatmaps": {
+            "L_CC": np.full((8, 8), 4.5, dtype=np.float32),
+            "R_CC": np.full((8, 8), -2.5, dtype=np.float32),
+            "L_MLO": np.full((8, 8), 4.0, dtype=np.float32),
+            "R_MLO": np.full((8, 8), -2.0, dtype=np.float32),
+        },
+        "masks": {vk: np.ones((8, 8), dtype=np.float32) for vk in ("L_CC", "R_CC", "L_MLO", "R_MLO")},
+    }]
+    out_hm = plot_bilateral_heatmaps_300dpi(vis, tmp_path / "hm_shared.png", title_prefix="Shared Scale")
+    assert out_hm.is_file() and out_hm.stat().st_size > 1000
+
+
+def test_crash_safe_resume_and_run1_to_run2_lora_training_telemetry(tmp_path: Path):
+    img_dir = tmp_path / "imgs_r12"
+    img_dir.mkdir(parents=True)
+    rows = []
+    for sp, n_pos, n_neg in [("train", 2, 4), ("val", 2, 4)]:
+        for i in range(n_pos + n_neg):
+            is_pos = i < n_pos
+            acc = f"{sp}_{i}"
+            fnames = {}
+            for vk, side in [("L_CC", "right"), ("R_CC", "left"), ("L_MLO", "right"), ("R_MLO", "left")]:
+                fn = f"{acc}_{vk}.png"
+                cv2.imwrite(str(img_dir / fn), _make_synthetic_breast_u16(224, 112, side, bright_blob=(is_pos and vk.startswith("L_"))))
+                fnames[f"resolved_png_{vk}"] = fn
+            rows.append({
+                "acc_str": acc, "pid_str": f"p_{acc}", "split": sp,
+                "cohort_role": "positive_t0" if is_pos else ("neg_healthy_1yr" if i % 2 == 0 else "neg_false_recall"),
+                "manufacturer": "HOLOGIC, Inc.", "tissueden_clean": 2, "age_at_study": 60.0,
+                "histology": "Invasive" if is_pos else "NonCancer", "primary_morphology": "Mass" if is_pos else "Unknown",
+                "y_exam": int(is_pos), "y_left": int(is_pos), "y_right": 0, **fnames,
+            })
+    df = pd.DataFrame(rows)
+    tr_ds = BilateralExamDataset16Bit(df[df["split"] == "train"], [img_dir], is_train=True, min_sizes_train=(112,), max_size_train=224, rotate_deg_max=0.0, photometric_prob=0.0)
+    va_ds = BilateralExamDataset16Bit(df[df["split"] == "val"], [img_dir], is_train=False, min_size_test=112, max_size_test=224)
+
+    # 1. Run 1 : 1 époque puis reprise crash-safe jusqu'à époque 2
+    r1_dir = tmp_path / "run1"
+    r1_cfg = BilateralModelConfig.from_preset("run1_anat_mm_ms", embed_dim=64, proj_dim=32, num_heads=4, use_grad_checkpoint=False)
+    train_and_evaluate_run(
+        r1_cfg,
+        TrainConfig(run_name="r1", epochs=1, accum_steps=3, pos_per_window=1, healthy_per_window=1, hard_per_window=1, lr_head=2e-4, use_bf16=False, n_boot_ci=20, n_vis_heatmaps=2),
+        tr_ds, va_ds, r1_dir, device=torch.device("cpu"), vit_model_override=_DummyViT(dim=64, depth=24, patch_size=14),
+    )
+    train_and_evaluate_run(
+        r1_cfg,
+        TrainConfig(run_name="r1", epochs=2, accum_steps=3, pos_per_window=1, healthy_per_window=1, hard_per_window=1, lr_head=2e-4, use_bf16=False, n_boot_ci=20, n_vis_heatmaps=2),
+        tr_ds, va_ds, r1_dir, device=torch.device("cpu"), vit_model_override=_DummyViT(dim=64, depth=24, patch_size=14),
+    )
+    ck1 = torch.load(r1_dir / "last_checkpoint.pth", map_location="cpu", weights_only=False)
+    assert ck1["epoch"] == 1 and len(ck1["history"]) == 2
+    assert ck1["history"][-1]["bonus_3d"] is not None
+    assert ck1["history"][-1]["spm_gate_abs_mean"] is not None
+    assert ck1["history"][-1]["null_bias_mean"] is not None
+
+    # 2. Run 2 : warm-start depuis Run 1/model_best.pth + LoRA actif, vérification lr_head != lr_lora
+    r2_dir = tmp_path / "run2"
+    r2_cfg = BilateralModelConfig.from_preset("run2_anat_mm_spm_lora", embed_dim=64, proj_dim=32, num_heads=4, use_grad_checkpoint=False)
+    train_and_evaluate_run(
+        r2_cfg,
+        TrainConfig(
+            run_name="r2", epochs=1, warmup_epochs=0.0, accum_steps=3, pos_per_window=1, healthy_per_window=1, hard_per_window=1,
+            lr_head=1e-4, lr_spm=1e-4, lr_lora=2e-5, init_from_ckpt=str(r1_dir / "model_best.pth"), lora_unfreeze_epoch=0,
+            use_bf16=False, n_boot_ci=20, n_vis_heatmaps=2,
+        ),
+        tr_ds, va_ds, r2_dir, device=torch.device("cpu"), vit_model_override=_DummyViT(dim=64, depth=24, patch_size=14),
+    )
+    hist2 = [json.loads(ln) for ln in (r2_dir / "train_history.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(hist2) == 1
+    assert hist2[0]["lr_lora"] is not None and hist2[0]["lr_head"] > hist2[0]["lr_lora"] * 2.0
+
+    # 3. Comparateur automatique compare_runs_table sur les deux runs
+    tbl = compare_runs_table({"run1": r1_dir, "run2": r2_dir})
+    assert list(tbl["run"]) == ["run1", "run2"]
+    assert "AUROC_vs_FauxRappels" in tbl.columns and "Lat_Acc" in tbl.columns
 
 
 # ==============================================================================

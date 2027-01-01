@@ -297,6 +297,13 @@ def build_optimizer_and_scheduler(
     return optimizer, scheduler
 
 
+def _get_group_lr(optimizer: torch.optim.Optimizer, prefix: str) -> Optional[float]:
+    for grp in optimizer.param_groups:
+        if str(grp.get("group_name", "")).startswith(prefix):
+            return float(grp["lr"])
+    return None
+
+
 def _move_views_to_device(views: Mapping[str, Mapping[str, Any]], device: torch.device) -> Dict[str, Dict[str, torch.Tensor]]:
     out: Dict[str, Dict[str, torch.Tensor]] = {}
     for vkey, vd in views.items():
@@ -412,11 +419,12 @@ def evaluate_dataset(
     pred_df = pd.DataFrame(rows)
     mean_loss = float(np.mean(losses)) if losses else 0.0
 
-    # Sélectionner des cas TP, FN et FP informatifs pour la planche qualitative
+    # Sélectionner des cas TP, FN et FP informatifs (hors cancers d'intervalle) pour la planche qualitative
     vis_selected: List[Dict[str, Any]] = []
     if collect_vis_count > 0 and vis_pool:
-        pos_items = sorted([x for x in vis_pool if x["rec"]["y_exam"] == 1], key=lambda x: x["rec"]["logit_exam"], reverse=True)
-        neg_items = sorted([x for x in vis_pool if x["rec"]["y_exam"] == 0], key=lambda x: x["rec"]["logit_exam"], reverse=True)
+        main_pool = [x for x in vis_pool if str(x["rec"].get("cohort_role", "")) != "interval_stress_test"]
+        pos_items = sorted([x for x in main_pool if x["rec"]["y_exam"] == 1], key=lambda x: x["rec"]["logit_exam"], reverse=True)
+        neg_items = sorted([x for x in main_pool if x["rec"]["y_exam"] == 0], key=lambda x: x["rec"]["logit_exam"], reverse=True)
         n_tp = min(max(1, collect_vis_count // 2), len(pos_items))
         n_fn = min(max(1, collect_vis_count // 4), max(0, len(pos_items) - n_tp))
         n_fp = min(max(1, collect_vis_count - n_tp - n_fn), len(neg_items))
@@ -560,9 +568,11 @@ def train_and_evaluate_run(
                     win_count % int(train_cfg.log_every_windows) == 0 or win_count == steps_per_epoch
                 ):
                     avg_recent = float(np.mean(ep_losses[-min(len(ep_losses), accum_steps * 5) :]))
+                    lr_h_cur = _get_group_lr(optimizer, "head_")
+                    lr_show = lr_h_cur if lr_h_cur is not None else float(optimizer.param_groups[0]["lr"])
                     print(
                         f"  [ep {epoch+1:02d} | win {win_count:03d}/{steps_per_epoch:03d}] "
-                        f"loss_recent={avg_recent:.4f} | gn={gn:.2f} | lr={optimizer.param_groups[0]['lr']:.2e}"
+                        f"loss_recent={avg_recent:.4f} | gn={gn:.2f} | lr_head={lr_show:.2e}"
                     )
 
         # Évaluation Val (sous poids EMA si actif)
@@ -623,6 +633,9 @@ def train_and_evaluate_run(
             else None
         )
 
+        lr_head_cur = _get_group_lr(optimizer, "head_")
+        lr_lora_cur = _get_group_lr(optimizer, "lora_")
+
         rec_ep = {
             "epoch": epoch + 1,
             "train_loss": round(float(np.mean(ep_losses)) if ep_losses else 0.0, 5),
@@ -632,7 +645,8 @@ def train_and_evaluate_run(
             "val_auprc": round(float(cur_auprc), 4) if cur_auprc is not None else None,
             "val_lat_acc": round(float(cur_lat), 4) if cur_lat is not None else None,
             "grad_norm_max": round(float(max(grad_norms)) if grad_norms else 0.0, 4),
-            "lr_head": float(optimizer.param_groups[0]["lr"]),
+            "lr_head": lr_head_cur if lr_head_cur is not None else float(optimizer.param_groups[0]["lr"]),
+            "lr_lora": lr_lora_cur,
             "bonus_3d": bonus_3d_val,
             "spm_gate_abs_mean": spm_gate_val,
             "null_bias_mean": null_bias_val,
