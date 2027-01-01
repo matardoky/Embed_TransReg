@@ -112,9 +112,9 @@ flowchart TD
     E1["Étage 1 — Projection & s14 -> s28 (1 couche)<br/>LN2d(1024) -> Conv1x1(128) -> LN2d -> GELU -> AvgPool2x2"]
     SPM["Lite-SPM 16-bit (Run 1 & Run 2, ~155k params)<br/>3 Conv GN+GELU (s2/s4/s8) + MultiScaleSpiculeBlock(128)<br/>Fusion résiduelle: z + gamma_SPM * LiteSPM (gamma_init=0.05)"]
     E2["Étage 2 — Contexte local & Pyramide (Run 1/2)<br/>MultiScaleSpiculeBlock(128) (d=1 & d=2)<br/>Pyramide masquée: s28 (local ~7mm) + s56 (régional ~14mm)"]
-    E3["Étage 3 — Cross-Attention Bilatérale Partagée L <-> R (1 couche, 4 têtes)<br/>q_L k_R^T / sqrt(32) - lambda_d |Δd_PNL| - lambda_y |Δy_rel| + M_kv<br/>Résidu directionnel: [LN(z_L - z_tilde_R) || |z_L - z_tilde_R|]"]
-    E4["Étage 4 — Scorer Local -> Heatmap intrinsèque (2 couches)<br/>Linear(256->64) -> LN -> GELU -> Drop(0.2) -> Linear(64->1)<br/>Fusion w28*A_s28 + w56*Up(A_s56) => Heatmaps (A_L, A_R)"]
-    E5["Étage 5 — Agrégation Multi-Vues & Examen<br/>Top-K Mean (K=6) sur kv_mask -> s_L_CC, s_L_MLO, s_R_CC, s_R_MLO<br/>Sein: 0.5*(CC+MLO) + tanh(alpha_3D)*exp(-|d_peak_CC - d_peak_MLO|/sigma)<br/>Examen: LogSumExp_beta(s_L, s_R)"]
+    E3["Étage 3 — Cross-Attention Bilatérale Partagée L <-> R (1 couche, 4 têtes)<br/>in_norm -> q_L k_R^T / sqrt(32) - lambda_d |Δd_PNL| - lambda_y |Δy_rel| + M_kv + null_kv<br/>v_proj init I => diff = z_L,n - z_tilde_R : [diff || |diff| || p_null]"]
+    E4["Étage 4 — Scorer Local -> Heatmap intrinsèque (2 couches)<br/>Linear(260->64) -> LN -> GELU -> Drop(0.2) -> Linear(64->1)<br/>Fusion w28*A_s28 + w56*Up(A_s56) => Heatmaps (A_L, A_R)"]
+    E5["Étage 5 — Agrégation Multi-Vues & Examen<br/>Top-K Mean (K=6) sur kv_mask -> s_L_CC, s_L_MLO, s_R_CC, s_R_MLO<br/>Sein: 0.5*(CC+MLO) + tanh(sp(α_3D))·σ(s_CC)·σ(s_MLO)·exp(-|Δd_peak|/σ)<br/>Examen: LogSumExp_beta(s_L, s_R)"]
 
     V --> BB --> E1
     V -.->|"ch3..5 (Run 1 & 2)"| SPM --> E1
@@ -124,10 +124,16 @@ flowchart TD
 ### 4.1 Propriétés Mathématiques Garanties
 1. **Zéro `BatchNorm`** : uniquement `LayerNorm`, `LayerNorm2d` et `GroupNorm` → 100 % stable à `B = 1` examen + accumulation de gradient.
 2. **Équivariance `L ↔ R` exacte** : la fonction `_one_direction(Q, KV)` est appliquée avec exactement les mêmes poids dans les sens `L → R` et `R → L`, garantissant $|s_L(L, R) - s_R(R, L)| < 10^{-5}$ et $\|A_L(L, R) - A_R(R, L)\|_\infty < 10^{-5}$, **même lorsque les grilles spatiales diffèrent** ($(H_L, W_L) \neq (H_R, W_R)$).
-3. **Attention croisée guidée physiquement en `mm`** (`Run 1 & Run 2`) :
+3. **Attention croisée guidée physiquement en `mm` & token poubelle `null_kv`** (`Run 1 & Run 2`) :
    $$\text{logits}_{ij}^{(h)} = \frac{q_L^{(h)}(i)^\top k_R^{(h)}(j)}{\sqrt{32}} - \lambda_d^{(h)} \left|d_{\text{PNL}, L}(i) - d_{\text{PNL}, R}(j)\right| - \lambda_y^{(h)} \left|y_{\text{rel}, L}(i) - y_{\text{rel}, R}(j)\right| + M_{\text{kv}}(j)$$
-   Les 4 têtes sont initialisées de façon échelonnée (`stagger` de `1.3×` à `0.7×` autour de $\lambda_d = 4.5, \lambda_y = 3.0$) via `softplus` afin de couvrir simultanément l’appariement strict (`≤ 1 cm`) et l’appariement tolérant (`2–3 cm`).
-4. **Fonction de perte composite (`BilateralAsymmetryLoss`)** :
+   - **Pre-`LayerNorm` & `v_proj` identité** : $z_{q,n} = \text{LN}(z_q)$, $z_{k,n} = \text{LN}(z_k)$ et $W_V = I$ à l’initialisation, garantissant un résidu signé exactement nul sur un tissu symétrique sans amplifier le bruit.
+   - **Token poubelle `null_kv` invariant en résolution** (`Run 1 & Run 2`, `+260` params) : ajouté après biais anatomique et masque avec compensation de densité de grille $+\log(N_{\text{valid}, k} / 256.0)$ afin de garder $p_{\text{null}}$ invariant entre `s28`/`s56` et `640..800 px` **tout en préservant le rejet géométrique** quand $\Delta d_{\text{PNL}}$ est grand. Le `scorer` reçoit $[d,\; |d|,\; p_{\text{null}}]$ (`260` dims ; `256` en `Run 0`).
+   - **Zéro `TokenDropout` destructif sur `z28`** (`token_dropout_prob = 0.0` par défaut ; si réactivé en ablation, le masque agit uniquement sur `m28`).
+   - Les 4 têtes sont initialisées de façon échelonnée (`stagger` de `1.3×` à `0.7×` autour de $\lambda_d = 4.5, \lambda_y = 3.0$) via `softplus` afin de couvrir simultanément l’appariement strict (`≤ 1 cm`) et l’appariement tolérant (`2–3 cm`).
+4. **Bonus de concordance 3D `CC ↔ MLO` gaté & strictement amplificateur** (`Run 1 & Run 2`) :
+   $$b_{3\text{D}}(s) = \tanh\!\big(\text{softplus}(\alpha_{3\text{D}})\big) \cdot \sigma(s_{\text{CC}})\,\sigma(s_{\text{MLO}}) \cdot \exp\!\left(-\frac{\left|d_{\text{peak},\text{CC}} - d_{\text{peak},\text{MLO}}\right|}{\sigma_d}\right)$$
+   Initialisé à $\alpha_{3\text{D}} = -2.0$ (`gain ≈ 0.126 > 0`), il ne s’active que lorsque **les deux vues** détectent conjointement une asymétrie à la même profondeur physique `d_PNL` et ne peut jamais devenir une pénalité négative sur un sein sain.
+5. **Fonction de perte composite (`BilateralAsymmetryLoss`)** :
    $$\mathcal{L} = \mathcal{L}_{\text{BCE}}(s_{\text{exam}}, y_{\text{exam}}) + 0.75 \cdot \frac{\mathcal{L}_{\text{BCE}}(s_L, y_L) + \mathcal{L}_{\text{BCE}}(s_R, y_R)}{2} + 0.50 \cdot \max\!\big(0,\; 1.0 - (s_{\text{ipsi}} - s_{\text{contra}})\big)$$
    Le terme de *ranking* intra-patiente n’est actif que sur les cancers strictement unilatéraux ($y_L \neq y_R$) et impose au modèle de désigner le bon côté au sein de la même patiente.
 

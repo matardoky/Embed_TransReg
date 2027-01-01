@@ -48,12 +48,14 @@ class BilateralModelConfig:
     use_spicule_block: bool = True
     use_multiscale: bool = True
     use_cc_mlo_concordance: bool = True
+    use_null_token: bool = True
     use_lite_spm: bool = False
     use_lora: bool = False
 
     # Hyperparamètres géométriques / SPM / LoRA
     lambda_d_init: float = 4.5
     lambda_y_init: float = 3.0
+    alpha_3d_init: float = -2.0  # tanh(softplus(-2.0)) ≈ 0.126 > 0 au démarrage
     concordance_sigma_dm: float = 0.12  # 1.2 cm en décimètres physiques (0.10 == 1.0 cm)
     spm_gate_init: float = 0.05
     lora_start_block: int = 18
@@ -61,7 +63,7 @@ class BilateralModelConfig:
     lora_alpha: float = 8.0
     lora_dropout: float = 0.10
     use_grad_checkpoint: bool = True
-    token_dropout_prob: float = 0.10
+    token_dropout_prob: float = 0.0
     pnl_jitter_std: float = 0.04  # ±4 mm en décimètres pendant l'entraînement
     y_jitter_std: float = 0.02
 
@@ -79,6 +81,7 @@ class BilateralModelConfig:
                 use_spicule_block=False,
                 use_multiscale=False,
                 use_cc_mlo_concordance=False,
+                use_null_token=False,
                 use_lite_spm=False,
                 use_lora=False,
                 token_dropout_prob=0.0,
@@ -93,6 +96,7 @@ class BilateralModelConfig:
                 use_spicule_block=True,
                 use_multiscale=True,
                 use_cc_mlo_concordance=True,
+                use_null_token=True,
                 use_lite_spm=True,
                 use_lora=False,
             )
@@ -104,6 +108,7 @@ class BilateralModelConfig:
                 use_spicule_block=True,
                 use_multiscale=True,
                 use_cc_mlo_concordance=True,
+                use_null_token=True,
                 use_lite_spm=True,
                 use_lora=True,
                 lora_start_block=18,
@@ -158,6 +163,7 @@ class SharedBilateralCrossAttention(nn.Module):
         dropout: float = 0.20,
         use_anatomy_bias: bool = True,
         use_kv_mask: bool = True,
+        use_null_token: bool = True,
         lambda_d_init: float = 4.5,
         lambda_y_init: float = 3.0,
     ):
@@ -168,10 +174,14 @@ class SharedBilateralCrossAttention(nn.Module):
         self.head_dim = self.dim // self.num_heads
         self.use_anatomy_bias = bool(use_anatomy_bias)
         self.use_kv_mask = bool(use_kv_mask)
+        self.use_null_token = bool(use_null_token)
 
+        self.in_norm = nn.LayerNorm(self.dim)
         self.q_proj = nn.Linear(self.dim, self.dim, bias=False)
         self.k_proj = nn.Linear(self.dim, self.dim, bias=False)
         self.v_proj = nn.Linear(self.dim, self.dim, bias=False)
+        # Init identité : garantit diff = zq_n - recon == 0 dès l'époque 0 sur tissu symétrique
+        nn.init.eye_(self.v_proj.weight)
 
         # Paramètres physiques positifs (softplus) par tête pour spécialisation multi-portée
         if self.use_anatomy_bias:
@@ -183,9 +193,20 @@ class SharedBilateralCrossAttention(nn.Module):
             self.register_parameter("raw_lambda_d", None)
             self.register_parameter("raw_lambda_y", None)
 
-        self.diff_norm = nn.LayerNorm(self.dim)
+        # Token poubelle (dustbin) appris sans pénalité géométrique pour absorber les zones sans homologue
+        if self.use_null_token:
+            self.null_k = nn.Parameter(torch.empty(self.num_heads, 1, self.head_dim))
+            nn.init.normal_(self.null_k, std=0.02)
+            self.null_v = nn.Parameter(torch.zeros(self.num_heads, 1, self.head_dim))
+            self.null_logit_bias = nn.Parameter(torch.full((self.num_heads, 1, 1), -1.0))
+        else:
+            self.register_parameter("null_k", None)
+            self.register_parameter("null_v", None)
+            self.register_parameter("null_logit_bias", None)
+
+        scorer_in_dim = self.dim * 2 + (self.num_heads if self.use_null_token else 0)
         self.scorer = nn.Sequential(
-            nn.Linear(self.dim * 2, 64),
+            nn.Linear(scorer_in_dim, 64),
             nn.LayerNorm(64),
             nn.GELU(),
             nn.Dropout(float(dropout)),
@@ -208,12 +229,12 @@ class SharedBilateralCrossAttention(nn.Module):
         nq = hq * wq
         nk = hk * wk
 
-        zq = f_q.flatten(1).transpose(0, 1)  # (Nq, C)
-        zk = f_kv.flatten(1).transpose(0, 1)  # (Nk, C)
+        zq_n = self.in_norm(f_q.flatten(1).transpose(0, 1))  # (Nq, C)
+        zk_n = self.in_norm(f_kv.flatten(1).transpose(0, 1))  # (Nk, C)
 
-        q = self.q_proj(zq).view(nq, self.num_heads, self.head_dim).permute(1, 0, 2)  # (H, Nq, Dh)
-        k = self.k_proj(zk).view(nk, self.num_heads, self.head_dim).permute(1, 0, 2)  # (H, Nk, Dh)
-        v = self.v_proj(zk).view(nk, self.num_heads, self.head_dim).permute(1, 0, 2)  # (H, Nk, Dh)
+        q = self.q_proj(zq_n).view(nq, self.num_heads, self.head_dim).permute(1, 0, 2)  # (H, Nq, Dh)
+        k = self.k_proj(zk_n).view(nk, self.num_heads, self.head_dim).permute(1, 0, 2)  # (H, Nk, Dh)
+        v = self.v_proj(zk_n).view(nk, self.num_heads, self.head_dim).permute(1, 0, 2)  # (H, Nk, Dh)
 
         # Calcul en float32 pour stabilité numérique sous bf16
         logits = torch.matmul(q.float(), k.float().transpose(-1, -2)) / math.sqrt(float(self.head_dim))  # (H, Nq, Nk)
@@ -225,16 +246,43 @@ class SharedBilateralCrossAttention(nn.Module):
             dy = torch.abs(y_q.reshape(1, nq, 1).float() - y_kv.reshape(1, 1, nk).float())
             logits = logits - lam_d * dd - lam_y * dy
 
+        n_valid_k = nk
         if self.use_kv_mask:
             valid_k = (m_kv.reshape(1, 1, nk) > 0.5)
             if bool(valid_k.any()):
                 logits = logits.masked_fill(~valid_k, -1e4)
+                n_valid_k = int(valid_k.sum().item())
 
-        attn = torch.softmax(logits, dim=-1).to(v.dtype)
-        recon = torch.matmul(attn, v).permute(1, 0, 2).reshape(nq, c)  # (Nq, C)
+        if (
+            self.use_null_token
+            and self.null_k is not None
+            and self.null_v is not None
+            and self.null_logit_bias is not None
+        ):
+            # Compensation de densité de grille log(N_valid_k / 256) : invariance s28/s56 & 640..800 px
+            # sans annuler la pénalité anatomique locale (|Δd_PNL|, |Δy_rel|)
+            log_density = math.log(max(n_valid_k, 1) / 256.0)
+            logits_null = (
+                torch.matmul(q.float(), self.null_k.float().transpose(-1, -2)) / math.sqrt(float(self.head_dim))
+                + self.null_logit_bias.float()
+                + log_density
+            )  # (H, Nq, 1)
+            logits_all = torch.cat([logits, logits_null], dim=-1)  # (H, Nq, Nk + 1)
+            attn_all = torch.softmax(logits_all, dim=-1).to(v.dtype)
+            attn_real = attn_all[..., :nk]
+            attn_null = attn_all[..., nk:]  # (H, Nq, 1)
+            recon = (
+                torch.matmul(attn_real, v) + attn_null * self.null_v.to(v.dtype)
+            ).permute(1, 0, 2).reshape(nq, c)  # (Nq, C)
+            diff = zq_n - recon
+            p_null = attn_null.squeeze(-1).transpose(0, 1).to(diff.dtype)  # (Nq, H)
+            feat_pair = torch.cat([diff, torch.abs(diff), p_null], dim=-1)  # (Nq, 2C + H)
+        else:
+            attn = torch.softmax(logits, dim=-1).to(v.dtype)
+            recon = torch.matmul(attn, v).permute(1, 0, 2).reshape(nq, c)  # (Nq, C)
+            diff = zq_n - recon
+            feat_pair = torch.cat([diff, torch.abs(diff)], dim=-1)  # (Nq, 2C)
 
-        diff = zq - recon
-        feat_pair = torch.cat([self.diff_norm(diff), torch.abs(diff)], dim=-1)  # (Nq, 2C)
         heatmap = self.scorer(feat_pair).squeeze(-1).view(hq, wq)
         return heatmap
 
@@ -348,6 +396,7 @@ class BilateralAsymmetryNet(nn.Module):
             dropout=float(config.dropout),
             use_anatomy_bias=bool(config.use_anatomy_bias),
             use_kv_mask=bool(config.use_kv_mask),
+            use_null_token=bool(config.use_null_token),
             lambda_d_init=float(config.lambda_d_init),
             lambda_y_init=float(config.lambda_y_init),
         )
@@ -358,9 +407,9 @@ class BilateralAsymmetryNet(nn.Module):
         else:
             self.register_parameter("scale_logits", None)
 
-        # Bonus de concordance physique 3D CC <-> MLO (initialisé à 0.0 : neutre au démarrage)
+        # Bonus de concordance physique 3D CC <-> MLO (amplification strictement positive via tanh(softplus(alpha_3d)))
         if config.use_cc_mlo_concordance:
-            self.alpha_3d = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+            self.alpha_3d = nn.Parameter(torch.tensor(float(config.alpha_3d_init), dtype=torch.float32))
         else:
             self.register_parameter("alpha_3d", None)
 
@@ -408,11 +457,6 @@ class BilateralAsymmetryNet(nn.Module):
         if self.spicule_block is not None:
             z28 = self.spicule_block(z28)
 
-        # Spatial Token Dropout léger en entraînement (régularisation)
-        if self.training and self.config.token_dropout_prob > 0.0:
-            keep = (torch.rand((1, 1, h28, w28), device=z28.device) >= float(self.config.token_dropout_prob)).to(z28.dtype)
-            z28 = z28 * keep / max(1.0 - float(self.config.token_dropout_prob), 1e-4)
-
         # Alignement des cartes anatomiques sur (h28, w28)
         d28 = F.interpolate(
             d_pnl_map.unsqueeze(0).unsqueeze(0).float(), size=(h28, w28), mode="bilinear", align_corners=False
@@ -425,6 +469,13 @@ class BilateralAsymmetryNet(nn.Module):
                 kv_mask.unsqueeze(0).unsqueeze(0).float(), size=(h28, w28), mode="nearest"
             ).squeeze(0).squeeze(0) > 0.5
         ).float()
+
+        # Token Dropout optionnel appliqué uniquement sur m28 (jamais de mise à zéro/rééchelonnage de z28)
+        if self.training and self.config.token_dropout_prob > 0.0:
+            keep = (torch.rand_like(m28) >= float(self.config.token_dropout_prob)).float()
+            m28_drop = m28 * keep
+            if bool((m28_drop > 0.5).any()):
+                m28 = m28_drop
 
         # Jitter anatomique continu en entraînement (robustesse au positionnement)
         if self.training and self.config.use_anatomy_bias:
@@ -536,12 +587,14 @@ class BilateralAsymmetryNet(nn.Module):
 
         if self.config.use_cc_mlo_concordance and self.alpha_3d is not None:
             sigma = max(float(self.config.concordance_sigma_dm), 1e-3)
-            conc_l = torch.exp(-torch.abs(cc_res["d_peak_l"] - mlo_res["d_peak_l"]) / sigma)
-            conc_r = torch.exp(-torch.abs(cc_res["d_peak_r"] - mlo_res["d_peak_r"]) / sigma)
-            # Pondération douce bornée par tanh(alpha_3d)
-            bonus_scale = torch.tanh(self.alpha_3d)
-            s_l = s_l + bonus_scale * conc_l.to(s_l.dtype)
-            s_r = s_r + bonus_scale * conc_r.to(s_r.dtype)
+            gate_l = torch.sigmoid(cc_res["score_l"].float()) * torch.sigmoid(mlo_res["score_l"].float())
+            gate_r = torch.sigmoid(cc_res["score_r"].float()) * torch.sigmoid(mlo_res["score_r"].float())
+            conc_l = gate_l * torch.exp(-torch.abs(cc_res["d_peak_l"].float() - mlo_res["d_peak_l"].float()) / sigma)
+            conc_r = gate_r * torch.exp(-torch.abs(cc_res["d_peak_r"].float() - mlo_res["d_peak_r"].float()) / sigma)
+            # Amplification strictement positive bornée dans (0, 1) (jamais de pénalité < 0)
+            bonus_scale = torch.tanh(torch.nn.functional.softplus(self.alpha_3d.float()))
+            s_l = s_l + (bonus_scale * conc_l).to(s_l.dtype)
+            s_r = s_r + (bonus_scale * conc_r).to(s_r.dtype)
 
         beta = F.softplus(self.exam_lse_beta).clamp(min=0.5, max=10.0)
         stacked_lr = torch.stack([s_l, s_r], dim=0).float()

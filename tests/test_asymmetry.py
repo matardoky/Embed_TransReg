@@ -27,8 +27,10 @@ import torch
 import torch.nn as nn
 
 from src.asymmetry.bilateral_model import (
+    BilateralAsymmetryLoss,
     BilateralAsymmetryNet,
     BilateralModelConfig,
+    SharedBilateralCrossAttention,
     count_parameters_breakdown,
 )
 import zipfile
@@ -54,6 +56,8 @@ from src.asymmetry.train_eval import (
     StratifiedAccumulationSampler,
     TrainConfig,
     _build_exam_loader,
+    _extract_trainable_state_dict,
+    build_optimizer_and_scheduler,
     train_and_evaluate_run,
 )
 
@@ -330,6 +334,261 @@ def test_lite_spm_zero_gate_and_lora_freeze_toggle():
     stats_off = count_parameters_breakdown(model)
     assert stats_off["backbone_lora"] == 0
     assert stats_off["lite_spm"] > 0
+
+
+def test_signed_residual_zero_on_identical_views_and_null_token():
+    torch.manual_seed(11)
+    # 1. Pre-LayerNorm + v_proj identité : résidu strictement nul dès l'init sur vues identiques uniformes
+    xattn_plain = SharedBilateralCrossAttention(
+        dim=32, num_heads=4, dropout=0.0, use_anatomy_bias=True, use_kv_mask=True, use_null_token=False
+    ).eval()
+    captured = {}
+
+    def _capture_hook(_m, inp, _out):
+        captured["feat"] = inp[0].detach()
+
+    hook = xattn_plain.scorer[0].register_forward_hook(_capture_hook)
+    f_uni = torch.linspace(-1.0, 1.0, 32).view(32, 1, 1).expand(32, 6, 4).contiguous()
+    d_uni = torch.linspace(0.0, 1.0, 6).view(6, 1).expand(6, 4).contiguous()
+    y_uni = torch.linspace(0.0, 1.0, 4).view(1, 4).expand(6, 4).contiguous()
+    m_uni = torch.ones(6, 4)
+    with torch.no_grad():
+        xattn_plain(f_uni, d_uni, y_uni, m_uni, f_uni, d_uni, y_uni, m_uni)
+    hook.remove()
+    assert float(captured["feat"][:, :32].abs().max()) < 1e-5
+    assert float(captured["feat"][:, 32:].abs().max()) < 1e-5
+
+    # 2. Token poubelle null_kv : invariance densité de grille (s28 vs s56) + équivariance + gradients + no_decay
+    xattn_null = SharedBilateralCrossAttention(
+        dim=32, num_heads=4, dropout=0.0, use_anatomy_bias=False, use_kv_mask=True, use_null_token=True
+    ).eval()
+    pnull_vals = {}
+    for tag, (h, w) in [("s56", (8, 8)), ("s28", (16, 16))]:
+        cap = {}
+
+        def _cap_null(_m, inp, _out, _cap=cap):
+            _cap["feat"] = inp[0].detach()
+
+        hk = xattn_null.scorer[0].register_forward_hook(_cap_null)
+        fu = torch.linspace(-0.5, 0.5, 32).view(32, 1, 1).expand(32, h, w).contiguous()
+        du = torch.zeros(h, w)
+        yu = torch.zeros(h, w)
+        mu = torch.ones(h, w)
+        with torch.no_grad():
+            xattn_null(fu, du, yu, mu, fu, du, yu, mu)
+        hk.remove()
+        pnull_vals[tag] = float(cap["feat"][:, -4:].mean().item())
+    assert abs(pnull_vals["s28"] - pnull_vals["s56"]) < 1e-5
+
+    # Gradients finis sur null_k, null_v, null_logit_bias et équivariance exacte sur tailles différentes
+    f_l, d_l, y_l, m_l = torch.randn(32, 6, 4), torch.rand(6, 4), torch.rand(6, 4), torch.ones(6, 4)
+    f_r, d_r, y_r, m_r = torch.randn(32, 7, 5), torch.rand(7, 5), torch.rand(7, 5), torch.ones(7, 5)
+    a_l1, a_r1 = xattn_null(f_l, d_l, y_l, m_l, f_r, d_r, y_r, m_r)
+    a_l2, a_r2 = xattn_null(f_r, d_r, y_r, m_r, f_l, d_l, y_l, m_l)
+    assert a_l1.shape == (6, 4) and a_r1.shape == (7, 5)
+    assert float((a_l1 - a_r2).detach().abs().max()) < 1e-5
+    assert float((a_r1 - a_l2).detach().abs().max()) < 1e-5
+    loss = a_l1.mean() + a_r1.mean()
+    loss.backward()
+    for pname, p in [("null_k", xattn_null.null_k), ("null_v", xattn_null.null_v), ("null_logit_bias", xattn_null.null_logit_bias)]:
+        assert p is not None and p.grad is not None and torch.isfinite(p.grad).all(), f"Gradient manquant/invalide pour {pname}"
+
+    # Vérification exacte weight_decay == 0.0 pour null_* dans build_optimizer_and_scheduler
+    cfg_r1 = BilateralModelConfig.from_preset("run1_anat_mm_ms", embed_dim=64, proj_dim=32, num_heads=4, use_grad_checkpoint=False)
+    model_r1 = BilateralAsymmetryNet(cfg_r1, vit_model_override=_DummyViT(dim=64, depth=24, patch_size=14))
+    opt, _ = build_optimizer_and_scheduler(model_r1, TrainConfig(epochs=2, lr_head=1e-4, weight_decay=1e-2), steps_per_epoch=4)
+    null_param_ids = {id(model_r1.bilateral_xattn.null_k), id(model_r1.bilateral_xattn.null_v), id(model_r1.bilateral_xattn.null_logit_bias)}
+    found_null = 0
+    for grp in opt.param_groups:
+        for p in grp["params"]:
+            if id(p) in null_param_ids:
+                assert grp["weight_decay"] == 0.0, f"null_* doit avoir weight_decay=0.0 (trouvé {grp['weight_decay']})"
+                found_null += 1
+    assert found_null == 3
+
+
+def test_no_false_asymmetry_from_default_token_dropout_and_safe_mask_drop():
+    torch.manual_seed(17)
+    cfg = BilateralModelConfig.from_preset(
+        "run1_anat_mm_ms", embed_dim=64, proj_dim=32, num_heads=4, dropout=0.0, pnl_jitter_std=0.0, y_jitter_std=0.0, use_grad_checkpoint=False
+    )
+    assert cfg.token_dropout_prob == 0.0
+    model = BilateralAsymmetryNet(cfg, vit_model_override=_DummyViT(dim=64, depth=24, patch_size=14)).train()
+
+    raw = _make_synthetic_breast_u16(224, 112, "left", bright_blob=False)
+    v_cc = prepare_single_view_16bit(raw, "CC", min_size=112, max_size=224, pixel_spacing_mm=0.065)
+    v_mlo = prepare_single_view_16bit(raw, "MLO", min_size=112, max_size=224, pixel_spacing_mm=0.065)
+    with torch.no_grad():
+        out = model({"L_CC": v_cc, "R_CC": v_cc, "L_MLO": v_mlo, "R_MLO": v_mlo})
+    assert abs(float(out["logit_left"]) - float(out["logit_right"])) < 1e-5
+
+    # Si token_dropout_prob > 0 est activé explicitement, z28 ne doit jamais être mis à zéro/rééchelonné
+    grid14, x_spm = model.extract_backbone_grid14(v_cc["image_6ch"])
+    model.eval()
+    with torch.no_grad():
+        z_eval, _, _, m_eval = model._encode_view_to_s28(grid14, x_spm, v_cc["d_pnl_map"], v_cc["y_rel_map"], v_cc["kv_eroded_mask"])
+    model.config.token_dropout_prob = 0.25
+    model.train()
+    with torch.no_grad():
+        z_tr, _, _, m_tr = model._encode_view_to_s28(grid14, x_spm, v_cc["d_pnl_map"], v_cc["y_rel_map"], v_cc["kv_eroded_mask"])
+    assert torch.allclose(z_eval, z_tr, atol=1e-6)
+    assert float(m_tr.sum()) <= float(m_eval.sum())
+
+
+def test_3d_concordance_joint_gating_non_negative_and_run1_to_run2_warmstart():
+    torch.manual_seed(23)
+    cfg_r1 = BilateralModelConfig.from_preset("run1_anat_mm_ms", embed_dim=64, proj_dim=32, num_heads=4, use_grad_checkpoint=False)
+    model_r1 = BilateralAsymmetryNet(cfg_r1, vit_model_override=_DummyViT(dim=64, depth=24, patch_size=14)).eval()
+
+    dummy_v = {
+        "grid14": torch.zeros(1, 64, 16, 8),
+        "x_spm": torch.zeros(1, 3, 224, 112),
+        "d_pnl_map": torch.full((224, 112), 0.5),
+        "y_rel_map": torch.full((224, 112), 0.5),
+        "kv_eroded_mask": torch.ones(224, 112),
+    }
+    views_feats = {vk: dummy_v for vk in ("L_CC", "R_CC", "L_MLO", "R_MLO")}
+
+    def _run_case(alpha_val: float, score_val: float) -> float:
+        with torch.no_grad():
+            model_r1.alpha_3d.fill_(alpha_val)
+
+        def _fake_compare(*_args):
+            return {
+                "score_l": torch.tensor(score_val),
+                "score_r": torch.tensor(score_val),
+                "d_peak_l": torch.tensor(0.5),
+                "d_peak_r": torch.tensor(0.5),
+                "heatmap_l": torch.zeros(8, 4),
+                "heatmap_r": torch.zeros(8, 4),
+            }
+
+        orig = model_r1._compare_pair
+        model_r1._compare_pair = _fake_compare  # type: ignore[method-assign]
+        try:
+            with torch.no_grad():
+                out = model_r1.forward_from_features(views_feats)
+        finally:
+            model_r1._compare_pair = orig  # type: ignore[method-assign]
+        return float(out["logit_left"].item())
+
+    # A) Jamais de pénalité négative même si alpha_3d = -10.0
+    assert _run_case(-10.0, 3.0) > 3.0
+    # B) Sein sain calme concordant : bonus quasi nul (< 1e-3)
+    assert abs(_run_case(1.0, -4.0) - (-4.0)) < 1e-3
+    # C) Sein positif concordant CC & MLO : amplification nette
+    assert (_run_case(1.0, 3.0) - 3.0) > 0.5
+
+    # D) Warm-start exact Run 1 -> Run 2 (100 % des poids tête + Lite-SPM transférés sans conflit)
+    sd_r1 = _extract_trainable_state_dict(model_r1)
+    cfg_r2 = BilateralModelConfig.from_preset("run2_anat_mm_spm_lora", embed_dim=64, proj_dim=32, num_heads=4, use_grad_checkpoint=False)
+    model_r2 = BilateralAsymmetryNet(cfg_r2, vit_model_override=_DummyViT(dim=64, depth=24, patch_size=14)).eval()
+    missing, unexpected = model_r2.load_state_dict(sd_r1, strict=False)
+    assert unexpected == [], f"Clés inattendues Run 1 -> Run 2 : {unexpected}"
+    missing_non_backbone = [k for k in missing if not k.startswith("backbone.model.")]
+    assert missing_non_backbone == [], f"Clés tête/Lite-SPM manquantes Run 1 -> Run 2 : {missing_non_backbone}"
+    for k, v in sd_r1.items():
+        if not k.startswith("backbone.model."):
+            assert torch.equal(model_r2.state_dict()[k].cpu(), v.cpu()), f"Divergence poids warm-start : {k}"
+
+
+def test_null_token_geometric_rejection_under_dpnl_shift():
+    torch.manual_seed(29)
+    xattn = SharedBilateralCrossAttention(
+        dim=32, num_heads=4, dropout=0.0, use_anatomy_bias=True, use_kv_mask=True, use_null_token=True
+    ).eval()
+    fu = torch.linspace(-0.5, 0.5, 32).view(32, 1, 1).expand(32, 6, 4).contiguous()
+    yu = torch.full((6, 4), 0.5)
+    mu = torch.ones(6, 4)
+
+    def _measure_pnull(d_shift_dm: float) -> torch.Tensor:
+        cap = {}
+
+        def _cap(_m, inp, _out):
+            cap["p_null"] = inp[0].detach()[:, -4:]
+
+        hk = xattn.scorer[0].register_forward_hook(_cap)
+        d_q = torch.full((6, 4), 0.5 + d_shift_dm)
+        d_kv = torch.full((6, 4), 0.5)
+        with torch.no_grad():
+            xattn(fu, d_q, yu, mu, fu, d_kv, yu, mu)
+        hk.remove()
+        return cap["p_null"].mean(dim=0)
+
+    p_aligned = _measure_pnull(0.0)
+    p_shifted = _measure_pnull(0.5)  # décalage physique de 5 cm sans homologue
+    assert bool((p_shifted > p_aligned).all()), f"Rejet géométrique attendu sur toutes les têtes : {p_aligned} vs {p_shifted}"
+    # Facteur multiplicatif attendu ~ exp(lambda_d * 0.5) (~9.5x moyen, tête h0 la plus stricte)
+    assert float(p_shifted.mean()) > 5.0 * float(p_aligned.mean())
+    assert float(p_shifted[0]) > float(p_shifted[-1])
+
+
+def test_extreme_kv_masks_and_bfloat16_numerical_stability():
+    torch.manual_seed(31)
+    m_one = torch.zeros(6, 4)
+    m_one[2, 1] = 1.0
+    m_zero = torch.zeros(6, 4)
+
+    for mask_name, m_kv in [("single_pixel", m_one), ("all_zero_air", m_zero)]:
+        for use_bf16 in (False, True):
+            xattn = SharedBilateralCrossAttention(
+                dim=32, num_heads=4, dropout=0.0, use_anatomy_bias=True, use_kv_mask=True, use_null_token=True
+            ).train()
+            f_q = torch.randn(32, 6, 4, requires_grad=True)
+            f_kv = torch.randn(32, 6, 4, requires_grad=True)
+            d_map = torch.linspace(0.0, 1.0, 6).view(6, 1).expand(6, 4).contiguous()
+            y_map = torch.linspace(0.0, 1.0, 4).view(1, 4).expand(6, 4).contiguous()
+
+            with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=use_bf16):
+                a_l, a_r = xattn(f_q, d_map, y_map, torch.ones(6, 4), f_kv, d_map, y_map, m_kv)
+                loss = a_l.float().mean() + a_r.float().mean()
+
+            assert torch.isfinite(a_l).all() and torch.isfinite(a_r).all(), f"NaN/Inf forward ({mask_name}, bf16={use_bf16})"
+            loss.backward()
+            for pname, ten in [
+                ("f_q", f_q),
+                ("f_kv", f_kv),
+                ("null_k", xattn.null_k),
+                ("null_v", xattn.null_v),
+                ("null_logit_bias", xattn.null_logit_bias),
+            ]:
+                assert ten is not None and ten.grad is not None and torch.isfinite(ten.grad).all(), (
+                    f"Gradient NaN/Inf pour {pname} ({mask_name}, bf16={use_bf16})"
+                )
+
+
+def test_bilateral_loss_gradient_signs_and_ranking_margin():
+    crit = BilateralAsymmetryLoss(
+        lambda_side=0.75, lambda_rank=0.50, rank_margin=1.0, pos_weight_exam=1.5, pos_weight_side=2.0, label_smoothing=0.02
+    )
+    # 1. Cancer unilatéral gauche (y_L=1, y_R=0) avec marge violée
+    s_l = torch.tensor(0.0, requires_grad=True)
+    s_r = torch.tensor(0.0, requires_grad=True)
+    s_e = torch.tensor(0.0, requires_grad=True)
+    out = crit({"logit_exam": s_e, "logit_left": s_l, "logit_right": s_r}, y_exam=1, y_left=1, y_right=0)
+    assert float(out["loss_rank"]) == pytest.approx(1.0, abs=1e-6)
+    out["loss"].backward()
+    assert float(s_l.grad) < 0.0, "Le gradient sur le sein cancéreux doit pousser s_L vers le haut"
+    assert float(s_r.grad) > 0.0, "Le gradient sur le sein sain controlatéral doit pousser s_R vers le bas"
+
+    # 2. Marge respectée (s_L - s_R >= 1.0) -> loss_rank == 0
+    out_sat = crit(
+        {"logit_exam": torch.tensor(2.0), "logit_left": torch.tensor(2.0), "logit_right": torch.tensor(0.5)},
+        y_exam=1, y_left=1, y_right=0,
+    )
+    assert float(out_sat["loss_rank"]) == 0.0
+
+    # 3. Examen sain ou cancer bilatéral -> pas de pénalité de ranking
+    out_h = crit(
+        {"logit_exam": torch.tensor(-1.0), "logit_left": torch.tensor(-1.0), "logit_right": torch.tensor(-1.0)},
+        y_exam=0, y_left=0, y_right=0,
+    )
+    out_bi = crit(
+        {"logit_exam": torch.tensor(1.0), "logit_left": torch.tensor(1.0), "logit_right": torch.tensor(1.0)},
+        y_exam=1, y_left=1, y_right=1,
+    )
+    assert float(out_h["loss_rank"]) == 0.0
+    assert float(out_bi["loss_rank"]) == 0.0
 
 
 # ==============================================================================

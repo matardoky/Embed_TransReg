@@ -244,7 +244,19 @@ def build_optimizer_and_scheduler(
     steps_per_epoch: int,
 ) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]:
     """Construit AdamW différentiel (`head`, `lite_spm`, `lora`) + `no_decay` + Cosine Warmup."""
-    no_decay_tokens = ("bias", "norm", "ln", "gn", "gate", "lambda", "alpha_3d", "beta", "level_weights", "scale_logits")
+    no_decay_tokens = (
+        "bias",
+        "norm",
+        "ln",
+        "gn",
+        "gate",
+        "lambda",
+        "alpha_3d",
+        "beta",
+        "level_weights",
+        "scale_logits",
+        "null_",
+    )
     buckets: Dict[Tuple[str, bool], List[nn.Parameter]] = {}
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -595,6 +607,22 @@ def train_and_evaluate_run(
         if ema is not None:
             ema.restore(model)
 
+        bonus_3d_val = (
+            round(float(torch.tanh(torch.nn.functional.softplus(model.alpha_3d.detach().float())).item()), 4)
+            if model.alpha_3d is not None
+            else None
+        )
+        spm_gate_val = (
+            round(float(model.lite_spm.gate.detach().float().abs().mean().item()), 4)
+            if model.lite_spm is not None
+            else None
+        )
+        null_bias_val = (
+            round(float(model.bilateral_xattn.null_logit_bias.detach().float().mean().item()), 4)
+            if model.bilateral_xattn.null_logit_bias is not None
+            else None
+        )
+
         rec_ep = {
             "epoch": epoch + 1,
             "train_loss": round(float(np.mean(ep_losses)) if ep_losses else 0.0, 5),
@@ -605,6 +633,9 @@ def train_and_evaluate_run(
             "val_lat_acc": round(float(cur_lat), 4) if cur_lat is not None else None,
             "grad_norm_max": round(float(max(grad_norms)) if grad_norms else 0.0, 4),
             "lr_head": float(optimizer.param_groups[0]["lr"]),
+            "bonus_3d": bonus_3d_val,
+            "spm_gate_abs_mean": spm_gate_val,
+            "null_bias_mean": null_bias_val,
             "elapsed_s": round(float(time.time() - t0), 1),
             "is_best": bool(is_best),
         }
