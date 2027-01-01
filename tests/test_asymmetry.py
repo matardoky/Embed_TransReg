@@ -545,6 +545,8 @@ def test_build_unified_cohort_zip_selective_and_idempotent(tmp_path: Path):
         source_zip_paths=[src_zip],
         manifest_path=manifest_path,
         staging_dir=staging_dir,
+        stage_source_zips_locally=True,
+        read_workers=4,
         skip_if_complete=True,
         strict=True,
     )
@@ -553,8 +555,9 @@ def test_build_unified_cohort_zip_selective_and_idempotent(tmp_path: Path):
     assert s1["written_count"] == 4
     assert s1["missing_count"] == 0
     assert s1["used_local_staging"] is True
+    assert s1["staged_source_zips"] is True
     assert manifest_path.is_file()
-    # Vérifier le nettoyage complet du staging local
+    # Vérifier le nettoyage complet du staging local (y compris _src_tmp)
     assert list(staging_dir.glob("*")) == []
 
     with zipfile.ZipFile(str(out_zip), mode="r") as zf_out:

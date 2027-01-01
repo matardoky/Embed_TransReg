@@ -382,6 +382,24 @@ def _index_local_pngs(png_dirs: Sequence[str | Path], needed: set[str]) -> Dict[
     return local_lookup
 
 
+def _copy_file_chunked(src: Path, dst: Path, buf_bytes: int = 16 * 1024 * 1024, desc: str = "") -> None:
+    total = int(src.stat().st_size)
+    with open(src, "rb") as f_in, open(dst, "wb") as f_out, tqdm(
+        total=total, unit="B", unit_scale=True, desc=desc or f"Copie {src.name}"
+    ) as bar:
+        while True:
+            buf = f_in.read(int(buf_bytes))
+            if not buf:
+                break
+            f_out.write(buf)
+            bar.update(len(buf))
+
+
+def _read_png_bytes_item(item: Tuple[str, Path]) -> Tuple[str, bytes, str]:
+    name, fp = item
+    return name, fp.read_bytes(), (fp.parent.name or "local_dir")
+
+
 def build_unified_cohort_zip(
     cohort_df: pd.DataFrame,
     out_zip_path: str | Path,
@@ -392,14 +410,19 @@ def build_unified_cohort_zip(
     staging_dir: Optional[str | Path] = None,
     skip_if_complete: bool = True,
     strict: bool = True,
-    copy_buf_bytes: int = 4 * 1024 * 1024,
+    copy_buf_bytes: int = 16 * 1024 * 1024,
+    read_workers: int = 16,
+    stage_source_zips_locally: bool = True,
 ) -> Dict[str, Any]:
     """Assemble une archive unique `ZIP_STORED` contenant 100 % des PNG 16-bit de `cohort_df`.
 
     - **Idempotent & sûr** : `skip_if_complete` vérifie la présence **et** `file_size > 0` de chaque PNG.
-    - **Fail-fast (< 2 s)** : pré-vérifie tous les PNG requis (`png_dirs` + en-têtes `.zip`) avant d'écrire.
-    - **Staging SSD local conditionnel** : si `staging_dir` a >= `1.15x` la taille estimée libre,
-      assemble en local puis copie atomiquement vers `out_zip_path` ; sinon repli sûr sur `out_zip_path.parent`.
+    - **Fail-fast (< 2 s)** : pré-vérifie tous les PNG requis (`png_dirs` + en-têtes `.zip` + `fallback_png_dirs`).
+    - **Rapide sur Colab** :
+      - Télécharge les `.zip` sources **1 par 1** en séquentiel sur `staging_dir` (si espace libre suffisant)
+        puis supprime chaque `.zip` temporaire aussitôt après extraction locale (évite `Disk Full`).
+      - Lit les PNG individuels (`png_delta_16bit` + fallback) en parallèle (`read_workers` threads par paquets de 64).
+      - Transfère l'archive finale vers Drive en une seule copie séquentielle avec barre `tqdm`.
     """
     needed_sorted = _collect_needed_png_names(cohort_df)
     needed = set(needed_sorted)
@@ -428,6 +451,7 @@ def build_unified_cohort_zip(
                     "zip_size_gb": round(size_bytes / (1024 ** 3), 3),
                     "source_counts": {},
                     "used_local_staging": False,
+                    "staged_source_zips": False,
                 }
         except zipfile.BadZipFile:
             pass
@@ -457,6 +481,7 @@ def build_unified_cohort_zip(
                     if not remaining_pre:
                         break
         if chosen_infos:
+            chosen_infos.sort(key=lambda x: x.header_offset)
             zip_plan.append((zp, chosen_infos))
 
     # 1c. Lookup direct O(1) (zéro rglob FUSE) dans `fallback_png_dirs` pour les seuls fichiers absents des .zip
@@ -482,24 +507,33 @@ def build_unified_cohort_zip(
             f"(exemples={pre_missing[:5]})."
         )
 
-    # 2. Choix du staging SSD local avec garde-fou disque 1.15x
+    # 2. Choix du staging SSD local avec garde-fou disque
     use_local_staging = False
+    stage_src_zips = False
+    st_dir_valid: Optional[Path] = None
     tmp_build_zip = zip_path.with_name(f"{zip_path.name}.tmp.{os.getpid()}")
     tmp_drive_zip = zip_path.with_name(f"{zip_path.name}.tmp.{os.getpid()}")
+    tmp_src_zip: Optional[Path] = None
 
     if staging_dir is not None:
         st_dir = Path(staging_dir)
         if st_dir.is_dir():
             try:
                 free_bytes = int(shutil.disk_usage(str(st_dir)).free)
-                required_bytes = int(max(estimated_bytes, 1) * 1.15)
-                if free_bytes >= required_bytes and st_dir.resolve() != zip_path.parent.resolve():
+                required_out = int(max(estimated_bytes, 1) * 1.15)
+                if free_bytes >= required_out and st_dir.resolve() != zip_path.parent.resolve():
+                    st_dir_valid = st_dir
                     tmp_build_zip = st_dir / f"{zip_path.name}.staging.{os.getpid()}"
                     use_local_staging = True
+                    max_src_zip_bytes = max((int(zp.stat().st_size) for zp, _ in zip_plan), default=0)
+                    if stage_source_zips_locally and max_src_zip_bytes > 0:
+                        if free_bytes >= int((estimated_bytes + max_src_zip_bytes) * 1.10):
+                            stage_src_zips = True
+                            tmp_src_zip = st_dir / f"_src_tmp.{os.getpid()}.zip"
                 elif st_dir.resolve() != zip_path.parent.resolve():
                     print(
                         f"⚠️ Espace libre insuffisant dans {st_dir} ({free_bytes / (1024**3):.1f} Go libres < "
-                        f"{required_bytes / (1024**3):.1f} Go requis) — repli direct sur {zip_path.parent}."
+                        f"{required_out / (1024**3):.1f} Go requis) — repli direct sur {zip_path.parent}."
                     )
             except OSError:
                 pass
@@ -508,32 +542,63 @@ def build_unified_cohort_zip(
     source_counts: Dict[str, int] = {}
 
     try:
-        total_items = len(local_lookup) + sum(len(infos) for _, infos in zip_plan)
-        with tqdm(total=total_items, desc=f"Assemblage {zip_path.name}") as pbar:
-            with zipfile.ZipFile(str(tmp_build_zip), mode="w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf_out:
-                for name in needed_sorted:
-                    fp = local_lookup.get(name)
-                    if fp is None:
-                        continue
-                    zf_out.write(str(fp), arcname=name)
-                    written.add(name)
-                    src_key = fp.parent.name or "local_dir"
-                    source_counts[src_key] = source_counts.get(src_key, 0) + 1
-                    pbar.update(1)
+        with zipfile.ZipFile(str(tmp_build_zip), mode="w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf_out:
+            # A. Archives sources (.zip) : copie séquentielle 1-par-1 sur SSD local si possible, puis suppression
+            for zp, infos in zip_plan:
+                src_key = zp.name
+                copied_here = 0
+                open_zp = zp
+                if stage_src_zips and tmp_src_zip is not None and st_dir_valid is not None:
+                    if tmp_src_zip.exists():
+                        tmp_src_zip.unlink()
+                    _copy_file_chunked(zp, tmp_src_zip, buf_bytes=copy_buf_bytes, desc=f"Téléchargement {zp.name}")
+                    open_zp = tmp_src_zip
 
-                for zp, infos in zip_plan:
-                    src_key = zp.name
-                    copied_here = 0
-                    with zipfile.ZipFile(str(zp), mode="r") as zf_in:
-                        for info in infos:
-                            bn = Path(info.filename).name
-                            with zf_in.open(info, "r") as f_src, zf_out.open(bn, "w", force_zip64=True) as f_dst:
-                                shutil.copyfileobj(f_src, f_dst, length=int(copy_buf_bytes))
-                            written.add(bn)
-                            copied_here += 1
-                            pbar.update(1)
-                    if copied_here > 0:
-                        source_counts[src_key] = source_counts.get(src_key, 0) + copied_here
+                target_names = {Path(i.filename).name for i in infos}
+                with zipfile.ZipFile(str(open_zp), mode="r") as zf_in:
+                    in_infos = sorted(
+                        [i for i in zf_in.infolist() if (not i.is_dir()) and Path(i.filename).name in target_names],
+                        key=lambda x: x.header_offset,
+                    )
+                    for info in tqdm(in_infos, desc=f"Extraction {zp.name}"):
+                        bn = Path(info.filename).name
+                        if bn in written:
+                            continue
+                        with zf_in.open(info, "r") as f_src, zf_out.open(bn, "w", force_zip64=True) as f_dst:
+                            shutil.copyfileobj(f_src, f_dst, length=int(copy_buf_bytes))
+                        written.add(bn)
+                        copied_here += 1
+
+                if open_zp == tmp_src_zip and tmp_src_zip is not None and tmp_src_zip.exists():
+                    tmp_src_zip.unlink()
+                if copied_here > 0:
+                    source_counts[src_key] = source_counts.get(src_key, 0) + copied_here
+
+            # B. PNG individuels (`png_delta_16bit` + fallback) lus en parallèle par paquets de 64
+            single_items = [(name, local_lookup[name]) for name in needed_sorted if name in local_lookup and name not in written]
+            if single_items:
+                nw = max(1, int(read_workers))
+                if nw == 1:
+                    for item in tqdm(single_items, desc="PNG individuels"):
+                        name, data, src_key = _read_png_bytes_item(item)
+                        zi = zipfile.ZipInfo(name)
+                        zi.compress_type = zipfile.ZIP_STORED
+                        zf_out.writestr(zi, data)
+                        written.add(name)
+                        source_counts[src_key] = source_counts.get(src_key, 0) + 1
+                else:
+                    with ThreadPoolExecutor(max_workers=nw) as pool, tqdm(
+                        total=len(single_items), desc=f"PNG individuels ({nw}t)"
+                    ) as pbar:
+                        for idx_b in range(0, len(single_items), 64):
+                            batch = single_items[idx_b : idx_b + 64]
+                            for name, data, src_key in pool.map(_read_png_bytes_item, batch):
+                                zi = zipfile.ZipInfo(name)
+                                zi.compress_type = zipfile.ZIP_STORED
+                                zf_out.writestr(zi, data)
+                                written.add(name)
+                                source_counts[src_key] = source_counts.get(src_key, 0) + 1
+                                pbar.update(1)
 
         missing = sorted(needed - written)
         if strict and missing:
@@ -543,13 +608,13 @@ def build_unified_cohort_zip(
             )
 
         if use_local_staging:
-            shutil.copyfile(str(tmp_build_zip), str(tmp_drive_zip))
+            _copy_file_chunked(tmp_build_zip, tmp_drive_zip, buf_bytes=copy_buf_bytes, desc=f"Upload -> {zip_path.name}")
             os.replace(str(tmp_drive_zip), str(zip_path))
         else:
             os.replace(str(tmp_build_zip), str(zip_path))
     finally:
-        for leftover in (tmp_build_zip, tmp_drive_zip):
-            if leftover.exists():
+        for leftover in (tmp_src_zip, tmp_build_zip, tmp_drive_zip):
+            if leftover is not None and leftover.exists():
                 try:
                     leftover.unlink()
                 except OSError:
@@ -568,6 +633,7 @@ def build_unified_cohort_zip(
         "zip_size_gb": round(size_bytes / (1024 ** 3), 3),
         "source_counts": source_counts,
         "used_local_staging": bool(use_local_staging),
+        "staged_source_zips": bool(stage_src_zips),
     }
     _atomic_save_json(mf_path, summary)
     return summary
