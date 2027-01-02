@@ -731,7 +731,14 @@ def train_and_evaluate_run(
     plot_confusion_matrices_300dpi(val_metrics, out_path / "confusion_matrices_300dpi.png", title_prefix=f"{train_cfg.run_name} — Matrices de Confusion (Val)")
     plot_score_distributions_300dpi(val_calib_df, val_metrics, out_path / "score_distributions_300dpi.png", title_prefix=f"{train_cfg.run_name} — Distribution des scores (Val)")
     if vis_samples:
-        plot_bilateral_heatmaps_300dpi(vis_samples, out_path / "heatmaps_val_qualitative.png", title_prefix=f"{train_cfg.run_name} — Cartes de chaleur L↔R (Val)")
+        plot_bilateral_heatmaps_300dpi(
+            vis_samples,
+            out_path / "heatmaps_val_qualitative.png",
+            title_prefix=f"{train_cfg.run_name} — Cartes de chaleur & Contours L↔R (Val)",
+            temperature=float(val_metrics["calibration"]["temperature"]),
+            contour_thresholds=(0.50, 0.75),
+            contour_mode="prob",
+        )
 
     # Export du Model Bundle de déploiement (signé SHA-256)
     bundle_dir = export_model_bundle(

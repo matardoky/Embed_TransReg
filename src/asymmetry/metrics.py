@@ -666,12 +666,172 @@ def plot_training_curves_300dpi(
     return out
 
 
+def extract_asymmetry_regions(
+    heatmap: np.ndarray,
+    mask: np.ndarray,
+    target_hw: Optional[Tuple[int, int]] = None,
+    threshold: float = 0.50,
+    threshold_mode: str = "prob",
+    temperature: float = 1.0,
+    scale_lo_hi: Optional[Tuple[float, float]] = None,
+    min_area_frac: float = 0.002,
+    smooth_sigma: float = 1.0,
+) -> Dict[str, Any]:
+    """Seuille une carte de dissimilarité `L <-> R` et extrait contours, boîtes `bbox_xyxy` et pics.
+
+    Modes de seuillage supportés (`threshold_mode`) :
+    - `"prob"` *(recommandé par défaut)* : probabilité calibrée `sigmoid(heatmap / T) >= threshold`
+      (un sein sain négatif ne génère aucun faux contour fantôme).
+    - `"logit"` : seuillage direct sur le logit brut (`heatmap >= threshold`).
+    - `"relative"` : seuillage dans `[0, 1]` après normalisation par `scale_lo_hi` (idéalement
+      partagée sur la paire `(L, R)`) ou percentiles locaux `[5 %, 99.5 %]`.
+    """
+    hm = np.asarray(heatmap, dtype=np.float32)
+    mk = np.asarray(mask, dtype=np.float32)
+    th, tw = (int(target_hw[0]), int(target_hw[1])) if target_hw is not None else (int(hm.shape[0]), int(hm.shape[1]))
+
+    hm_rs = cv2.resize(hm, (tw, th), interpolation=cv2.INTER_LINEAR) if hm.shape[:2] != (th, tw) else hm.copy()
+    mk_rs = (
+        cv2.resize(mk, (tw, th), interpolation=cv2.INTER_NEAREST) > 0.5
+        if mk.shape[:2] != (th, tw)
+        else (mk > 0.5)
+    )
+
+    if float(smooth_sigma) > 0.0 and min(th, tw) >= 8:
+        hm_sm = cv2.GaussianBlur(hm_rs, ksize=(0, 0), sigmaX=float(smooth_sigma), borderType=cv2.BORDER_REPLICATE)
+    else:
+        hm_sm = hm_rs
+
+    mode = str(threshold_mode).lower().strip()
+    if mode == "prob":
+        t_val = max(float(temperature), 1e-4)
+        score_map = _sigmoid(hm_sm / t_val).astype(np.float32)
+    elif mode == "logit":
+        score_map = hm_sm.astype(np.float32)
+    elif mode == "relative":
+        if scale_lo_hi is not None:
+            lo, hi = float(scale_lo_hi[0]), float(scale_lo_hi[1])
+        else:
+            valid_vals = hm_sm[mk_rs] if np.any(mk_rs) else hm_sm.reshape(-1)
+            lo, hi = np.percentile(valid_vals, [5.0, 99.5]) if len(valid_vals) > 0 else (0.0, 1.0)
+        score_map = np.clip((hm_sm - lo) / max(float(hi - lo), 1e-6), 0.0, 1.0).astype(np.float32)
+    else:
+        raise ValueError(f"threshold_mode inconnu : {threshold_mode!r} (attendu 'prob', 'logit' ou 'relative')")
+
+    binary = (score_map >= float(threshold)) & mk_rs
+    breast_px = max(int(mk_rs.sum()), 1)
+    min_area_px = max(4, int(round(float(min_area_frac) * breast_px)))
+
+    contours, _ = cv2.findContours(binary.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    regions: List[Dict[str, Any]] = []
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        # Utiliser le masque rempli exact pour compter pixels et stats internes (fiable même sur petits contours)
+        reg_mask = np.zeros((th, tw), dtype=np.uint8)
+        cv2.drawContours(reg_mask, [cnt], contourIdx=-1, color=1, thickness=-1)
+        pix_mask = (reg_mask > 0) & mk_rs
+        area_px = int(pix_mask.sum())
+        if max(area_px, int(round(area))) < min_area_px or area_px == 0:
+            continue
+
+        x, y, w, h = cv2.boundingRect(cnt)
+        ys_r, xs_r = np.where(pix_mask)
+        vals_r = score_map[ys_r, xs_r]
+        logits_r = hm_sm[ys_r, xs_r]
+        best_i = int(np.argmax(vals_r))
+        peak_val = float(vals_r[best_i])
+        tie_mask = vals_r >= (peak_val - 1e-5)
+        peak_x = int(round(float(xs_r[tie_mask].mean())))
+        peak_y = int(round(float(ys_r[tie_mask].mean())))
+        pts_xy = cnt.reshape(-1, 2).astype(np.int32)
+
+        regions.append(
+            {
+                "contour_xy": pts_xy,
+                "bbox_xyxy": [int(x), int(y), int(x + w), int(y + h)],
+                "area_px": area_px,
+                "area_frac_breast": round(float(area_px) / float(breast_px), 5),
+                "peak_score": round(peak_val, 5),
+                "mean_score": round(float(vals_r.mean()), 5),
+                "peak_logit": round(float(logits_r[best_i]), 5),
+                "peak_xy": (peak_x, peak_y),
+            }
+        )
+
+    regions.sort(key=lambda r: r["peak_score"], reverse=True)
+    return {
+        "threshold": float(threshold),
+        "threshold_mode": mode,
+        "temperature": float(temperature),
+        "score_map": score_map,
+        "binary_mask": binary,
+        "regions": regions,
+        "n_regions": len(regions),
+    }
+
+
+def _draw_contours_on_axis(
+    ax: Any,
+    img_hw: Tuple[int, int],
+    hmap: np.ndarray,
+    mask: np.ndarray,
+    thresholds: Sequence[float],
+    threshold_mode: str,
+    temperature: float,
+    scale_lo_hi: Tuple[float, float],
+    draw_bboxes: bool = False,
+    min_area_frac: float = 0.002,
+) -> int:
+    """Superpose les iso-contours seuillés (et boîtes englobantes optionnelles) sur un axe matplotlib."""
+    from matplotlib.patches import Rectangle
+
+    palette = ("#ffe600", "#00f5ff", "#ff3b30", "#39ff14")
+    n_primary = 0
+    top_peak_xy: Optional[Tuple[int, int]] = None
+
+    for idx_t, tau in enumerate(sorted(float(t) for t in thresholds)):
+        col = palette[idx_t % len(palette)]
+        lw = 1.4 + 0.5 * idx_t
+        ext = extract_asymmetry_regions(
+            heatmap=hmap,
+            mask=mask,
+            target_hw=img_hw,
+            threshold=tau,
+            threshold_mode=threshold_mode,
+            temperature=temperature,
+            scale_lo_hi=scale_lo_hi,
+            min_area_frac=min_area_frac,
+        )
+        if idx_t == 0:
+            n_primary = int(ext["n_regions"])
+        for reg in ext["regions"]:
+            pts = reg["contour_xy"]
+            if len(pts) >= 2:
+                xs = np.append(pts[:, 0], pts[0, 0])
+                ys = np.append(pts[:, 1], pts[0, 1])
+                ax.plot(xs, ys, color=col, lw=lw, alpha=0.95)
+            if draw_bboxes:
+                x1, y1, x2, y2 = reg["bbox_xyxy"]
+                ax.add_patch(Rectangle((x1, y1), max(1, x2 - x1), max(1, y2 - y1), fill=False, edgecolor=col, ls="--", lw=1.1))
+            if top_peak_xy is None:
+                top_peak_xy = reg["peak_xy"]
+
+    if top_peak_xy is not None:
+        ax.plot(top_peak_xy[0], top_peak_xy[1], marker="+", color="white", markersize=7.5, markeredgewidth=1.6)
+    return n_primary
+
+
 def plot_bilateral_heatmaps_300dpi(
     vis_samples: Sequence[Mapping[str, Any]],
     out_path: str | Path,
     title_prefix: str = "",
+    temperature: float = 1.0,
+    contour_thresholds: Sequence[float] = (0.50, 0.75),
+    contour_mode: str = "prob",
+    draw_bboxes: bool = False,
+    min_area_frac: float = 0.002,
 ) -> Path:
-    """Planche qualitative 4 vues (`L_CC, R_CC, L_MLO, R_MLO`) avec cartes de chaleur `L <-> R` superposées."""
+    """Planche qualitative 4 vues (`L_CC, R_CC, L_MLO, R_MLO`) avec heatmaps `L <-> R` et contours seuillés."""
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     n = len(vis_samples)
@@ -683,12 +843,12 @@ def plot_bilateral_heatmaps_300dpi(
         axes = np.expand_dims(axes, axis=0)
 
     view_order = ("L_CC", "R_CC", "L_MLO", "R_MLO")
+    thr_sorted = [float(t) for t in sorted(contour_thresholds)]
     for r_idx, sample in enumerate(vis_samples):
         tag = sample.get("tag", "")
         meta = sample.get("subtitle", "")
 
-        # Préparer les cartes redimensionnées et calculer une échelle COMMUNE par paire bilatérale (L, R)
-        # afin que le contraste vrai L <-> R reste visible sans étirer le sein sain en rouge vif.
+        # Échelle COMMUNE par paire bilatérale (L, R) afin que le contraste vrai L <-> R reste visible
         resized_hm: Dict[str, np.ndarray] = {}
         resized_mk: Dict[str, np.ndarray] = {}
         for vkey in view_order:
@@ -717,21 +877,131 @@ def plot_bilateral_heatmaps_300dpi(
             hm_norm = np.where(mk_rs, hm_norm, np.nan)
 
             ax.imshow(img, cmap="gray", vmin=0.0, vmax=1.0)
-            ax.imshow(hm_norm, cmap="jet", alpha=0.42, vmin=0.0, vmax=1.0)
-            title_c = f"{vkey}"
+            ax.imshow(hm_norm, cmap="jet", alpha=0.40, vmin=0.0, vmax=1.0)
+            n_reg = 0
+            if thr_sorted:
+                n_reg = _draw_contours_on_axis(
+                    ax=ax,
+                    img_hw=(int(img.shape[0]), int(img.shape[1])),
+                    hmap=sample["heatmaps"][vkey],
+                    mask=sample["masks"][vkey],
+                    thresholds=thr_sorted,
+                    threshold_mode=contour_mode,
+                    temperature=temperature,
+                    scale_lo_hi=(lo, hi),
+                    draw_bboxes=draw_bboxes,
+                    min_area_frac=min_area_frac,
+                )
+
+            title_c = f"{vkey}" + (f" ({n_reg} ROI)" if n_reg > 0 else "")
             if c_idx == 0:
-                title_c = f"[{tag}] {vkey}"
+                title_c = f"[{tag}] {title_c}"
             if c_idx == 1 and meta:
-                title_c = f"{vkey} | {meta}"
+                title_c = f"{title_c} | {meta}"
             ax.set_title(title_c, fontsize=8.5)
             ax.axis("off")
 
-    if title_prefix:
-        fig.suptitle(title_prefix, fontsize=12, fontweight="bold", y=1.005)
+    thr_info = ""
+    if thr_sorted:
+        thr_lbl = " / ".join(f"{t:.2f}" for t in thr_sorted)
+        thr_info = f" | Contours ({contour_mode}, T={temperature:.2f}): {thr_lbl}"
+    if title_prefix or thr_info:
+        fig.suptitle(f"{title_prefix}{thr_info}".strip(" |"), fontsize=11.5, fontweight="bold", y=1.005)
     fig.tight_layout()
     fig.savefig(out, dpi=200, bbox_inches="tight")
     plt.close(fig)
     return out
+
+
+def plot_exam_threshold_contours_300dpi(
+    images_4v: Mapping[str, np.ndarray],
+    heatmaps_4v: Mapping[str, np.ndarray],
+    masks_4v: Mapping[str, np.ndarray],
+    out_path: str | Path,
+    thresholds: Sequence[float] = (0.35, 0.50, 0.65, 0.80),
+    threshold_mode: str = "prob",
+    temperature: float = 1.0,
+    draw_bboxes: bool = True,
+    min_area_frac: float = 0.002,
+    title_prefix: str = "",
+) -> Dict[str, Any]:
+    """Explore plusieurs seuils de contour sur un examen 4 vues (post-traitement & inspection ROI)."""
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    thrs = [float(t) for t in thresholds]
+    view_order = ("L_CC", "R_CC", "L_MLO", "R_MLO")
+
+    resized_hm = {
+        vk: cv2.resize(np.asarray(heatmaps_4v[vk], dtype=np.float32), (images_4v[vk].shape[1], images_4v[vk].shape[0]), interpolation=cv2.INTER_LINEAR)
+        for vk in view_order
+    }
+    resized_mk = {
+        vk: cv2.resize(np.asarray(masks_4v[vk], dtype=np.float32), (images_4v[vk].shape[1], images_4v[vk].shape[0]), interpolation=cv2.INTER_NEAREST) > 0.5
+        for vk in view_order
+    }
+    pair_scales: Dict[str, Tuple[float, float]] = {}
+    for v_l, v_r in (("L_CC", "R_CC"), ("L_MLO", "R_MLO")):
+        vals_l = resized_hm[v_l][resized_mk[v_l]] if np.any(resized_mk[v_l]) else resized_hm[v_l].reshape(-1)
+        vals_r = resized_hm[v_r][resized_mk[v_r]] if np.any(resized_mk[v_r]) else resized_hm[v_r].reshape(-1)
+        both = np.concatenate([vals_l, vals_r]) if (len(vals_l) > 0 or len(vals_r) > 0) else np.array([0.0, 1.0])
+        lo, hi = np.percentile(both, [5.0, 99.5])
+        pair_scales[v_l] = (float(lo), float(hi))
+        pair_scales[v_r] = (float(lo), float(hi))
+
+    fig, axes = plt.subplots(len(thrs), 4, figsize=(14.0, 3.6 * len(thrs)), dpi=200)
+    if len(thrs) == 1:
+        axes = np.expand_dims(axes, axis=0)
+
+    summary_by_thr: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+    for r_idx, tau in enumerate(thrs):
+        thr_key = f"{tau:.2f}"
+        summary_by_thr[thr_key] = {}
+        for c_idx, vkey in enumerate(view_order):
+            ax = axes[r_idx, c_idx]
+            img = np.asarray(images_4v[vkey], dtype=np.float32)
+            lo, hi = pair_scales[vkey]
+            hm_norm = np.clip((resized_hm[vkey] - lo) / max(float(hi - lo), 1e-6), 0.0, 1.0)
+            hm_norm = np.where(resized_mk[vkey], hm_norm, np.nan)
+
+            ax.imshow(img, cmap="gray", vmin=0.0, vmax=1.0)
+            ax.imshow(hm_norm, cmap="jet", alpha=0.36, vmin=0.0, vmax=1.0)
+            ext = extract_asymmetry_regions(
+                heatmap=heatmaps_4v[vkey],
+                mask=masks_4v[vkey],
+                target_hw=(int(img.shape[0]), int(img.shape[1])),
+                threshold=tau,
+                threshold_mode=threshold_mode,
+                temperature=temperature,
+                scale_lo_hi=(lo, hi),
+                min_area_frac=min_area_frac,
+            )
+            _draw_contours_on_axis(
+                ax=ax,
+                img_hw=(int(img.shape[0]), int(img.shape[1])),
+                hmap=heatmaps_4v[vkey],
+                mask=masks_4v[vkey],
+                thresholds=(tau,),
+                threshold_mode=threshold_mode,
+                temperature=temperature,
+                scale_lo_hi=(lo, hi),
+                draw_bboxes=draw_bboxes,
+                min_area_frac=min_area_frac,
+            )
+            summary_by_thr[thr_key][vkey] = [
+                {k: v for k, v in reg.items() if k != "contour_xy"} for reg in ext["regions"]
+            ]
+            lbl = f"{vkey} | {ext['n_regions']} ROI"
+            if c_idx == 0:
+                lbl = f"[τ={tau:.2f} ({threshold_mode})] {lbl}"
+            ax.set_title(lbl, fontsize=8.5)
+            ax.axis("off")
+
+    if title_prefix:
+        fig.suptitle(f"{title_prefix} — Balayage des seuils de contour ({threshold_mode}, T={temperature:.2f})", fontsize=11.5, fontweight="bold", y=1.005)
+    fig.tight_layout()
+    fig.savefig(out, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    return {"out_path": str(out), "regions_by_threshold": summary_by_thr}
 
 
 def compare_runs_table(run_dirs: Mapping[str, str | Path]) -> pd.DataFrame:

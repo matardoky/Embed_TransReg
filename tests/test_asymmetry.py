@@ -45,8 +45,10 @@ from src.asymmetry.metrics import (
     compare_runs_table,
     compute_confusion_metrics,
     evaluate_predictions_comprehensive,
+    extract_asymmetry_regions,
     fit_temperature_scaling,
     plot_bilateral_heatmaps_300dpi,
+    plot_exam_threshold_contours_300dpi,
 )
 from src.asymmetry.preprocessing import (
     PIXEL_MEAN_6CH,
@@ -900,6 +902,56 @@ def test_v2_diagnostics_saved_in_history_parquet_and_val_metrics(tmp_path: Path)
     assert set(v2d["view_postproc_ablation"].keys()) == {"auroc_cc_only", "auroc_mlo_only", "auroc_mean_views", "auroc_max_views", "auroc_lse_views"}
     assert "median_delta_dpnl_mm_pos_ipsi" in v2d["concordance_3d_audit"]
     assert "mean_p_null_pos_ipsi" in v2d["null_token_audit"]
+
+
+def test_extract_asymmetry_regions_and_threshold_contour_overlays(tmp_path: Path):
+    # Carte synthétique : sein gauche avec 1 foyer chaud (+4.0) au centre (y=32, x=24), sein droit sain (-2.5)
+    h, w = 64, 48
+    mask = np.ones((h, w), dtype=np.float32)
+    mask[:, -6:] = 0.0  # bande d'air exclue
+
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    hm_left = np.full((h, w), -2.5, dtype=np.float32)
+    hotspot = ((yy - 32.0) ** 2 + (xx - 20.0) ** 2) <= 7.0 ** 2
+    hm_left[hotspot] = 4.0
+    hm_right = np.full((h, w), -2.5, dtype=np.float32)
+
+    # 1. Mode probabiliste calibré (T=1.0) : 1 région détectée sur sein gauche, 0 faux contour sur sein sain droit !
+    reg_l_50 = extract_asymmetry_regions(hm_left, mask, target_hw=(h, w), threshold=0.50, threshold_mode="prob", temperature=1.0, smooth_sigma=0.8)
+    reg_l_85 = extract_asymmetry_regions(hm_left, mask, target_hw=(h, w), threshold=0.85, threshold_mode="prob", temperature=1.0, smooth_sigma=0.8)
+    reg_r_50 = extract_asymmetry_regions(hm_right, mask, target_hw=(h, w), threshold=0.50, threshold_mode="prob", temperature=1.0, smooth_sigma=0.8)
+
+    assert reg_l_50["n_regions"] == 1
+    assert reg_l_85["n_regions"] == 1
+    assert reg_r_50["n_regions"] == 0, "Un sein sain négatif ne doit produire aucun faux contour"
+
+    r0 = reg_l_50["regions"][0]
+    px, py = r0["peak_xy"]
+    assert abs(px - 20) <= 2 and abs(py - 32) <= 2
+    x1, y1, x2, y2 = r0["bbox_xyxy"]
+    assert x1 <= 20 <= x2 and y1 <= 32 <= y2
+    # Plus le seuil monte (0.50 -> 0.85), plus la région se resserre
+    assert reg_l_85["regions"][0]["area_px"] <= reg_l_50["regions"][0]["area_px"]
+
+    # 2. Mode relatif avec échelle partagée (L, R) : le sein droit sain reste à 0 région aussi
+    lo, hi = float(np.percentile(np.concatenate([hm_left[mask > 0.5], hm_right[mask > 0.5]]), 5.0)), float(
+        np.percentile(np.concatenate([hm_left[mask > 0.5], hm_right[mask > 0.5]]), 99.5)
+    )
+    reg_l_rel = extract_asymmetry_regions(hm_left, mask, target_hw=(h, w), threshold=0.70, threshold_mode="relative", scale_lo_hi=(lo, hi), smooth_sigma=0.8)
+    reg_r_rel = extract_asymmetry_regions(hm_right, mask, target_hw=(h, w), threshold=0.70, threshold_mode="relative", scale_lo_hi=(lo, hi), smooth_sigma=0.8)
+    assert reg_l_rel["n_regions"] == 1 and reg_r_rel["n_regions"] == 0
+
+    # 3. Génération planche multi-seuils 4 vues + superposition contours/boîtes
+    imgs = {vk: np.full((h, w), 0.4, dtype=np.float32) for vk in ("L_CC", "R_CC", "L_MLO", "R_MLO")}
+    hms = {"L_CC": hm_left, "R_CC": hm_right, "L_MLO": hm_left, "R_MLO": hm_right}
+    mks = {vk: mask for vk in ("L_CC", "R_CC", "L_MLO", "R_MLO")}
+    out_sweep = plot_exam_threshold_contours_300dpi(
+        imgs, hms, mks, tmp_path / "contour_sweep.png",
+        thresholds=(0.35, 0.50, 0.80), threshold_mode="prob", temperature=1.0, draw_bboxes=True, title_prefix="Test Sweep",
+    )
+    assert Path(out_sweep["out_path"]).is_file() and Path(out_sweep["out_path"]).stat().st_size > 1000
+    assert len(out_sweep["regions_by_threshold"]["0.50"]["L_CC"]) == 1
+    assert len(out_sweep["regions_by_threshold"]["0.50"]["R_CC"]) == 0
 
 
 # ==============================================================================
