@@ -364,6 +364,76 @@ def evaluate_predictions_comprehensive(
     else:
         interval_res = {"n_interval_cancers": 0}
 
+    # 9. Diagnostics v2 & Post-traitement (rétro-compatibles : calculés si colonnes par vue présentes)
+    v2_diag: Dict[str, Any] = {}
+    view_cols = ("logit_L_CC", "logit_R_CC", "logit_L_MLO", "logit_R_MLO")
+    if all(c in df_main.columns for c in view_cols) and len(np.unique(y_main)) > 1:
+        l_cc = df_main["logit_L_CC"].to_numpy(dtype=np.float64)
+        r_cc = df_main["logit_R_CC"].to_numpy(dtype=np.float64)
+        l_mlo = df_main["logit_L_MLO"].to_numpy(dtype=np.float64)
+        r_mlo = df_main["logit_R_MLO"].to_numpy(dtype=np.float64)
+
+        def _lse2(a: np.ndarray, b: np.ndarray, tau: float = 2.0) -> np.ndarray:
+            m = np.maximum(a, b)
+            return m + (np.log(np.exp(tau * (a - m)) + np.exp(tau * (b - m))) - math.log(2.0)) / tau
+
+        s_cc = np.maximum(l_cc, r_cc)
+        s_mlo = np.maximum(l_mlo, r_mlo)
+        s_mean = np.maximum(0.5 * (l_cc + l_mlo), 0.5 * (r_cc + r_mlo))
+        s_max = np.maximum(s_cc, s_mlo)
+        s_lse = np.maximum(_lse2(l_cc, l_mlo, 2.0), _lse2(r_cc, r_mlo, 2.0))
+        v2_diag["view_postproc_ablation"] = {
+            "auroc_cc_only": round(float(roc_auc_score(y_main, s_cc)), 4),
+            "auroc_mlo_only": round(float(roc_auc_score(y_main, s_mlo)), 4),
+            "auroc_mean_views": round(float(roc_auc_score(y_main, s_mean)), 4),
+            "auroc_max_views": round(float(roc_auc_score(y_main, s_max)), 4),
+            "auroc_lse_views": round(float(roc_auc_score(y_main, s_lse)), 4),
+        }
+
+    if {"delta_dpnl_L_dm", "delta_dpnl_R_dm"}.issubset(df_main.columns):
+        neg_m = df_main[df_main["y_exam"] == 0]
+        unil_m = df_main[df_main["y_left"] != df_main["y_right"]]
+        conc_audit: Dict[str, Any] = {}
+        if len(unil_m) > 0:
+            is_l = unil_m["y_left"].to_numpy() == 1
+            dl = unil_m["delta_dpnl_L_dm"].to_numpy(dtype=np.float64) * 100.0
+            dr = unil_m["delta_dpnl_R_dm"].to_numpy(dtype=np.float64) * 100.0
+            conc_audit["median_delta_dpnl_mm_pos_ipsi"] = round(float(np.median(np.where(is_l, dl, dr))), 2)
+            conc_audit["median_delta_dpnl_mm_pos_contra"] = round(float(np.median(np.where(is_l, dr, dl))), 2)
+            if {"conc_bonus_L", "conc_bonus_R"}.issubset(df_main.columns):
+                bl = unil_m["conc_bonus_L"].to_numpy(dtype=np.float64)
+                br = unil_m["conc_bonus_R"].to_numpy(dtype=np.float64)
+                conc_audit["mean_conc_bonus_pos_ipsi"] = round(float(np.mean(np.where(is_l, bl, br))), 4)
+        if len(neg_m) > 0:
+            dn = np.concatenate([
+                neg_m["delta_dpnl_L_dm"].to_numpy(dtype=np.float64),
+                neg_m["delta_dpnl_R_dm"].to_numpy(dtype=np.float64),
+            ]) * 100.0
+            conc_audit["median_delta_dpnl_mm_neg"] = round(float(np.median(dn)), 2)
+            if {"conc_bonus_L", "conc_bonus_R"}.issubset(df_main.columns):
+                bn = np.concatenate([
+                    neg_m["conc_bonus_L"].to_numpy(dtype=np.float64),
+                    neg_m["conc_bonus_R"].to_numpy(dtype=np.float64),
+                ])
+                conc_audit["mean_conc_bonus_neg"] = round(float(np.mean(bn)), 4)
+        v2_diag["concordance_3d_audit"] = conc_audit
+
+    pnull_cols = ("p_null_L_CC", "p_null_R_CC", "p_null_L_MLO", "p_null_R_MLO")
+    if all(c in df_main.columns for c in pnull_cols):
+        neg_m = df_main[df_main["y_exam"] == 0]
+        unil_m = df_main[df_main["y_left"] != df_main["y_right"]]
+        null_audit: Dict[str, Any] = {}
+        if len(unil_m) > 0:
+            is_l = unil_m["y_left"].to_numpy() == 1
+            pl = 0.5 * (unil_m["p_null_L_CC"].to_numpy(dtype=np.float64) + unil_m["p_null_L_MLO"].to_numpy(dtype=np.float64))
+            pr = 0.5 * (unil_m["p_null_R_CC"].to_numpy(dtype=np.float64) + unil_m["p_null_R_MLO"].to_numpy(dtype=np.float64))
+            null_audit["mean_p_null_pos_ipsi"] = round(float(np.mean(np.where(is_l, pl, pr))), 5)
+            null_audit["mean_p_null_pos_contra"] = round(float(np.mean(np.where(is_l, pr, pl))), 5)
+        if len(neg_m) > 0:
+            pn = np.concatenate([neg_m[c].to_numpy(dtype=np.float64) for c in pnull_cols])
+            null_audit["mean_p_null_neg"] = round(float(np.mean(pn)), 5)
+        v2_diag["null_token_audit"] = null_audit
+
     metrics: Dict[str, Any] = {
         "calibration": {
             "temperature": round(temp, 5),
@@ -380,6 +450,7 @@ def evaluate_predictions_comprehensive(
         "operating_points": op_points,
         "subgroups": subgroups,
         "interval_stress_test": interval_res,
+        "v2_diagnostics": v2_diag,
     }
     return metrics, df
 

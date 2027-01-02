@@ -807,6 +807,101 @@ def test_crash_safe_resume_and_run1_to_run2_lora_training_telemetry(tmp_path: Pa
     assert "AUROC_vs_FauxRappels" in tbl.columns and "Lat_Acc" in tbl.columns
 
 
+def test_v2_telemetry_api_zero_param_overhead_and_lr_equivariance():
+    torch.manual_seed(53)
+    for preset in ("run0_baseline", "run1_anat_mm_ms", "run2_anat_mm_spm_lora"):
+        cfg = BilateralModelConfig.from_preset(preset, embed_dim=64, proj_dim=32, num_heads=4, use_grad_checkpoint=False)
+        model = BilateralAsymmetryNet(cfg, vit_model_override=_DummyViT(dim=64, depth=24, patch_size=14)).eval()
+        tel = model.get_internal_telemetry()
+        assert len(tel["level_weights"]) == 4 and abs(sum(tel["level_weights"]) - 1.0) < 1e-3
+        assert 0.5 <= tel["exam_lse_beta"] <= 10.0
+        assert tel["spm_gate_abs_mean"] is not None
+        if preset == "run0_baseline":
+            assert tel["scale_weights"] is None and tel["lambda_d_heads"] is None and tel["bonus_3d"] is None
+        else:
+            assert len(tel["scale_weights"]) == 2 and abs(sum(tel["scale_weights"]) - 1.0) < 1e-3
+            assert len(tel["lambda_d_heads"]) == 4 and len(tel["lambda_y_heads"]) == 4
+            assert len(tel["null_bias_heads"]) == 4 and tel["bonus_3d"] > 0.0
+
+    # Équivariance L <-> R exacte des nouveaux champs de télémétrie (d_peak, p_null, conc_bonus)
+    cfg_r1 = BilateralModelConfig.from_preset("run1_anat_mm_ms", embed_dim=64, proj_dim=32, num_heads=4, use_grad_checkpoint=False)
+    model_r1 = BilateralAsymmetryNet(cfg_r1, vit_model_override=_DummyViT(dim=64, depth=24, patch_size=14)).eval()
+    v_lcc = prepare_single_view_16bit(_make_synthetic_breast_u16(224, 98, "right", True), "CC", min_size=112, max_size=224, pixel_spacing_mm=0.065)
+    v_rcc = prepare_single_view_16bit(_make_synthetic_breast_u16(224, 140, "left", False), "CC", min_size=112, max_size=224, pixel_spacing_mm=0.065)
+    v_lmlo = prepare_single_view_16bit(_make_synthetic_breast_u16(224, 112, "right", True), "MLO", min_size=112, max_size=224, pixel_spacing_mm=0.065)
+    v_rmlo = prepare_single_view_16bit(_make_synthetic_breast_u16(224, 140, "left", False), "MLO", min_size=112, max_size=224, pixel_spacing_mm=0.065)
+
+    with torch.no_grad():
+        o1 = model_r1({"L_CC": v_lcc, "R_CC": v_rcc, "L_MLO": v_lmlo, "R_MLO": v_rmlo})
+        o2 = model_r1({"L_CC": v_rcc, "R_CC": v_lcc, "L_MLO": v_rmlo, "R_MLO": v_lmlo})
+
+    for k_l, k_r in [
+        ("d_peak_L_CC_dm", "d_peak_R_CC_dm"),
+        ("d_peak_L_MLO_dm", "d_peak_R_MLO_dm"),
+        ("p_null_L_CC", "p_null_R_CC"),
+        ("p_null_L_MLO", "p_null_R_MLO"),
+        ("conc_bonus_L", "conc_bonus_R"),
+    ]:
+        assert abs(float(o1[k_l]) - float(o2[k_r])) < 1e-5, f"Équivariance cassée pour {k_l}/{k_r}"
+        assert abs(float(o1[k_r]) - float(o2[k_l])) < 1e-5, f"Équivariance cassée pour {k_r}/{k_l}"
+
+
+def test_v2_diagnostics_saved_in_history_parquet_and_val_metrics(tmp_path: Path):
+    img_dir = tmp_path / "imgs_v2diag"
+    img_dir.mkdir(parents=True)
+    rows = []
+    for sp, n_pos, n_neg in [("train", 2, 4), ("val", 2, 4)]:
+        for i in range(n_pos + n_neg):
+            is_pos = i < n_pos
+            acc = f"{sp}_{i}"
+            fnames = {}
+            for vk, side in [("L_CC", "right"), ("R_CC", "left"), ("L_MLO", "right"), ("R_MLO", "left")]:
+                fn = f"{acc}_{vk}.png"
+                cv2.imwrite(str(img_dir / fn), _make_synthetic_breast_u16(224, 112, side, bright_blob=(is_pos and vk.startswith("L_"))))
+                fnames[f"resolved_png_{vk}"] = fn
+            rows.append({
+                "acc_str": acc, "pid_str": f"p_{acc}", "split": sp,
+                "cohort_role": "positive_t0" if is_pos else "neg_healthy_1yr",
+                "manufacturer": "HOLOGIC, Inc.", "tissueden_clean": 2, "age_at_study": 60.0,
+                "histology": "Invasive" if is_pos else "NonCancer", "primary_morphology": "Mass" if is_pos else "Unknown",
+                "y_exam": int(is_pos), "y_left": int(is_pos), "y_right": 0, **fnames,
+            })
+    df = pd.DataFrame(rows)
+    tr_ds = BilateralExamDataset16Bit(df[df["split"] == "train"], [img_dir], is_train=True, min_sizes_train=(112,), max_size_train=224, rotate_deg_max=0.0, photometric_prob=0.0)
+    va_ds = BilateralExamDataset16Bit(df[df["split"] == "val"], [img_dir], is_train=False, min_size_test=112, max_size_test=224)
+
+    out_dir = tmp_path / "run1_v2diag"
+    cfg = BilateralModelConfig.from_preset("run1_anat_mm_ms", embed_dim=64, proj_dim=32, num_heads=4, use_grad_checkpoint=False)
+    train_and_evaluate_run(
+        cfg,
+        TrainConfig(run_name="r1_v2", epochs=1, accum_steps=3, pos_per_window=1, healthy_per_window=1, hard_per_window=1, use_bf16=False, n_boot_ci=20, n_vis_heatmaps=2),
+        tr_ds, va_ds, out_dir, device=torch.device("cpu"), vit_model_override=_DummyViT(dim=64, depth=24, patch_size=14),
+    )
+
+    # 1. train_history.jsonl : décomposition loss + priors internes
+    hist = [json.loads(ln) for ln in (out_dir / "train_history.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    for key in ("train_loss_exam", "train_loss_side", "train_loss_rank", "level_weights", "scale_weights", "lambda_d_heads", "lambda_y_heads", "null_bias_heads", "exam_lse_beta"):
+        assert key in hist[0] and hist[0][key] is not None, f"Clé manquante dans train_history.jsonl : {key}"
+
+    # 2. val_predictions.parquet : 14 nouvelles colonnes par vue/profondeur/p_null/conc_bonus
+    pred_df = pd.read_parquet(out_dir / "val_predictions.parquet")
+    for col in (
+        "logit_L_CC", "logit_R_CC", "logit_L_MLO", "logit_R_MLO",
+        "d_peak_L_CC_dm", "d_peak_R_CC_dm", "d_peak_L_MLO_dm", "d_peak_R_MLO_dm",
+        "p_null_L_CC", "p_null_R_CC", "p_null_L_MLO", "p_null_R_MLO",
+        "conc_bonus_L", "conc_bonus_R",
+    ):
+        assert col in pred_df.columns, f"Colonne manquante dans val_predictions.parquet : {col}"
+
+    # 3. val_metrics.json["v2_diagnostics"] : 3 audits automatiques
+    vm = json.loads((out_dir / "val_metrics.json").read_text(encoding="utf-8"))
+    v2d = vm.get("v2_diagnostics", {})
+    assert set(v2d.keys()) >= {"view_postproc_ablation", "concordance_3d_audit", "null_token_audit"}
+    assert set(v2d["view_postproc_ablation"].keys()) == {"auroc_cc_only", "auroc_mlo_only", "auroc_mean_views", "auroc_max_views", "auroc_lse_views"}
+    assert "median_delta_dpnl_mm_pos_ipsi" in v2d["concordance_3d_audit"]
+    assert "mean_p_null_pos_ipsi" in v2d["null_token_audit"]
+
+
 # ==============================================================================
 # 4. TESTS MÉTRIQUES, CALIBRATION & MATRICES DE CONFUSION
 # ==============================================================================

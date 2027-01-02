@@ -212,6 +212,9 @@ class SharedBilateralCrossAttention(nn.Module):
             nn.Dropout(float(dropout)),
             nn.Linear(64, 1),
         )
+        # Télémétrie lecture-seule de la probabilité moyenne de rejet `null_kv` (aucun paramètre)
+        self._last_p_null_q: float = 0.0
+        self.last_p_null_lr: Tuple[float, float] = (0.0, 0.0)
 
     def _one_direction(
         self,
@@ -222,6 +225,7 @@ class SharedBilateralCrossAttention(nn.Module):
         d_kv: torch.Tensor,  # (Hk, Wk)
         y_kv: torch.Tensor,  # (Hk, Wk)
         m_kv: torch.Tensor,  # (Hk, Wk) in {0, 1}
+        m_q: Optional[torch.Tensor] = None,  # (Hq, Wq) optionnel pour télémétrie p_null
     ) -> torch.Tensor:
         """Calcule la carte de chaleur directionnelle `a_q` de forme `(Hq, Wq)`."""
         c, hq, wq = f_q.shape
@@ -276,11 +280,18 @@ class SharedBilateralCrossAttention(nn.Module):
             ).permute(1, 0, 2).reshape(nq, c)  # (Nq, C)
             diff = zq_n - recon
             p_null = attn_null.squeeze(-1).transpose(0, 1).to(diff.dtype)  # (Nq, H)
+            if m_q is not None and self.use_kv_mask:
+                valid_q = m_q.reshape(-1) > 0.5
+                p_null_sub = p_null[valid_q] if bool(valid_q.any()) else p_null
+            else:
+                p_null_sub = p_null
+            self._last_p_null_q = float(p_null_sub.detach().float().mean().item())
             feat_pair = torch.cat([diff, torch.abs(diff), p_null], dim=-1)  # (Nq, 2C + H)
         else:
             attn = torch.softmax(logits, dim=-1).to(v.dtype)
             recon = torch.matmul(attn, v).permute(1, 0, 2).reshape(nq, c)  # (Nq, C)
             diff = zq_n - recon
+            self._last_p_null_q = 0.0
             feat_pair = torch.cat([diff, torch.abs(diff)], dim=-1)  # (Nq, 2C)
 
         heatmap = self.scorer(feat_pair).squeeze(-1).view(hq, wq)
@@ -298,8 +309,11 @@ class SharedBilateralCrossAttention(nn.Module):
         m_r: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Retourne `(heatmap_L, heatmap_R)` de manière strictement équivariante `L <-> R`."""
-        a_l = self._one_direction(f_l, d_l, y_l, f_r, d_r, y_r, m_r)
-        a_r = self._one_direction(f_r, d_r, y_r, f_l, d_l, y_l, m_l)
+        a_l = self._one_direction(f_l, d_l, y_l, f_r, d_r, y_r, m_r, m_q=m_l)
+        p_null_l = self._last_p_null_q
+        a_r = self._one_direction(f_r, d_r, y_r, f_l, d_l, y_l, m_l, m_q=m_r)
+        p_null_r = self._last_p_null_q
+        self.last_p_null_lr = (p_null_l, p_null_r)
         return a_l, a_r
 
 
@@ -533,6 +547,7 @@ class BilateralAsymmetryNet(nn.Module):
     ) -> Dict[str, torch.Tensor]:
         """Compare une paire bilatérale `(L, R)` à 1 ou 2 échelles (`s28` + `s56`)."""
         a_l_28, a_r_28 = self.bilateral_xattn(z_l, d_l, y_l, m_l, z_r, d_r, y_r, m_r)
+        p_null_l_28, p_null_r_28 = self.bilateral_xattn.last_p_null_lr
 
         if self.config.use_multiscale and self.scale_logits is not None:
             zl56, dl56, yl56, ml56 = _downsample_maps_2x(z_l, d_l, y_l, m_l)
@@ -558,8 +573,57 @@ class BilateralAsymmetryNet(nn.Module):
             "score_r": s_r,
             "d_peak_l": d_peak_l,
             "d_peak_r": d_peak_r,
+            "p_null_l": torch.tensor(p_null_l_28, device=s_l.device, dtype=torch.float32),
+            "p_null_r": torch.tensor(p_null_r_28, device=s_r.device, dtype=torch.float32),
             "heatmap_l": a_l,
             "heatmap_r": a_r,
+        }
+
+    @torch.no_grad()
+    def get_internal_telemetry(self) -> Dict[str, Any]:
+        """Retourne un instantané JSON-sérialisable des priors, poids et gates internes (pour analyse v2)."""
+        lw = torch.softmax(self.level_weights.detach().float(), dim=0).cpu().tolist()
+        sw = (
+            torch.softmax(self.scale_logits.detach().float(), dim=0).cpu().tolist()
+            if self.scale_logits is not None
+            else None
+        )
+        lam_d = (
+            F.softplus(self.bilateral_xattn.raw_lambda_d.detach().float()).cpu().tolist()
+            if self.bilateral_xattn.raw_lambda_d is not None
+            else None
+        )
+        lam_y = (
+            F.softplus(self.bilateral_xattn.raw_lambda_y.detach().float()).cpu().tolist()
+            if self.bilateral_xattn.raw_lambda_y is not None
+            else None
+        )
+        null_heads = (
+            self.bilateral_xattn.null_logit_bias.detach().float().reshape(-1).cpu().tolist()
+            if self.bilateral_xattn.null_logit_bias is not None
+            else None
+        )
+        beta_val = float(F.softplus(self.exam_lse_beta.detach().float()).clamp(min=0.5, max=10.0).item())
+        bonus_3d_val = (
+            round(float(torch.tanh(F.softplus(self.alpha_3d.detach().float())).item()), 4)
+            if self.alpha_3d is not None
+            else None
+        )
+        spm_gate_val = (
+            round(float(self.lite_spm.gate.detach().float().abs().mean().item()), 4)
+            if self.lite_spm is not None
+            else None
+        )
+        return {
+            "level_weights": [round(float(x), 4) for x in lw],
+            "scale_weights": [round(float(x), 4) for x in sw] if sw is not None else None,
+            "lambda_d_heads": [round(float(x), 3) for x in lam_d] if lam_d is not None else None,
+            "lambda_y_heads": [round(float(x), 3) for x in lam_y] if lam_y is not None else None,
+            "null_bias_heads": [round(float(x), 3) for x in null_heads] if null_heads is not None else None,
+            "null_bias_mean": round(float(sum(null_heads) / len(null_heads)), 4) if null_heads else None,
+            "bonus_3d": bonus_3d_val,
+            "spm_gate_abs_mean": spm_gate_val,
+            "exam_lse_beta": round(beta_val, 4),
         }
 
     def forward_from_features(
@@ -585,6 +649,8 @@ class BilateralAsymmetryNet(nn.Module):
         s_l = 0.5 * (cc_res["score_l"] + mlo_res["score_l"])
         s_r = 0.5 * (cc_res["score_r"] + mlo_res["score_r"])
 
+        conc_bonus_l = torch.zeros((), device=s_l.device, dtype=torch.float32)
+        conc_bonus_r = torch.zeros((), device=s_r.device, dtype=torch.float32)
         if self.config.use_cc_mlo_concordance and self.alpha_3d is not None:
             sigma = max(float(self.config.concordance_sigma_dm), 1e-3)
             gate_l = torch.sigmoid(cc_res["score_l"].float()) * torch.sigmoid(mlo_res["score_l"].float())
@@ -593,13 +659,18 @@ class BilateralAsymmetryNet(nn.Module):
             conc_r = gate_r * torch.exp(-torch.abs(cc_res["d_peak_r"].float() - mlo_res["d_peak_r"].float()) / sigma)
             # Amplification strictement positive bornée dans (0, 1) (jamais de pénalité < 0)
             bonus_scale = torch.tanh(torch.nn.functional.softplus(self.alpha_3d.float()))
-            s_l = s_l + (bonus_scale * conc_l).to(s_l.dtype)
-            s_r = s_r + (bonus_scale * conc_r).to(s_r.dtype)
+            b_l = bonus_scale * conc_l
+            b_r = bonus_scale * conc_r
+            conc_bonus_l = b_l.detach()
+            conc_bonus_r = b_r.detach()
+            s_l = s_l + b_l.to(s_l.dtype)
+            s_r = s_r + b_r.to(s_r.dtype)
 
         beta = F.softplus(self.exam_lse_beta).clamp(min=0.5, max=10.0)
         stacked_lr = torch.stack([s_l, s_r], dim=0).float()
         s_exam = (torch.logsumexp(stacked_lr * beta, dim=0) - math.log(2.0)) / beta
 
+        z0 = torch.zeros((), device=s_l.device, dtype=torch.float32)
         out: Dict[str, Any] = {
             "logit_exam": s_exam.to(s_l.dtype),
             "logit_left": s_l,
@@ -608,6 +679,16 @@ class BilateralAsymmetryNet(nn.Module):
             "logit_R_CC": cc_res["score_r"],
             "logit_L_MLO": mlo_res["score_l"],
             "logit_R_MLO": mlo_res["score_r"],
+            "d_peak_L_CC_dm": cc_res["d_peak_l"].detach(),
+            "d_peak_R_CC_dm": cc_res["d_peak_r"].detach(),
+            "d_peak_L_MLO_dm": mlo_res["d_peak_l"].detach(),
+            "d_peak_R_MLO_dm": mlo_res["d_peak_r"].detach(),
+            "p_null_L_CC": cc_res.get("p_null_l", z0).detach(),
+            "p_null_R_CC": cc_res.get("p_null_r", z0).detach(),
+            "p_null_L_MLO": mlo_res.get("p_null_l", z0).detach(),
+            "p_null_R_MLO": mlo_res.get("p_null_r", z0).detach(),
+            "conc_bonus_L": conc_bonus_l,
+            "conc_bonus_R": conc_bonus_r,
             "delta_dpnl_L_dm": torch.abs(cc_res["d_peak_l"] - mlo_res["d_peak_l"]).detach(),
             "delta_dpnl_R_dm": torch.abs(cc_res["d_peak_r"] - mlo_res["d_peak_r"]).detach(),
         }

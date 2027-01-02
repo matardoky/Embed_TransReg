@@ -397,6 +397,20 @@ def evaluate_dataset(
             "logit_exam": float(out["logit_exam"].float().item()),
             "logit_left": float(out["logit_left"].float().item()),
             "logit_right": float(out["logit_right"].float().item()),
+            "logit_L_CC": float(out["logit_L_CC"].float().item()),
+            "logit_R_CC": float(out["logit_R_CC"].float().item()),
+            "logit_L_MLO": float(out["logit_L_MLO"].float().item()),
+            "logit_R_MLO": float(out["logit_R_MLO"].float().item()),
+            "d_peak_L_CC_dm": float(out["d_peak_L_CC_dm"].float().item()),
+            "d_peak_R_CC_dm": float(out["d_peak_R_CC_dm"].float().item()),
+            "d_peak_L_MLO_dm": float(out["d_peak_L_MLO_dm"].float().item()),
+            "d_peak_R_MLO_dm": float(out["d_peak_R_MLO_dm"].float().item()),
+            "p_null_L_CC": float(out["p_null_L_CC"].float().item()),
+            "p_null_R_CC": float(out["p_null_R_CC"].float().item()),
+            "p_null_L_MLO": float(out["p_null_L_MLO"].float().item()),
+            "p_null_R_MLO": float(out["p_null_R_MLO"].float().item()),
+            "conc_bonus_L": float(out["conc_bonus_L"].float().item()),
+            "conc_bonus_R": float(out["conc_bonus_R"].float().item()),
             "delta_dpnl_L_dm": float(out["delta_dpnl_L_dm"].float().item()),
             "delta_dpnl_R_dm": float(out["delta_dpnl_R_dm"].float().item()),
         }
@@ -541,6 +555,9 @@ def train_and_evaluate_run(
             pin_memory=(dev.type == "cuda"),
         )
         ep_losses: List[float] = []
+        ep_losses_exam: List[float] = []
+        ep_losses_side: List[float] = []
+        ep_losses_rank: List[float] = []
         grad_norms: List[float] = []
         win_count = 0
 
@@ -553,6 +570,9 @@ def train_and_evaluate_run(
 
             loss_scaled.backward()
             ep_losses.append(float(loss_dict["loss"].detach().item()))
+            ep_losses_exam.append(float(loss_dict["loss_exam"].item()))
+            ep_losses_side.append(float(loss_dict["loss_side"].item()))
+            ep_losses_rank.append(float(loss_dict["loss_rank"].item()))
 
             if (step_i % accum_steps == 0) or (step_i == len(sampler)):
                 trainable_params = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
@@ -617,28 +637,16 @@ def train_and_evaluate_run(
         if ema is not None:
             ema.restore(model)
 
-        bonus_3d_val = (
-            round(float(torch.tanh(torch.nn.functional.softplus(model.alpha_3d.detach().float())).item()), 4)
-            if model.alpha_3d is not None
-            else None
-        )
-        spm_gate_val = (
-            round(float(model.lite_spm.gate.detach().float().abs().mean().item()), 4)
-            if model.lite_spm is not None
-            else None
-        )
-        null_bias_val = (
-            round(float(model.bilateral_xattn.null_logit_bias.detach().float().mean().item()), 4)
-            if model.bilateral_xattn.null_logit_bias is not None
-            else None
-        )
-
+        tel = model.get_internal_telemetry()
         lr_head_cur = _get_group_lr(optimizer, "head_")
         lr_lora_cur = _get_group_lr(optimizer, "lora_")
 
         rec_ep = {
             "epoch": epoch + 1,
             "train_loss": round(float(np.mean(ep_losses)) if ep_losses else 0.0, 5),
+            "train_loss_exam": round(float(np.mean(ep_losses_exam)) if ep_losses_exam else 0.0, 5),
+            "train_loss_side": round(float(np.mean(ep_losses_side)) if ep_losses_side else 0.0, 5),
+            "train_loss_rank": round(float(np.mean(ep_losses_rank)) if ep_losses_rank else 0.0, 5),
             "val_loss": round(float(val_loss), 5),
             "val_auroc": round(cur_auroc, 4),
             "val_auroc_hard_neg": round(float(cur_hard), 4) if cur_hard is not None else None,
@@ -647,19 +655,24 @@ def train_and_evaluate_run(
             "grad_norm_max": round(float(max(grad_norms)) if grad_norms else 0.0, 4),
             "lr_head": lr_head_cur if lr_head_cur is not None else float(optimizer.param_groups[0]["lr"]),
             "lr_lora": lr_lora_cur,
-            "bonus_3d": bonus_3d_val,
-            "spm_gate_abs_mean": spm_gate_val,
-            "null_bias_mean": null_bias_val,
+            **tel,
             "elapsed_s": round(float(time.time() - t0), 1),
             "is_best": bool(is_best),
         }
         history.append(rec_ep)
         _append_jsonl(hist_jsonl_path, rec_ep)
+        sw_s = (
+            f"w28/56={tel['scale_weights'][0]:.2f}/{tel['scale_weights'][1]:.2f}"
+            if tel.get("scale_weights")
+            else "s28"
+        )
         print(
-            f"[ep {epoch+1:02d}/{train_cfg.epochs}] train_loss={rec_ep['train_loss']:.4f} | "
+            f"[ep {epoch+1:02d}/{train_cfg.epochs}] train_loss={rec_ep['train_loss']:.4f} "
+            f"(ex={rec_ep['train_loss_exam']:.3f}/sd={rec_ep['train_loss_side']:.3f}/rk={rec_ep['train_loss_rank']:.3f}) | "
             f"val_loss={rec_ep['val_loss']:.4f} | AUROC={rec_ep['val_auroc']:.4f} | "
             f"vsHard={rec_ep['val_auroc_hard_neg']} | AUPRC={rec_ep['val_auprc']} | "
-            f"LatAcc={rec_ep['val_lat_acc']} | gn_max={rec_ep['grad_norm_max']:.2f} ({rec_ep['elapsed_s']:.0f}s)"
+            f"LatAcc={rec_ep['val_lat_acc']} | b3d={tel['bonus_3d']} | spm={tel['spm_gate_abs_mean']} | "
+            f"{sw_s} | gn_max={rec_ep['grad_norm_max']:.2f} ({rec_ep['elapsed_s']:.0f}s)"
             + (" 🏆" if is_best else "")
         )
 
